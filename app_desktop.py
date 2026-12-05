@@ -1348,7 +1348,11 @@ def main() -> None:
         return {"ok": True, "fullscreen": False, "already_fullscreen": False}
 
     def _on_restart() -> None:
-        # Wait in a detached helper for this PID to exit completely before relaunching
+        # Save window bounds cleanly before tearing down, then relaunch in detached helper
+        try:
+            on_closing()
+        except Exception:
+            pass
         vbs_path = os.path.join(LAB_ROOT, "Launch_HammelArt_Desktop.vbs")
         cur_pid = os.getpid()
         helper = (
@@ -1369,9 +1373,15 @@ def main() -> None:
             helper += f"subprocess.Popen([sys.executable, {os.path.abspath(__file__)!r}], cwd={LAB_ROOT!r})\n"
         cflags = 0x08000000 if sys.platform == "win32" else 0
         subprocess.Popen([sys.executable, "-c", helper], cwd=LAB_ROOT, creationflags=cflags)
+        # Hard-exit fallback guarantees the helper never hangs waiting on WinForms/threads
+        threading.Timer(0.9, lambda: os._exit(0)).start()
         w = win_state.get("win")
         if w is not None:
             try:
+                wf, form = _get_winforms_form(w)
+                if wf is not None and form is not None:
+                    _run_on_form_ui(wf, form, lambda: form.Close())
+                    return
                 w.destroy()
             except Exception:
                 os._exit(0)

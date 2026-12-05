@@ -2,6 +2,11 @@
 
 All notable changes to **HammelArt Atelier** are documented in this file.
 
+## [v0.9.7-beta.1] - 2026-12-05 — Reliable One-Click Restart Hotfix
+### Fixed
+- **Desktop WebView2 Restart (`app_desktop.py`):** Closed the WinForms host window safely on its UI thread (`_run_on_form_ui` + `form.Close()`) with a `0.9s` hard-exit fallback instead of calling `w.destroy()` from a background timer thread, ensuring the relauncher boots the updated window immediately after in-app updates.
+- **Browser Mode Restart (`App.jsx`, `fx_server.py`):** Removed `--open` duplicate-tab spawning on restart and added `/api/roots` readiness polling in `handleRestartApp` so the active browser tab reloads cleanly into the updated version once the server restarts.
+
 ## [v0.9.7-beta] - 2026-12-05 — Music Vault, Big Player Studio, VisualFX & Watermark Studio
 ### Added
 - **Unified Music Vault (`Music` Mode, `backend/audio_indexer.py`, `MusicEngine.jsx`):** Dedicated audio library for `music` and `hybrid` roots with ID3/Vorbis/MP4/RIFF tag, cover art, and waveform-peak indexing, 4 card styles (`Record 2:3`, `Sleeve 1:1`, `Pure Cover`, `Detail List`), `Ctrl + Wheel` density scaling, folder filtering, and audio-aware search & Detailed Filters.

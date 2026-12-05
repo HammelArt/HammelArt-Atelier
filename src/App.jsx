@@ -853,13 +853,37 @@ export default function App() {
 
   const handleRestartApp = useCallback(async () => {
     try {
-      await fetch("/api/restart", { method: "POST" });
+      const res = await fetch("/api/restart", { method: "POST" });
+      const data = await res.json().catch(() => null);
       setUpdateActionResult((prev) => ({
         ...(prev || {}),
         ok: true,
         restarting: true,
         message: "Restarting HammelArt Atelier…",
       }));
+      if (data?.mode === "browser" || (typeof window !== "undefined" && !window.pywebview)) {
+        const deadline = Date.now() + 20000;
+        const pollReload = async () => {
+          if (Date.now() > deadline) {
+            setUpdateActionResult((prev) => ({
+              ...(prev || {}),
+              ok: false,
+              restarting: false,
+              message: "Restart is taking longer than expected — please refresh or relaunch Atelier.",
+            }));
+            return;
+          }
+          try {
+            const ping = await fetch("/api/roots", { cache: "no-store" });
+            if (ping.ok) {
+              window.location.reload();
+              return;
+            }
+          } catch {}
+          setTimeout(pollReload, 350);
+        };
+        setTimeout(pollReload, 1100);
+      }
     } catch {}
   }, []);
   const [libraryRefreshing, setLibraryRefreshing] = useState(false);

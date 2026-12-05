@@ -4113,8 +4113,8 @@ def create_app(
         script_py = os.path.abspath(__file__)
         helper = (
             "import subprocess, time, sys\n"
-            "time.sleep(1.2)\n"
-            f"subprocess.Popen([sys.executable, {script_py!r}, '--port', {str(port)!r}, '--open'], cwd={LAB_ROOT!r})\n"
+            "time.sleep(1.1)\n"
+            f"subprocess.Popen([sys.executable, {script_py!r}, '--port', {str(port)!r}], cwd={LAB_ROOT!r})\n"
         )
         cflags = 0x08000000 if sys.platform == "win32" else 0
         subprocess.Popen([sys.executable, "-c", helper], cwd=LAB_ROOT, creationflags=cflags)
