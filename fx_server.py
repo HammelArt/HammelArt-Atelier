@@ -645,13 +645,30 @@ def _open_modern_folder_dialog_sync(initial_dir: str | None = None, title: str =
             ("Data4", ctypes.c_ubyte * 8),
         ]
 
-    ole32 = ctypes.windll.ole32
-    shell32 = ctypes.windll.shell32
-    user32 = ctypes.windll.user32
+    ole32 = ctypes.WinDLL("ole32")
+    shell32 = ctypes.WinDLL("shell32")
+    user32 = ctypes.WinDLL("user32")
 
     ole32.CLSIDFromString.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_GUID)]
     ole32.CLSIDFromString.restype = ctypes.c_long
+    ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+    ole32.CoInitializeEx.restype = ctypes.c_long
+    ole32.CoCreateInstance.argtypes = [
+        ctypes.POINTER(_GUID),
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    ole32.CoCreateInstance.restype = ctypes.c_long
     ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+    shell32.SHCreateItemFromParsingName.argtypes = [
+        wintypes.LPCWSTR,
+        ctypes.c_void_p,
+        ctypes.POINTER(_GUID),
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    shell32.SHCreateItemFromParsingName.restype = ctypes.c_long
 
     CLSID_FileOpenDialog = _GUID()
     IID_IFileOpenDialog = _GUID()

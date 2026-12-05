@@ -642,9 +642,9 @@ def _open_windows_save_dialog_sync(
             ("pszSpec", wintypes.LPCWSTR),
         ]
 
-    ole32 = ctypes.windll.ole32
-    shell32 = ctypes.windll.shell32
-    user32 = ctypes.windll.user32
+    ole32 = ctypes.WinDLL("ole32")
+    shell32 = ctypes.WinDLL("shell32")
+    user32 = ctypes.WinDLL("user32")
 
     ole32.CLSIDFromString.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_GUID)]
     ole32.CLSIDFromString.restype = ctypes.c_long

@@ -2,6 +2,10 @@
 
 All notable changes to **HammelArt Atelier** are documented in this file.
 
+## [v0.9.7-beta.2] - 2026-12-05 — Windows Folder Picker COM GUID Hotfix
+### Fixed
+- **Add Root Folder `Browse...` (`fx_server.py`, `backend/comfy_bridge.py`):** Switched Windows `IFileOpenDialog` & `IFileSaveDialog` COM calls from the shared global `ctypes.windll.ole32` singleton to isolated `ctypes.WinDLL("ole32")` / `ctypes.WinDLL("shell32")` instances with explicit `argtypes`, eliminating `TypeError: expected LP__COMGUID instance instead of pointer to _GUID` when `pywebview` / `comtypes` is active.
+
 ## [v0.9.7-beta.1] - 2026-12-05 — Reliable One-Click Restart Hotfix
 ### Fixed
 - **Desktop WebView2 Restart (`app_desktop.py`):** Closed the WinForms host window safely on its UI thread (`_run_on_form_ui` + `form.Close()`) with a `0.9s` hard-exit fallback instead of calling `w.destroy()` from a background timer thread, ensuring the relauncher boots the updated window immediately after in-app updates.
