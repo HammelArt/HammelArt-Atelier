@@ -827,6 +827,8 @@ def create_app(
     on_theme_change=None,
     on_fullscreen_toggle=None,
     on_restart=None,
+    on_viewport_resize=None,
+    on_ui_zoom=None,
 ) -> web.Application:
     app = web.Application(
         middlewares=[_localhost_security_middleware],
@@ -1506,9 +1508,57 @@ def create_app(
         norm_target = os.path.normcase(abs_path)
         dup = next((r for r in state["roots"] if os.path.normcase(r.get("path", "")) == norm_target), None)
         if dup:
+            old_kind = _normalize_root_kind(dup.get("kind", "visual"))
+            if old_kind == "hybrid" or old_kind == kind:
+                return web.json_response(
+                    {"ok": False, "error": f"Folder is already mounted as '{dup['label']}' ({old_kind})."},
+                    status=400,
+                )
+            # Complementary mount (visual + music -> hybrid): upgrade existing root seamlessly
+            dup["kind"] = "hybrid"
+            if custom_label:
+                dup["label"] = custom_label
+            rid = dup["id"]
+            img_count = 0
+            track_count = 0
+            folder_count = 0
+            _begin_scan_status(dup["label"])
+            try:
+                if rid not in state["indexers"]:
+                    v_idx = GalleryIndexer(output_dir=abs_path, sandbox_readonly=True)
+                    state["indexers"][rid] = v_idx
+                    vscan = await v_idx.scan_and_index(
+                        progress_cb=lambda s, t: _update_scan_status(dup["label"], s, t)
+                    )
+                    img_count = len(vscan.get("images", []))
+                    folder_count = len(vscan.get("folders", []))
+                    _schedule_warmup([(v_idx, vscan.get("images", []))])
+                if rid not in state["audio_indexers"]:
+                    a_idx = AudioIndexer(output_dir=abs_path)
+                    state["audio_indexers"][rid] = a_idx
+                    ascan = await a_idx.scan_and_index(
+                        progress_cb=lambda s, t: _update_scan_status(dup["label"], s, t),
+                        defer_waveforms=True,
+                    )
+                    track_count = len(ascan.get("tracks", []))
+                    folder_count = max(folder_count, len(ascan.get("folders", [])))
+                    _schedule_audio_waveform_warmup()
+            finally:
+                _end_scan_status()
+            await asyncio.to_thread(_persist_state)
+            await _sync_watcher_baseline()
             return web.json_response(
-                {"ok": False, "error": f"Folder is already mounted as '{dup['label']}' ({dup.get('kind', 'visual')})."},
-                status=400,
+                {
+                    "ok": True,
+                    "upgradedToHybrid": True,
+                    "root": dup,
+                    "roots": state["roots"],
+                    "activeRootId": state["active_root_id"],
+                    "activeRootPath": _active_root_path(),
+                    "imageCount": img_count,
+                    "trackCount": track_count,
+                    "folderCount": folder_count,
+                }
             )
 
         rid = _make_root_id(abs_path, is_first=(len(state["roots"]) == 0), existing_roots=state["roots"])
@@ -4186,6 +4236,54 @@ def create_app(
         except Exception:
             return web.json_response({"ok": False, "desktop": True})
         return web.json_response({"ok": True, "desktop": True})
+
+    @routes.post("/api/desktop-viewport")
+    async def api_desktop_viewport(request: web.Request) -> web.Response:
+        if on_viewport_resize is None:
+            return web.json_response({"ok": False, "desktop": False})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        try:
+            res = await asyncio.to_thread(on_viewport_resize, body)
+            if isinstance(res, dict):
+                return web.json_response({"desktop": True, **res})
+            return web.json_response({"ok": bool(res), "desktop": True})
+        except Exception:
+            return web.json_response({"ok": False, "desktop": True})
+
+    @routes.get("/api/desktop-zoom")
+    async def api_desktop_zoom_get(_request: web.Request) -> web.Response:
+        if on_ui_zoom is None:
+            return web.json_response({"ok": False, "desktop": False, "zoom": 1.0})
+        try:
+            res = await asyncio.to_thread(on_ui_zoom, {})
+            if isinstance(res, dict):
+                return web.json_response({"desktop": True, **res})
+            return web.json_response({"ok": bool(res), "desktop": True, "zoom": 1.0})
+        except Exception:
+            return web.json_response({"ok": False, "desktop": True, "zoom": 1.0})
+
+    @routes.post("/api/desktop-zoom")
+    async def api_desktop_zoom_post(request: web.Request) -> web.Response:
+        if on_ui_zoom is None:
+            return web.json_response({"ok": False, "desktop": False})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict) or "zoom" not in body:
+            return web.json_response({"ok": False, "error": "Expected JSON object with zoom"}, status=400)
+        try:
+            res = await asyncio.to_thread(on_ui_zoom, body)
+            if isinstance(res, dict):
+                return web.json_response({"desktop": True, **res})
+            return web.json_response({"ok": bool(res), "desktop": True})
+        except Exception:
+            return web.json_response({"ok": False, "desktop": True})
 
     @routes.get("/assets/{filepath:.*}")
     async def serve_assets(request: web.Request) -> web.StreamResponse:

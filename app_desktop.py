@@ -129,7 +129,7 @@ def _clamp_window_bounds(
 
 
 def _load_window_state() -> dict:
-    fallback = {"x": None, "y": None, "width": _DEFAULT_W, "height": _DEFAULT_H, "mode": "normal"}
+    fallback = {"x": None, "y": None, "width": _DEFAULT_W, "height": _DEFAULT_H, "mode": "normal", "ui_zoom": 1.0}
     if not os.path.isfile(WINDOW_STATE_PATH):
         return fallback
     try:
@@ -144,12 +144,14 @@ def _load_window_state() -> dict:
         ry = raw.get("y")
         rw = raw.get("width", _DEFAULT_W)
         rh = raw.get("height", _DEFAULT_H)
+        rz = raw.get("ui_zoom", 1.0)
         x = int(rx) if isinstance(rx, (int, float)) else None
         y = int(ry) if isinstance(ry, (int, float)) else None
         w = int(rw) if isinstance(rw, (int, float)) else _DEFAULT_W
         h = int(rh) if isinstance(rh, (int, float)) else _DEFAULT_H
+        ui_zoom = round(max(0.75, min(1.25, float(rz))), 2) if isinstance(rz, (int, float)) else 1.0
         cx, cy, cw, ch = _clamp_window_bounds(x, y, w, h)
-        return {"x": cx, "y": cy, "width": cw, "height": ch, "mode": mode}
+        return {"x": cx, "y": cy, "width": cw, "height": ch, "mode": mode, "ui_zoom": ui_zoom}
     except Exception:
         return fallback
 
@@ -757,6 +759,8 @@ class _ServerThread(threading.Thread):
         on_theme_change=None,
         on_fullscreen_toggle=None,
         on_restart=None,
+        on_viewport_resize=None,
+        on_ui_zoom=None,
     ) -> None:
         super().__init__(daemon=True)
         self.media_dir = media_dir
@@ -764,6 +768,8 @@ class _ServerThread(threading.Thread):
         self.on_theme_change = on_theme_change
         self.on_fullscreen_toggle = on_fullscreen_toggle
         self.on_restart = on_restart
+        self.on_viewport_resize = on_viewport_resize
+        self.on_ui_zoom = on_ui_zoom
         self.ready = threading.Event()
         self.error: BaseException | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -785,6 +791,8 @@ class _ServerThread(threading.Thread):
             on_theme_change=self.on_theme_change,
             on_fullscreen_toggle=self.on_fullscreen_toggle,
             on_restart=self.on_restart,
+            on_viewport_resize=self.on_viewport_resize,
+            on_ui_zoom=self.on_ui_zoom,
         )
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -862,6 +870,7 @@ def main() -> None:
             "height": saved_geo["height"],
         },
         "last_mode": saved_geo["mode"],
+        "ui_zoom": saved_geo["ui_zoom"],
         "ready_to_track": False,
         "save_timer": None,
         "save_lock": threading.Lock(),
@@ -951,6 +960,7 @@ def main() -> None:
                         "width": normal.get("width", _DEFAULT_W),
                         "height": normal.get("height", _DEFAULT_H),
                         "mode": mode,
+                        "ui_zoom": round(float(win_state.get("ui_zoom", 1.0)), 2),
                     }
                 )
             except Exception:
@@ -1388,12 +1398,122 @@ def main() -> None:
         else:
             os._exit(0)
 
+    def _on_viewport_resize(payload: dict) -> dict:
+        w = win_state.get("win")
+        if w is None or sys.platform != "win32":
+            return {"ok": False, "error": "Desktop window not ready"}
+        wf, form = _get_winforms_form(w)
+        if wf is None or form is None:
+            return {"ok": False, "error": "WinForms host unavailable"}
+
+        result_box: dict = {"ok": False}
+
+        def _apply() -> None:
+            import System.Windows.Forms as WinForms  # type: ignore
+
+            if payload.get("restore"):
+                saved = win_state.pop("pre_emulate_bounds", None)
+                if saved:
+                    form.WindowState = WinForms.FormWindowState.Normal
+                    form.SetBounds(int(saved["x"]), int(saved["y"]), int(saved["w"]), int(saved["h"]))
+                    if saved.get("maximized"):
+                        form.WindowState = WinForms.FormWindowState.Maximized
+                    _schedule_save_window_state()
+                result_box["ok"] = True
+                result_box["restored"] = True
+                return
+
+            try:
+                css_w = max(480, min(3840, int(payload.get("width") or 1536)))
+                css_h = max(360, min(2160, int(payload.get("height") or 864)))
+                dpr = max(0.5, min(3.0, float(payload.get("dpr") or 1.0)))
+            except (TypeError, ValueError):
+                result_box["error"] = "Invalid viewport dimensions"
+                return
+
+            if "pre_emulate_bounds" not in win_state:
+                is_max = form.WindowState == WinForms.FormWindowState.Maximized
+                rb = form.RestoreBounds if is_max else form.Bounds
+                win_state["pre_emulate_bounds"] = {
+                    "x": int(rb.X),
+                    "y": int(rb.Y),
+                    "w": int(rb.Width),
+                    "h": int(rb.Height),
+                    "maximized": bool(is_max),
+                }
+
+            if form.WindowState != WinForms.FormWindowState.Normal:
+                form.WindowState = WinForms.FormWindowState.Normal
+
+            chrome_w = max(0, int(form.Width) - int(form.ClientSize.Width))
+            chrome_h = max(0, int(form.Height) - int(form.ClientSize.Height))
+            target_w = int(round(css_w * dpr)) + chrome_w
+            target_h = int(round(css_h * dpr)) + chrome_h
+
+            wa = WinForms.Screen.FromControl(form).WorkingArea
+            nx = max(int(wa.X), int(wa.X + (int(wa.Width) - target_w) // 2))
+            ny = max(int(wa.Y), int(wa.Y + (int(wa.Height) - target_h) // 2))
+            form.SetBounds(nx, ny, target_w, target_h)
+            result_box["ok"] = True
+            result_box["width"] = css_w
+            result_box["height"] = css_h
+
+        _run_on_form_ui(wf, form, _apply)
+        return result_box
+
+    def _find_webview2_ctrl(form):
+        wv = getattr(getattr(form, "browser", None), "webview", None)
+        if wv is not None and hasattr(wv, "ZoomFactor"):
+            return wv
+        try:
+            for ctrl in form.Controls:
+                if hasattr(ctrl, "ZoomFactor"):
+                    return ctrl
+        except Exception:
+            pass
+        return None
+
+    def _on_ui_zoom(payload: dict) -> dict:
+        w = win_state.get("win")
+        if w is None or sys.platform != "win32":
+            return {"ok": False, "error": "Desktop window not ready"}
+        if "zoom" not in payload:
+            return {"ok": True, "zoom": round(float(win_state.get("ui_zoom", 1.0)), 2)}
+        try:
+            z = round(max(0.75, min(1.25, float(payload.get("zoom")))), 2)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "Invalid zoom factor"}
+        wf, form = _get_winforms_form(w)
+        if wf is None or form is None:
+            return {"ok": False, "error": "WinForms host unavailable"}
+
+        result_box: dict = {"ok": False}
+
+        def _apply() -> None:
+            wv = _find_webview2_ctrl(form)
+            if wv is None:
+                result_box["error"] = "WebView2 control not found"
+                return
+            try:
+                wv.ZoomFactor = float(z)
+                win_state["ui_zoom"] = z
+                _schedule_save_window_state()
+                result_box["ok"] = True
+                result_box["zoom"] = z
+            except Exception as exc:
+                result_box["error"] = str(exc)
+
+        _run_on_form_ui(wf, form, _apply)
+        return result_box
+
     srv = _ServerThread(
         args.dir,
         port,
         on_theme_change=_on_theme_change,
         on_fullscreen_toggle=_on_fullscreen_toggle,
         on_restart=_on_restart,
+        on_viewport_resize=_on_viewport_resize,
+        on_ui_zoom=_on_ui_zoom,
     )
     srv.start()
     ready_ok = srv.ready.wait(timeout=10.0)
@@ -1469,6 +1589,11 @@ def main() -> None:
 
                         form.LocationChanged += _on_geom
                         form.SizeChanged += _on_geom
+                        init_zoom = float(win_state.get("ui_zoom", 1.0))
+                        if abs(init_zoom - 1.0) > 1e-4:
+                            wv = _find_webview2_ctrl(form)
+                            if wv is not None:
+                                wv.ZoomFactor = init_zoom
                     except Exception:
                         pass
                     win_state["ready_to_track"] = True

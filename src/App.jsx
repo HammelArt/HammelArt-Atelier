@@ -462,13 +462,6 @@ export default function App() {
   const handleOpenBigPlayer = useCallback(() => {
     setBigPlayerOpen(true);
   }, []);
-  const handleTransformToSideplayer = useCallback(() => {
-    setBigPlayerOpen(false);
-    setPlayerDockMode("float");
-    try {
-      window.localStorage.setItem("hm_audio_dock_v1", "float");
-    } catch {}
-  }, []);
   const [coverPicker, setCoverPicker] = useState(null); // { track, prevFolderFilter, pickedItem }
   const [stagedStudioCover, setStagedStudioCover] = useState(null); // { trackId, url, label, isObjectUrl, nonce }
   const { playlists: audioPlaylists } = useAudioPlaylists();
@@ -1392,6 +1385,60 @@ export default function App() {
     window.addEventListener("keydown", onGlobalF11);
     return () => window.removeEventListener("keydown", onGlobalF11);
   }, [toggleAppFullscreen]);
+
+  const [viewportBarOpen, setViewportBarOpen] = useState(false);
+  const [viewportInfo, setViewportInfo] = useState(() => ({
+    w: typeof window !== "undefined" ? window.innerWidth : 1480,
+    h: typeof window !== "undefined" ? window.innerHeight : 920,
+    dpr: typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1,
+    note: "",
+  }));
+
+  useEffect(() => {
+    const onShortcut = (e) => {
+      if (!e.ctrlKey || !e.shiftKey || e.altKey || e.key.toLowerCase() !== "v") return;
+      const tag = e.target?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || e.target?.isContentEditable) return;
+      e.preventDefault();
+      setViewportBarOpen((prev) => !prev);
+    };
+    window.addEventListener("keydown", onShortcut, true);
+    return () => window.removeEventListener("keydown", onShortcut, true);
+  }, []);
+
+  useEffect(() => {
+    if (!viewportBarOpen) return undefined;
+    const syncSize = () => {
+      setViewportInfo((prev) => ({
+        ...prev,
+        w: window.innerWidth,
+        h: window.innerHeight,
+        dpr: window.devicePixelRatio || 1,
+      }));
+    };
+    syncSize();
+    window.addEventListener("resize", syncSize);
+    return () => window.removeEventListener("resize", syncSize);
+  }, [viewportBarOpen]);
+
+  const applyViewportPreset = useCallback(async (preset) => {
+    try {
+      const payload = preset.restore
+        ? { restore: true }
+        : { width: preset.w, height: preset.h, dpr: window.devicePixelRatio || 1 };
+      const res = await fetch("/api/desktop-viewport", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json().catch(() => null);
+      if (data && data.desktop === false) {
+        setViewportInfo((prev) => ({ ...prev, note: "Browser: press F12 → Ctrl+Shift+M" }));
+      } else {
+        setViewportInfo((prev) => ({ ...prev, note: "" }));
+      }
+    } catch {}
+  }, []);
 
   const anyModalOpen = Boolean(
     inspectPayload ||
@@ -7708,7 +7755,6 @@ export default function App() {
       <BigAudioPlayerModal
         isOpen={Boolean(bigPlayerOpen && !trackStudioState && !coverPicker && !newPlaylistDraft)}
         onClose={() => setBigPlayerOpen(false)}
-        onTransformSideplayer={handleTransformToSideplayer}
         onOpenTrackStudio={(tr) => {
           setBigPlayerOpen(false);
           handleOpenTrackStudio(tr);
@@ -7789,6 +7835,53 @@ export default function App() {
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {viewportBarOpen && (
+        <div className="hm-viewport-bar" role="region" aria-label="Viewport Emulator">
+          <span className="hm-viewport-readout">
+            {viewportInfo.w}×{viewportInfo.h}
+            {viewportInfo.dpr !== 1 ? ` @${viewportInfo.dpr.toFixed(2).replace(/\.00$/, "")}×` : ""}
+          </span>
+          {[
+            { id: "1080_125", label: "1080p 125%", w: 1536, h: 864 },
+            { id: "1080_150", label: "1080p 150%", w: 1280, h: 720 },
+            { id: "1080_100", label: "1080p", w: 1920, h: 1080 },
+            { id: "laptop", label: "1366×768", w: 1366, h: 768 },
+            { id: "1440p", label: "1440p", w: 2560, h: 1440 },
+          ].map((p) => {
+            const active = Math.abs(viewportInfo.w - p.w) <= 2 && Math.abs(viewportInfo.h - p.h) <= 2;
+            return (
+              <button
+                key={p.id}
+                type="button"
+                className={`hm-viewport-btn ${active ? "is-active" : ""}`}
+                onClick={() => applyViewportPreset(p)}
+                title={`${p.w} × ${p.h} CSS px`}
+              >
+                {p.label}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            className="hm-viewport-btn"
+            onClick={() => applyViewportPreset({ restore: true })}
+            title="Restore original window size"
+          >
+            Restore
+          </button>
+          {viewportInfo.note && <span className="hm-viewport-note">{viewportInfo.note}</span>}
+          <button
+            type="button"
+            className="hm-viewport-close"
+            onClick={() => setViewportBarOpen(false)}
+            title="Close (Ctrl+Shift+V)"
+            aria-label="Close Viewport Emulator"
+          >
+            <X size={12} />
+          </button>
         </div>
       )}
     </div>

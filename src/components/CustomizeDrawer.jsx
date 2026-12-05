@@ -330,6 +330,36 @@ function StageThemeSection({
       (Array.isArray(roots) && onOpenAddRootModal) ||
       setScreensaverMin
   );
+  const isDesktopApp = typeof window !== "undefined" && Boolean(window.pywebview);
+  const [uiZoom, setUiZoom] = useState(1.0);
+  useEffect(() => {
+    if (!isDesktopApp) return;
+    let alive = true;
+    fetch("/api/desktop-zoom")
+      .then((r) => r.json())
+      .then((d) => {
+        if (alive && d?.ok && typeof d.zoom === "number") {
+          setUiZoom(Math.round(d.zoom * 100) / 100);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isDesktopApp]);
+  const handleSetUiZoom = (z) => {
+    setUiZoom(z);
+    fetch("/api/desktop-zoom", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ zoom: z }),
+    })
+      .then((r) => r.json())
+      .then((d) => {
+        if (d?.ok && typeof d.zoom === "number") setUiZoom(d.zoom);
+      })
+      .catch(() => {});
+  };
 
   return (
     <>
@@ -368,6 +398,28 @@ function StageThemeSection({
           ))}
         </div>
       </div>
+      {isDesktopApp && (
+        <div className="hm-drawer-row-block" style={{ marginTop: 4 }}>
+          <div className="hm-drawer-label-wrap">
+            <span className="hm-drawer-label">Desktop UI Scale</span>
+            <span className="hm-drawer-hint">
+              Global WebView2 zoom (great for 1080p @ 125% laptops)
+            </span>
+          </div>
+          <div className="hm-drawer-seg-row">
+            {[1.0, 0.9, 0.85, 0.8].map((z) => (
+              <button
+                key={z}
+                type="button"
+                className={`hm-drawer-seg-btn ${Math.abs(uiZoom - z) < 0.01 ? "active" : ""}`}
+                onClick={() => handleSetUiZoom(z)}
+              >
+                {Math.round(z * 100)}%
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
       {setButtonTheme && (
         <div className="hm-drawer-row-block" style={{ marginTop: 4 }}>
           <div className="hm-drawer-label-wrap">

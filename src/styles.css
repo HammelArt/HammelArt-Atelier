@@ -3062,7 +3062,7 @@ html[data-stage="light"] .hm-drawer-power-btn.is-off {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 9px;
+  padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid var(--stage-border);
   background: var(--stage-input-bg);
@@ -4224,7 +4224,7 @@ html[data-stage="light"] .hm-drawer-power-btn.is-off {
   justify-content: space-between;
   gap: 8px;
   min-height: 30px;
-  padding: 5px 9px;
+  padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid transparent;
   font-size: 11.5px;
@@ -5066,7 +5066,7 @@ button.lb-spec-card.is-clickable.is-copied .lb-spec-copy-icon {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 5px 9px;
+  padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid var(--stage-border);
   background: rgba(255, 255, 255, 0.03);
@@ -16501,8 +16501,8 @@ html[data-stage="light"] .hm-bp-head-btn.is-on {
 }
 
 .hm-bp-shell.has-rack .hm-bp-monitor-card {
-  flex: 1 1 200px;
-  min-height: 180px;
+  flex: 1 1 180px;
+  min-height: 155px;
 }
 
 .hm-bp-monitor-bar {
@@ -17853,7 +17853,7 @@ html[data-stage="light"] .hm-pq-row-btn.is-del.is-confirming {
   display: flex;
   flex-direction: column;
   gap: 9px;
-  height: clamp(304px, 37vh, 360px);
+  height: clamp(326px, 39vh, 368px);
   flex-shrink: 0;
   overflow: hidden;
   contain: layout style paint;
@@ -18074,7 +18074,7 @@ html[data-stage="light"] .hm-dsp-mini-tag.is-warn {
 .hm-dsp-preset-btn {
   width: 100%;
   text-align: left;
-  padding: 5px 9px;
+  padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid var(--stage-border);
   background: var(--stage-input-bg);
@@ -19989,7 +19989,7 @@ html[data-stage="light"] .hm-vfx-rotation-card {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 5px 9px;
+  padding: 4px 9px;
   border-radius: 9px;
   border: 1px solid rgba(245, 158, 11, 0.4);
   background: rgba(245, 158, 11, 0.1);
@@ -20970,4 +20970,68 @@ html[data-vfx-wave="1"][data-vfx-wave-var="wave_bottom_up"] .hm-music-wave-svg:n
   width: 100%;
   height: 100%;
   display: block;
+}
+
+/* Dev Viewport Emulator HUD (Ctrl+Shift+V) */
+.hm-viewport-bar {
+  position: fixed;
+  top: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 99990;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hm-accent-border);
+  background: var(--stage-glass);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.55);
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--stage-text);
+  max-width: calc(100vw - 20px);
+  flex-wrap: wrap;
+}
+
+.hm-viewport-readout {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  font-variant-numeric: tabular-nums;
+  color: var(--hm-accent-bright);
+}
+
+.hm-viewport-btn,
+.hm-viewport-close {
+  border: 1px solid var(--stage-border);
+  background: var(--stage-input-bg);
+  color: var(--stage-text-secondary);
+  border-radius: 999px;
+  padding: 2px 8px;
+  height: 22px;
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.hm-viewport-btn:hover,
+.hm-viewport-close:hover {
+  color: var(--stage-text);
+  border-color: var(--stage-border-strong);
+}
+
+.hm-viewport-btn.is-active {
+  color: var(--hm-accent-bright);
+  border-color: var(--hm-accent);
+  background: var(--hm-accent-soft-bg);
+}
+
+.hm-viewport-note {
+  font-size: 10px;
+  color: #fbbf24;
+  padding: 0 4px;
 }

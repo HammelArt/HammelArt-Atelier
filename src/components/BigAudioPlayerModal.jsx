@@ -7,7 +7,6 @@ import {
   ListMusic,
   Mic2,
   Music2,
-  PanelRight,
   Pause,
   Pencil,
   Play,
@@ -71,7 +70,6 @@ const ORIGIN_LABELS = {
 export function BigAudioPlayerModal({
   isOpen,
   onClose,
-  onTransformSideplayer,
   onOpenTrackStudio,
   onPrioritizeTrack,
   curation,
@@ -569,16 +567,6 @@ export function BigAudioPlayerModal({
               {activeQueue.length > 0 && (
                 <span className="hm-bp-count-badge">{activeQueue.length}</span>
               )}
-            </button>
-
-            <button
-              type="button"
-              className="hm-bp-head-btn"
-              onClick={() => onTransformSideplayer?.()}
-              title="Transform into Sleek Sideplayer"
-            >
-              <PanelRight size={13} />
-              <span>Sideplayer</span>
             </button>
 
             <button
