@@ -20,6 +20,37 @@ export const FORMAT_OPTIONS = [
   { id: "mov", label: "MOV" },
 ];
 
+export const AUDIO_FORMAT_OPTIONS = [
+  { id: "mp3", label: "MP3" },
+  { id: "wav", label: "WAV" },
+  { id: "flac", label: "FLAC" },
+  { id: "ogg", label: "OGG" },
+  { id: "m4a", label: "M4A" },
+];
+
+export const AUDIO_ORIGIN_OPTIONS = [
+  { id: "comfyui", label: "ComfyUI" },
+  { id: "suno", label: "Suno" },
+  { id: "standard", label: "Standard" },
+  { id: "untagged", label: "Untagged" },
+];
+
+export const AUDIO_DURATION_PRESETS = [
+  { id: "any", label: "Any", min: "", max: "" },
+  { id: "lt60", label: "< 1m", min: "", max: "60" },
+  { id: "60-180", label: "1–3m", min: "60", max: "180" },
+  { id: "180-300", label: "3–5m", min: "180", max: "300" },
+  { id: "300+", label: "5m+", min: "300", max: "" },
+];
+
+export const BPM_PRESETS = [
+  { id: "any", label: "Any", min: "", max: "" },
+  { id: "lt95", label: "< 95", min: "", max: "95" },
+  { id: "95-125", label: "95–125", min: "95", max: "125" },
+  { id: "125-150", label: "125–150", min: "125", max: "150" },
+  { id: "150+", label: "150+", min: "150", max: "" },
+];
+
 export const SIZE_PRESETS = [
   { id: "any", label: "Any", min: "", max: "" },
   { id: "lt1", label: "< 1", min: "", max: "1" },
@@ -66,6 +97,12 @@ export const DEFAULT_ADVANCED_FILTER = {
   minDurationSec: "",
   maxDurationSec: "",
   hasAudio: "all", // "all" | "yes" | "no"
+  coverArt: "all", // "all" | "with" | "without" (Music)
+  audioOrigins: [], // subset of ["comfyui", "suno", "standard", "untagged"] (Music)
+  artist: "all",
+  genre: "all",
+  minBpm: "",
+  maxBpm: "",
   pinnedOnly: false,
   hasNoteOnly: false,
 };
@@ -89,6 +126,7 @@ export function cloneAdvancedFilter(src = DEFAULT_ADVANCED_FILTER) {
     formats: Array.isArray(f.formats) ? [...f.formats] : [],
     orientations: readOrientationsList(f),
     aspectPresets: Array.isArray(f.aspectPresets) ? [...f.aspectPresets] : [],
+    audioOrigins: Array.isArray(f.audioOrigins) ? [...f.audioOrigins] : [],
   };
   delete cloned.orientation;
   return cloned;
@@ -115,6 +153,11 @@ export function countActiveAdvancedFilters(f) {
   if (f.model && f.model !== "all") count += 1;
   if (f.minDurationSec !== "" || f.maxDurationSec !== "") count += 1;
   if (f.hasAudio && f.hasAudio !== "all") count += 1;
+  if (f.coverArt && f.coverArt !== "all") count += 1;
+  if (Array.isArray(f.audioOrigins) && f.audioOrigins.length > 0) count += 1;
+  if (f.artist && f.artist !== "all") count += 1;
+  if (f.genre && f.genre !== "all") count += 1;
+  if (f.minBpm !== "" || f.maxBpm !== "") count += 1;
   if (f.pinnedOnly) count += 1;
   if (f.hasNoteOnly) count += 1;
   return count;
@@ -227,7 +270,9 @@ export function matchesAdvancedFilter(item, f, opts = {}, nowSec = Date.now() / 
   const minDur = parseOptionalNum(f.minDurationSec);
   const maxDur = parseOptionalNum(f.maxDurationSec);
   if (minDur !== null || maxDur !== null) {
-    if (item.media_type !== "video") return false;
+    const isTimedMedia =
+      item.media_type === "video" || item.media_type === "audio" || Boolean(item.format_label);
+    if (!isTimedMedia) return false;
     const dur = Number(item.duration_sec) || 0;
     if (minDur !== null && dur < minDur) return false;
     if (maxDur !== null && dur > maxDur) return false;
@@ -237,6 +282,31 @@ export function matchesAdvancedFilter(item, f, opts = {}, nowSec = Date.now() / 
     if (item.media_type !== "video") return false;
     if (f.hasAudio === "yes" && !item.has_audio) return false;
     if (f.hasAudio === "no" && item.has_audio) return false;
+  }
+
+  if (f.coverArt === "with" && !item.has_cover) return false;
+  if (f.coverArt === "without" && item.has_cover) return false;
+
+  if (Array.isArray(f.audioOrigins) && f.audioOrigins.length > 0) {
+    const origin = item.audio_origin || (item.has_workflow ? "comfyui" : "standard");
+    if (!f.audioOrigins.includes(origin)) return false;
+  }
+
+  if (f.artist && f.artist !== "all") {
+    if (String(item.artist || "").trim() !== f.artist) return false;
+  }
+
+  if (f.genre && f.genre !== "all") {
+    if (String(item.genre || "").trim() !== f.genre) return false;
+  }
+
+  const minBpm = parseOptionalNum(f.minBpm);
+  const maxBpm = parseOptionalNum(f.maxBpm);
+  if (minBpm !== null || maxBpm !== null) {
+    const bpmVal = parseFloat(String(item.bpm || "").replace(/[^0-9.]/g, ""));
+    if (!Number.isFinite(bpmVal) || bpmVal <= 0) return false;
+    if (minBpm !== null && bpmVal < minBpm) return false;
+    if (maxBpm !== null && bpmVal > maxBpm) return false;
   }
 
   if (f.pinnedOnly && (!pinSet || !pinSet.has(key))) return false;
@@ -250,6 +320,7 @@ export function normalizeSavedFilterPreset(raw) {
   return {
     id: String(src.id || `fp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`),
     label: String(src.label || "Saved Filter").trim() || "Saved Filter",
+    world: src.world === "music" ? "music" : "visual",
     search: String(src.search || ""),
     searchFavOnly: Boolean(src.searchFavOnly),
     searchAllFolders: Boolean(src.searchAllFolders),
@@ -312,6 +383,17 @@ export function summarizeFilterPreset(preset) {
   }
   if (f.hasAudio === "yes") tags.push("Audio: Yes");
   else if (f.hasAudio === "no") tags.push("Audio: No");
+  if (f.coverArt === "with") tags.push("Has Cover");
+  else if (f.coverArt === "without") tags.push("Vinyl Only");
+  if (Array.isArray(f.audioOrigins) && f.audioOrigins.length > 0) {
+    const originLabels = new Map(AUDIO_ORIGIN_OPTIONS.map((o) => [o.id, o.label]));
+    tags.push(f.audioOrigins.map((id) => originLabels.get(id) || id).join(", "));
+  }
+  if (f.artist && f.artist !== "all") tags.push(f.artist);
+  if (f.genre && f.genre !== "all") tags.push(f.genre);
+  if (f.minBpm !== "" || f.maxBpm !== "") {
+    tags.push(`${f.minBpm || "0"}–${f.maxBpm || "∞"} BPM`);
+  }
   if (f.pinnedOnly) tags.push("Pinned");
   if (f.hasNoteOnly) tags.push("Has Note");
   return tags;
@@ -328,6 +410,7 @@ function stableAdvancedKey(f) {
   n.formats = [...n.formats].sort();
   n.orientations = [...n.orientations].sort();
   n.aspectPresets = [...n.aspectPresets].sort();
+  n.audioOrigins = [...n.audioOrigins].sort();
   return JSON.stringify(n);
 }
 
@@ -337,4 +420,209 @@ export function doesFilterPresetMatchCurrent(preset, current) {
   if (Boolean(preset.searchFavOnly) !== Boolean(current.searchFavOnly)) return false;
   if (Boolean(preset.searchAllFolders) !== Boolean(current.searchAllFolders)) return false;
   return stableAdvancedKey(preset.advancedFilter) === stableAdvancedKey(current.advancedFilter);
+}
+
+/**
+ * Build individual removable criterion pills representing all active search,
+ * scope toggles, and detailed filter rules (1 pill per atomic rule).
+ */
+export function buildActiveFilterPills(
+  { search = "", searchFavOnly = false, searchAllFolders = false, advancedFilter = null } = {},
+  { setSearch, setSearchFavOnly, setSearchAllFolders, setAdvancedFilter } = {}
+) {
+  const pills = [];
+  const patchAdv = (patch) =>
+    setAdvancedFilter?.((prev) => ({ ...cloneAdvancedFilter(prev), ...patch }));
+  const removeFromArr = (field, val) =>
+    setAdvancedFilter?.((prev) => {
+      const next = cloneAdvancedFilter(prev);
+      next[field] = (next[field] || []).filter((x) => x !== val);
+      return next;
+    });
+
+  const q = String(search || "").trim();
+  if (q) {
+    pills.push({ id: "search", kind: "search", label: `"${q}"`, onRemove: () => setSearch?.("") });
+  }
+  if (searchFavOnly) {
+    pills.push({ id: "fav", kind: "fav", label: "★ Favorites", onRemove: () => setSearchFavOnly?.(false) });
+  }
+  if (searchAllFolders) {
+    pills.push({
+      id: "globe",
+      kind: "globe",
+      label: "All Folders",
+      onRemove: () => setSearchAllFolders?.(false),
+    });
+  }
+
+  const f = advancedFilter || DEFAULT_ADVANCED_FILTER;
+  if (f.mediaType === "image" || f.mediaType === "video") {
+    pills.push({
+      id: "mediaType",
+      kind: "adv",
+      label: f.mediaType === "image" ? "Images" : "Videos",
+      onRemove: () => patchAdv({ mediaType: "all" }),
+    });
+  }
+  if (Array.isArray(f.formats)) {
+    for (const fmt of f.formats) {
+      pills.push({
+        id: `fmt_${fmt}`,
+        kind: "adv",
+        label: String(fmt).toUpperCase(),
+        onRemove: () => removeFromArr("formats", fmt),
+      });
+    }
+  }
+  if (f.model && f.model !== "all") {
+    pills.push({
+      id: "model",
+      kind: "adv",
+      label: f.model,
+      onRemove: () => patchAdv({ model: "all" }),
+    });
+  }
+  if (f.workflow === "with" || f.workflow === "without") {
+    pills.push({
+      id: "workflow",
+      kind: "adv",
+      label: f.workflow === "with" ? "With Workflow" : "No Workflow",
+      onRemove: () => patchAdv({ workflow: "all" }),
+    });
+  }
+  if (f.minSizeMb !== "" || f.maxSizeMb !== "") {
+    pills.push({
+      id: "size",
+      kind: "adv",
+      label: `${f.minSizeMb || "0"}–${f.maxSizeMb || "∞"} MB`,
+      onRemove: () => patchAdv({ minSizeMb: "", maxSizeMb: "" }),
+    });
+  }
+  if (f.minMp !== "" || f.maxMp !== "") {
+    pills.push({
+      id: "mp",
+      kind: "adv",
+      label: `${f.minMp || "0"}–${f.maxMp || "∞"} MP`,
+      onRemove: () => patchAdv({ minMp: "", maxMp: "" }),
+    });
+  }
+  if (f.minWidth !== "" || f.minHeight !== "") {
+    pills.push({
+      id: "dims",
+      kind: "adv",
+      label: `≥ ${f.minWidth || "?"}×${f.minHeight || "?"}`,
+      onRemove: () => patchAdv({ minWidth: "", minHeight: "" }),
+    });
+  }
+  for (const ori of readOrientationsList(f)) {
+    pills.push({
+      id: `ori_${ori}`,
+      kind: "adv",
+      label: ori[0].toUpperCase() + ori.slice(1),
+      onRemove: () => removeFromArr("orientations", ori),
+    });
+  }
+  if (Array.isArray(f.aspectPresets)) {
+    for (const ar of f.aspectPresets) {
+      pills.push({
+        id: `ar_${ar}`,
+        kind: "adv",
+        label: ar,
+        onRemove: () => removeFromArr("aspectPresets", ar),
+      });
+    }
+  }
+  if (f.datePreset && f.datePreset !== "all" && f.datePreset !== "custom") {
+    const dp = DATE_PRESETS.find((d) => d.id === f.datePreset);
+    pills.push({
+      id: "date",
+      kind: "adv",
+      label: dp ? dp.label : f.datePreset,
+      onRemove: () => patchAdv({ datePreset: "all", dateFrom: "", dateTo: "" }),
+    });
+  } else if (f.dateFrom || f.dateTo) {
+    pills.push({
+      id: "date",
+      kind: "adv",
+      label: `${f.dateFrom || "…"} → ${f.dateTo || "…"}`,
+      onRemove: () => patchAdv({ datePreset: "all", dateFrom: "", dateTo: "" }),
+    });
+  }
+  if (f.minDurationSec !== "" || f.maxDurationSec !== "") {
+    pills.push({
+      id: "dur",
+      kind: "adv",
+      label: `${f.minDurationSec || "0"}–${f.maxDurationSec || "∞"}s`,
+      onRemove: () => patchAdv({ minDurationSec: "", maxDurationSec: "" }),
+    });
+  }
+  if (f.hasAudio === "yes" || f.hasAudio === "no") {
+    pills.push({
+      id: "audio",
+      kind: "adv",
+      label: f.hasAudio === "yes" ? "Audio: Yes" : "Audio: No",
+      onRemove: () => patchAdv({ hasAudio: "all" }),
+    });
+  }
+  if (f.coverArt === "with" || f.coverArt === "without") {
+    pills.push({
+      id: "coverArt",
+      kind: "adv",
+      label: f.coverArt === "with" ? "Has Cover" : "Vinyl Only",
+      onRemove: () => patchAdv({ coverArt: "all" }),
+    });
+  }
+  if (Array.isArray(f.audioOrigins) && f.audioOrigins.length > 0) {
+    const originLabels = new Map(AUDIO_ORIGIN_OPTIONS.map((o) => [o.id, o.label]));
+    for (const orig of f.audioOrigins) {
+      pills.push({
+        id: `origin_${orig}`,
+        kind: "adv",
+        label: originLabels.get(orig) || orig,
+        onRemove: () => removeFromArr("audioOrigins", orig),
+      });
+    }
+  }
+  if (f.artist && f.artist !== "all") {
+    pills.push({
+      id: "artist",
+      kind: "adv",
+      label: f.artist,
+      onRemove: () => patchAdv({ artist: "all" }),
+    });
+  }
+  if (f.genre && f.genre !== "all") {
+    pills.push({
+      id: "genre",
+      kind: "adv",
+      label: f.genre,
+      onRemove: () => patchAdv({ genre: "all" }),
+    });
+  }
+  if (f.minBpm !== "" || f.maxBpm !== "") {
+    pills.push({
+      id: "bpm",
+      kind: "adv",
+      label: `${f.minBpm || "0"}–${f.maxBpm || "∞"} BPM`,
+      onRemove: () => patchAdv({ minBpm: "", maxBpm: "" }),
+    });
+  }
+  if (f.pinnedOnly) {
+    pills.push({
+      id: "pinned",
+      kind: "adv",
+      label: "Pinned",
+      onRemove: () => patchAdv({ pinnedOnly: false }),
+    });
+  }
+  if (f.hasNoteOnly) {
+    pills.push({
+      id: "hasNote",
+      kind: "adv",
+      label: "Has Note",
+      onRemove: () => patchAdv({ hasNoteOnly: false }),
+    });
+  }
+  return pills;
 }

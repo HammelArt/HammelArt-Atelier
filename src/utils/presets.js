@@ -76,6 +76,34 @@ export function normalizeSlideshowCfg(raw = {}) {
   };
 }
 
+export const DEFAULT_MUSIC = {
+  cardStyle: "record_2_3", // "record_2_3" | "sleeve_1_1" | "pure_cover" | "detail_list"
+  showCoverArt: true,
+  vinylPeek: true,
+  showPlayBtn: true,
+  showTitle: true,
+  showArtist: true,
+  showDuration: true,
+  showFormatBadge: true,
+  showWaveform: true,
+  cols: 5,
+  sizeFill: 92,
+  gap: 16,
+  cornerRadius: 14,
+  hoverFX: "pop",
+  edgeFade: true,
+  doubleClickAction: "player", // "player" | "editor"
+};
+
+export function normalizeMusicCfg(raw) {
+  const merged = {
+    ...DEFAULT_MUSIC,
+    ...(raw && typeof raw === "object" ? raw : {}),
+  };
+  merged.doubleClickAction = merged.doubleClickAction === "editor" ? "editor" : "player";
+  return merged;
+}
+
 export const BUILTIN_PRESETS = [
   {
     id: "snake_studio",
@@ -222,6 +250,105 @@ export function isPresetMatched(preset, engineMode, conveyorCfg, classicCfg, sli
   return Object.keys(base).every((k) => cur[k] === snap[k]);
 }
 
+/**
+ * Parse a query string into AND-groups of OR-alternatives plus `-excluded` terms.
+ * Supports:
+ * - Space or comma separated AND words: `woman, beautiful, blonde, Flux`
+ * - Exact quoted phrases: `"dark orchestral"`
+ * - Leading `-` exclusions: `-cartoon`, `-"low quality"`
+ * - `|` or standalone uppercase `OR` alternatives: `flux | sdxl`
+ */
+export function matchesSearchQuery(blob, query) {
+  const raw = String(query || "").trim();
+  if (!raw) return true;
+  const hay = String(blob || "").toLowerCase();
+
+  // Tokenize into { type: 'term'|'exclude'|'or', value: string }
+  const isDigit = (ch) => Boolean(ch && ch >= "0" && ch <= "9");
+  const isOrSlashAt = (idx) =>
+    raw[idx] === "/" && !(idx > 0 && isDigit(raw[idx - 1]) && idx + 1 < n && isDigit(raw[idx + 1]));
+
+  const tokens = [];
+  let i = 0;
+  const n = raw.length;
+  while (i < n) {
+    while (i < n && /[\s,]/.test(raw[i])) i += 1;
+    if (i >= n) break;
+
+    if (raw[i] === "|" || isOrSlashAt(i)) {
+      tokens.push({ type: "or" });
+      i += 1;
+      continue;
+    }
+
+    let neg = false;
+    if (raw[i] === "-" && i + 1 < n && !/[\s,|/]/.test(raw[i + 1])) {
+      neg = true;
+      i += 1;
+    }
+
+    if (raw[i] === '"') {
+      i += 1;
+      let phrase = "";
+      while (i < n && raw[i] !== '"') {
+        phrase += raw[i];
+        i += 1;
+      }
+      if (i < n && raw[i] === '"') i += 1;
+      const clean = phrase.trim().toLowerCase();
+      if (clean) tokens.push({ type: neg ? "exclude" : "term", value: clean });
+      continue;
+    }
+
+    let word = "";
+    while (i < n && !/[\s,|]/.test(raw[i]) && !isOrSlashAt(i)) {
+      word += raw[i];
+      i += 1;
+    }
+    if (!neg && word === "OR") {
+      tokens.push({ type: "or" });
+    } else {
+      const clean = word.toLowerCase();
+      if (clean) tokens.push({ type: neg ? "exclude" : "term", value: clean });
+    }
+  }
+
+  const excludes = [];
+  const groups = [];
+  let pendingOr = false;
+  for (const tok of tokens) {
+    if (tok.type === "exclude") {
+      excludes.push(tok.value);
+      pendingOr = false;
+    } else if (tok.type === "or") {
+      pendingOr = groups.length > 0;
+    } else if (tok.type === "term") {
+      if (pendingOr && groups.length > 0) {
+        groups[groups.length - 1].push(tok.value);
+      } else {
+        groups.push([tok.value]);
+      }
+      pendingOr = false;
+    }
+  }
+
+  for (let e = 0; e < excludes.length; e += 1) {
+    if (hay.includes(excludes[e])) return false;
+  }
+  for (let g = 0; g < groups.length; g += 1) {
+    const alts = groups[g];
+    let hit = false;
+    for (let a = 0; a < alts.length; a += 1) {
+      if (hay.includes(alts[a])) {
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) return false;
+  }
+  return true;
+}
+
 export function filterAndSortItems(
   rawItems,
   folderFilter,
@@ -241,7 +368,7 @@ export function filterAndSortItems(
     advancedFilter = null,
   } = curationOpts;
 
-  const q = (search || "").trim().toLowerCase();
+  const q = (search || "").trim();
   const effectiveSpec = searchAllFolders ? "ALL" : folderFilter;
   const wantsPurgatory = effectiveSpec === "__PURGATORY__";
   const hasAdv = Boolean(advancedFilter && countActiveAdvancedFilters(advancedFilter) > 0);
@@ -266,8 +393,8 @@ export function filterAndSortItems(
       const note = notesMap?.[key] || "";
       const blob = `${it.filename} ${it.search_blob || ""} ${it.raw_prompt || ""} ${
         it.model || ""
-      } ${it.model_short || ""} ${it.seed || ""} ${note}`.toLowerCase();
-      if (!blob.includes(q)) return false;
+      } ${it.model_short || ""} ${it.seed || ""} ${note}`;
+      if (!matchesSearchQuery(blob, q)) return false;
     }
     return true;
   });
@@ -297,4 +424,86 @@ export function filterAndSortItems(
     if (pinned.length > 0) return [...pinned, ...rest];
   }
   return list;
+}
+
+export function sortAudioTracksList(tracks = [], sortBy = "newest", pinSet = null) {
+  const list = [...tracks];
+  if (sortBy === "oldest") {
+    list.sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
+  } else if (sortBy === "az" || sortBy === "name") {
+    list.sort((a, b) => (a.title || a.filename || "").localeCompare(b.title || b.filename || ""));
+  } else if (sortBy === "za") {
+    list.sort((a, b) => (b.title || b.filename || "").localeCompare(a.title || a.filename || ""));
+  } else if (sortBy === "duration") {
+    list.sort((a, b) => (b.duration_sec || 0) - (a.duration_sec || 0));
+  } else if (sortBy === "size") {
+    list.sort((a, b) => (b.file_size_bytes || 0) - (a.file_size_bytes || 0));
+  } else {
+    list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+  }
+
+  if (pinSet && pinSet.size > 0 && list.length > 1) {
+    const pinned = [];
+    const rest = [];
+    for (let i = 0; i < list.length; i++) {
+      if (pinSet.has(itemKey(list[i]))) pinned.push(list[i]);
+      else rest.push(list[i]);
+    }
+    if (pinned.length > 0) return [...pinned, ...rest];
+  }
+  return list;
+}
+
+export function filterAndSortAudioTracks(tracks = [], opts = {}) {
+  const {
+    folderFilter = "ALL",
+    folderCombos = [],
+    formatFilter = "ALL",
+    searchQuery = "",
+    searchFavOnly = false,
+    searchAllFolders = false,
+    sortBy = "newest",
+    favSet = null,
+    pinSet = null,
+    purgatorySet = null,
+    notesMap = null,
+    isPurgatoryView = false,
+    advancedFilter = null,
+  } = opts;
+  const q = (searchQuery || "").trim();
+  const hasAdv = Boolean(!isPurgatoryView && advancedFilter && countActiveAdvancedFilters(advancedFilter) > 0);
+  const nowSec = hasAdv ? Date.now() / 1000 : 0;
+  const filtered = tracks.filter((t) => {
+    if (!t) return false;
+    const k = itemKey(t);
+    const isPurg = Boolean(purgatorySet && purgatorySet.has(k));
+    const isFav = Boolean(favSet && favSet.has(k));
+    if (isPurgatoryView) {
+      if (!isPurg) return false;
+    } else {
+      if (isPurg) return false;
+      if (searchFavOnly && !isFav) return false;
+      if (!searchAllFolders && folderFilter && folderFilter !== "ALL") {
+        if (!matchesFolderSpec(t, folderFilter, folderCombos, isFav, false, t.root_id || "root_1")) {
+          return false;
+        }
+      }
+      if (formatFilter !== "ALL" && (t.format_label || "").toUpperCase() !== formatFilter) {
+        return false;
+      }
+      if (hasAdv && !matchesAdvancedFilter(t, advancedFilter, { key: k, pinSet, notesMap }, nowSec)) {
+        return false;
+      }
+    }
+    if (q) {
+      const note = notesMap?.[k] || "";
+      const baseBlob =
+        t.search_blob ||
+        `${t.filename || ""} ${t.title || ""} ${t.artist || ""} ${t.album || ""} ${t.genre || ""} ${t.style_prompt || ""}`;
+      const fullBlob = note ? `${baseBlob} ${note}` : baseBlob;
+      if (!matchesSearchQuery(fullBlob, q)) return false;
+    }
+    return true;
+  });
+  return sortAudioTracksList(filtered, sortBy, isPurgatoryView ? null : pinSet);
 }

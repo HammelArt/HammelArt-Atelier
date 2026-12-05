@@ -3,17 +3,26 @@ import { Maximize2, Minimize2, ArrowLeftRight, Plus, X, FolderPlus } from "lucid
 import ConveyorBrick from "./ConveyorBrick";
 import ClassicGridEngine from "./ClassicGridEngine";
 import SlideshowEngine from "./SlideshowEngine";
-import { filterAndSortItems } from "../utils/presets";
+import { MusicEngine } from "./MusicEngine";
+import { filterAndSortItems, normalizeMusicCfg } from "../utils/presets";
 import { EMPTY_ZONE_FILTER, isFolderSpecUnmountedRoot } from "../utils/folderTree";
 import { useCuration } from "../utils/curation";
 import { MAX_ZONES, countZones, findZone, listZones } from "../utils/zoneTree";
 
 function SplitResizer({ dir, splitId, ratio, containerRef, onUpdateRatio }) {
+  const cleanupRef = useRef(null);
+
+  useEffect(() => () => {
+    cleanupRef.current?.();
+    cleanupRef.current = null;
+  }, []);
+
   const onPointerDown = (e) => {
     e.preventDefault();
     e.stopPropagation();
     const el = containerRef.current;
     if (!el) return;
+    cleanupRef.current?.();
 
     const onMove = (ev) => {
       const rect = el.getBoundingClientRect();
@@ -23,12 +32,18 @@ function SplitResizer({ dir, splitId, ratio, containerRef, onUpdateRatio }) {
           : (ev.clientY - rect.top) / Math.max(1, rect.height);
       onUpdateRatio(splitId, raw);
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("blur", cleanup);
+      if (cleanupRef.current === cleanup) cleanupRef.current = null;
     };
+    cleanupRef.current = cleanup;
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("blur", cleanup);
   };
 
   const pct = (ratio * 100).toFixed(3);
@@ -85,6 +100,17 @@ function ZoneLeafView({
   onOpenZoneDrawer,
   onOpenZoneTree,
   onResetZoneAll,
+  audioTracks = [],
+  audioFolders = [],
+  audioNeedsSetup = false,
+  audioLoading = false,
+  waveformStatus = null,
+  onOpenMountMusicModal,
+  onRefreshAudio,
+  onRevealAudioTrack,
+  onPrioritizeAudioTrack,
+  onOpenTrackStudio,
+  onOpenBigPlayer,
 }) {
   const isActive = zone.id === activeZoneId;
   const isBarHovered = zone.id === hoveredBarZoneId;
@@ -153,6 +179,52 @@ function ZoneLeafView({
   );
 
   const renderEngine = () => {
+    if (zone.engineMode === "music") {
+      const cfg = normalizeMusicCfg(zone.musicCfg);
+      const rawZFilter = zone.folderFilter;
+      const isKnownAudioFolder =
+        !rawZFilter ||
+        rawZFilter === "ALL" ||
+        rawZFilter === "__FAVORITES__" ||
+        typeof rawZFilter === "object" ||
+        (typeof rawZFilter === "string" && rawZFilter.endsWith("::*")) ||
+        audioFolders.includes(rawZFilter) ||
+        audioTracks.some((t) => t.scoped_subfolder === rawZFilter || (t.subfolder || "(Root)") === rawZFilter);
+      const zoneAudioFolder =
+        !rawZFilter || rawZFilter === EMPTY_ZONE_FILTER || !isKnownAudioFolder ? "ALL" : rawZFilter;
+      return (
+        <MusicEngine
+          tracks={audioTracks}
+          audioFolders={audioFolders}
+          audioNeedsSetup={audioNeedsSetup}
+          audioLoading={audioLoading}
+          waveformStatus={waveformStatus}
+          cfg={cfg}
+          compactZone={true}
+          folderFilter={zoneAudioFolder}
+          folderCombos={folderCombos}
+          searchQuery={globalSearch}
+          searchFavOnly={searchFavOnly}
+          searchAllFolders={searchAllFolders}
+          advancedFilter={advancedFilter}
+          sortBy={effectiveSort}
+          selectedKeys={selectedKeys}
+          vanishingKeys={vanishingKeys}
+          dragToMoveEnabled={dragToMoveEnabled}
+          onClearSelection={onClearSelection}
+          onCardClick={(e, tr, list) => onTileClick?.(e, tr, list)}
+          onBeginTileDrag={(tr, x, y) => onBeginTileDrag?.(tr, { x, y })}
+          onOpenMountMusicModal={onOpenMountMusicModal}
+          onRefreshAudio={onRefreshAudio}
+          onOpenCustomize={() => onOpenZoneDrawer?.(zone.id)}
+          onRevealTrack={onRevealAudioTrack}
+          onPrioritizeTrack={onPrioritizeAudioTrack}
+          onOpenTrackStudio={onOpenTrackStudio}
+          onOpenBigPlayer={onOpenBigPlayer}
+        />
+      );
+    }
+
     if (isEmptyAssignedZone || isUnmountedRootZone) {
       return (
         <div className="cb-zone-unmounted-wrap">
@@ -263,6 +335,7 @@ function ZoneLeafView({
           hoverFX={cfg.hoverFX}
           uncropHover={cfg.uncropHover ?? false}
           isActiveZone={isActive}
+          resetKey={`${zone.id}|${effectiveFolder}|${globalSearch}|${effectiveSort}|${shuffleSeed}`}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
           onTileClick={
@@ -319,7 +392,13 @@ function ZoneLeafView({
   const isSwapTarget = Boolean(swapSourceId && swapSourceId !== zone.id);
   const matchedPreset = allZonePresets?.find((p) => p.id === zone.activePresetId);
   const engineShort =
-    zone.engineMode === "slideshow" ? "Slideshow" : zone.engineMode === "classic" ? "Classic" : "Conveyor";
+    zone.engineMode === "music"
+      ? "Music"
+      : zone.engineMode === "slideshow"
+      ? "Slideshow"
+      : zone.engineMode === "classic"
+      ? "Classic"
+      : "Conveyor";
 
   return (
     <div
@@ -575,6 +654,17 @@ export default function ZoneWallRenderer({
   onOpenZoneDrawer,
   onOpenZoneTree,
   onResetZoneAll,
+  audioTracks = [],
+  audioFolders = [],
+  audioNeedsSetup = false,
+  audioLoading = false,
+  waveformStatus = null,
+  onOpenMountMusicModal,
+  onRefreshAudio,
+  onRevealAudioTrack,
+  onPrioritizeAudioTrack,
+  onOpenTrackStudio,
+  onOpenBigPlayer,
 }) {
   const zones = useMemo(() => listZones(tree), [tree]);
   const totalZones = countZones(tree);
@@ -623,6 +713,17 @@ export default function ZoneWallRenderer({
     onOpenZoneDrawer,
     onOpenZoneTree,
     onResetZoneAll,
+    audioTracks,
+    audioFolders,
+    audioNeedsSetup,
+    audioLoading,
+    waveformStatus,
+    onOpenMountMusicModal,
+    onRefreshAudio,
+    onRevealAudioTrack,
+    onPrioritizeAudioTrack,
+    onOpenTrackStudio,
+    onOpenBigPlayer,
   };
 
   if (soloZone) {

@@ -12,6 +12,36 @@ export const ACCENT_SLOTS = {
     accentBorder: "rgba(168, 85, 247, 0.45)",
     rgb: "168, 85, 247",
   },
+  codex_pink: {
+    id: "codex_pink",
+    name: "Codex-Pink",
+    accent: "#ec4899",
+    accentBright: "#f9a8d4",
+    accentGlow: "rgba(236, 72, 153, 0.38)",
+    accentSoftBg: "rgba(236, 72, 153, 0.14)",
+    accentBorder: "rgba(236, 72, 153, 0.45)",
+    rgb: "236, 72, 153",
+  },
+  crimson_red: {
+    id: "crimson_red",
+    name: "Crimson-Red",
+    accent: "#d91628",
+    accentBright: "#ff6b7d",
+    accentGlow: "rgba(217, 22, 40, 0.44)",
+    accentSoftBg: "rgba(185, 16, 32, 0.18)",
+    accentBorder: "rgba(217, 22, 40, 0.52)",
+    rgb: "217, 22, 40",
+  },
+  solar_amber: {
+    id: "solar_amber",
+    name: "Solar Amber",
+    accent: "#f59e0b",
+    accentBright: "#fde68a",
+    accentGlow: "rgba(245, 158, 11, 0.36)",
+    accentSoftBg: "rgba(245, 158, 11, 0.14)",
+    accentBorder: "rgba(245, 158, 11, 0.45)",
+    rgb: "245, 158, 11",
+  },
   darkroom_emerald: {
     id: "darkroom_emerald",
     name: "Darkroom Emerald",
@@ -31,16 +61,6 @@ export const ACCENT_SLOTS = {
     accentSoftBg: "rgba(56, 189, 248, 0.14)",
     accentBorder: "rgba(56, 189, 248, 0.45)",
     rgb: "56, 189, 248",
-  },
-  solar_amber: {
-    id: "solar_amber",
-    name: "Solar Amber",
-    accent: "#f59e0b",
-    accentBright: "#fde68a",
-    accentGlow: "rgba(245, 158, 11, 0.36)",
-    accentSoftBg: "rgba(245, 158, 11, 0.14)",
-    accentBorder: "rgba(245, 158, 11, 0.45)",
-    rgb: "245, 158, 11",
   },
   stealth_obsidian: {
     id: "stealth_obsidian",
@@ -77,11 +97,13 @@ export function applyThemeToDOM(
   root.setAttribute("data-btn-vibe", vibe);
   if (buttonCrispText) root.setAttribute("data-btn-crisp", "on");
   else root.removeAttribute("data-btn-crisp");
-  root.style.setProperty("--hm-accent", slot.accent);
-  root.style.setProperty("--hm-accent-bright", slot.accentBright);
-  root.style.setProperty("--hm-accent-glow", slot.accentGlow);
-  root.style.setProperty("--hm-accent-soft-bg", slot.accentSoftBg);
-  root.style.setProperty("--hm-accent-border", slot.accentBorder);
-  root.style.setProperty("--hm-accent-rgb", slot.rgb);
+  if (!root.hasAttribute("data-vfx-theme-rot")) {
+    root.style.setProperty("--hm-accent", slot.accent);
+    root.style.setProperty("--hm-accent-bright", slot.accentBright);
+    root.style.setProperty("--hm-accent-glow", slot.accentGlow);
+    root.style.setProperty("--hm-accent-soft-bg", slot.accentSoftBg);
+    root.style.setProperty("--hm-accent-border", slot.accentBorder);
+    root.style.setProperty("--hm-accent-rgb", slot.rgb);
+  }
   return slot;
 }

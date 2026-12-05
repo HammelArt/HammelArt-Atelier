@@ -2,8 +2,10 @@ import {
   DEFAULT_CONVEYOR,
   DEFAULT_CLASSIC,
   DEFAULT_SLIDESHOW,
+  DEFAULT_MUSIC,
   BUILTIN_PRESETS,
   normalizeSlideshowCfg,
+  normalizeMusicCfg,
 } from "./presets";
 
 const LEGACY_PRESET_MIGRATION = {
@@ -32,6 +34,7 @@ export function createZone(overrides = {}) {
     conveyorCfg: { ...DEFAULT_CONVEYOR },
     classicCfg: { ...DEFAULT_CLASSIC },
     slideshowCfg: normalizeSlideshowCfg(),
+    musicCfg: { ...DEFAULT_MUSIC, cols: 2 },
     activePresetId: "snake_studio",
     lastUserPresetId: null,
     ...overrides,
@@ -51,6 +54,8 @@ export function applyPresetObjectToZone(zone, preset) {
     next.classicCfg = { ...DEFAULT_CLASSIC, ...preset.cfg };
   } else if (mode === "slideshow") {
     next.slideshowCfg = normalizeSlideshowCfg(preset.cfg);
+  } else if (mode === "music") {
+    next.musicCfg = normalizeMusicCfg(preset.cfg);
   } else {
     next.conveyorCfg = { ...DEFAULT_CONVEYOR, ...preset.cfg };
   }
@@ -208,6 +213,7 @@ export function migrateZoneNode(node) {
       conveyorCfg: { ...DEFAULT_CONVEYOR, ...node.conveyorCfg },
       classicCfg: { ...DEFAULT_CLASSIC, ...node.classicCfg },
       slideshowCfg: normalizeSlideshowCfg(node.slideshowCfg),
+      musicCfg: normalizeMusicCfg(node.musicCfg),
       activePresetId: migratedPreset,
     };
   }

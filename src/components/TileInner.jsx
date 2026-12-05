@@ -84,9 +84,14 @@ export default function TileInner({
 
   // De-animate cleanly like a cursor-leave once radial lock releases (unless pointer is hovering)
   useEffect(() => {
+    const tileEl = fxRef.current?.closest?.(".cb-tile");
+    if (tileEl) tileEl.classList.toggle("is-radial-locked", isRadialLocked);
     if (!isRadialLocked && !slotHovered && fxRef.current) {
       fxRef.current.style.transform = "";
     }
+    return () => {
+      tileEl?.classList?.remove("is-radial-locked");
+    };
   }, [isRadialLocked, slotHovered]);
 
   // Compute unfolded dimensions centered inside the fixed slot hitbox

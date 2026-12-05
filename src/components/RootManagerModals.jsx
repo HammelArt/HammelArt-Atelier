@@ -1,10 +1,21 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AlertTriangle, CopyPlus, FolderInput, FolderPlus, HardDrive, Trash2, X } from "lucide-react";
-import { analyzeRootRemovalImpact, getRootPermaPins, parseScopedFolderPath } from "../utils/folderTree";
+import {
+  AlertTriangle,
+  CopyPlus,
+  FolderInput,
+  FolderPlus,
+  HardDrive,
+  Image as ImageIcon,
+  Music2,
+  Trash2,
+  X,
+} from "lucide-react";
+import { analyzeRootRemovalImpact, getRootPermaPins, normalizeRootKind, parseScopedFolderPath } from "../utils/folderTree";
 
-export function AddRootModal({ isOpen, onClose, onRootAdded }) {
+export function AddRootModal({ isOpen, defaultKind = "visual", onClose, onRootAdded }) {
   const [pathInput, setPathInput] = useState("");
   const [labelInput, setLabelInput] = useState("");
+  const [kindInput, setKindInput] = useState(() => normalizeRootKind(defaultKind));
   const [browsing, setBrowsing] = useState(false);
   const [adding, setAdding] = useState(false);
   const [scanProgress, setScanProgress] = useState(null);
@@ -14,12 +25,13 @@ export function AddRootModal({ isOpen, onClose, onRootAdded }) {
     if (isOpen) {
       setPathInput("");
       setLabelInput("");
+      setKindInput(normalizeRootKind(defaultKind));
       setStatusMsg(null);
       setScanProgress(null);
       setBrowsing(false);
       setAdding(false);
     }
-  }, [isOpen]);
+  }, [isOpen, defaultKind]);
 
   useEffect(() => {
     if (!isOpen || !adding) return undefined;
@@ -106,6 +118,7 @@ export function AddRootModal({ isOpen, onClose, onRootAdded }) {
         body: JSON.stringify({
           path: candidate,
           label: labelInput.trim() || deriveFolderName(candidate),
+          kind: kindInput,
         }),
       });
       const data = await res.json();
@@ -148,8 +161,46 @@ export function AddRootModal({ isOpen, onClose, onRootAdded }) {
           </button>
         </div>
 
-        <form onSubmit={handleMount} className="hm-root-modal-body">
-          <label className="hm-root-input-label" htmlFor="hm-add-root-path">
+        <form onSubmit={handleMount} className="hm-root-modal-body" autoComplete="off">
+          <div className="hm-root-kind-block">
+            <span className="hm-root-input-label">Library Type</span>
+            <div className="hm-drawer-seg-row" role="radiogroup" aria-label="Root Library Type">
+              <button
+                type="button"
+                className={`hm-drawer-seg-btn ${kindInput === "visual" ? "active" : ""}`}
+                onClick={() => setKindInput("visual")}
+                disabled={adding}
+              >
+                <ImageIcon size={12} /> Visual
+              </button>
+              <button
+                type="button"
+                className={`hm-drawer-seg-btn ${kindInput === "music" ? "active" : ""}`}
+                onClick={() => setKindInput("music")}
+                disabled={adding}
+              >
+                <Music2 size={12} /> Music
+              </button>
+              <button
+                type="button"
+                className={`hm-drawer-seg-btn ${kindInput === "hybrid" ? "active" : ""}`}
+                onClick={() => setKindInput("hybrid")}
+                disabled={adding}
+              >
+                <ImageIcon size={11} />
+                <Music2 size={11} /> Hybrid
+              </button>
+            </div>
+            <div className="hm-root-kind-hint">
+              {kindInput === "music"
+                ? "Audio files only (MP3, WAV, FLAC, OGG, M4A). Shown strictly in Music mode & Music zones."
+                : kindInput === "hybrid"
+                ? "Visuals appear in Visual modes; audio & cover art appear in Music mode cleanly separated."
+                : "Photos & videos only. Shown strictly in Classic, Conveyor, Slideshow & Visual zones."}
+            </div>
+          </div>
+
+          <label className="hm-root-input-label" htmlFor="hm-add-root-path" style={{ marginTop: 10 }}>
             Folder Path
           </label>
           <div className="hm-root-input-row">
@@ -157,12 +208,19 @@ export function AddRootModal({ isOpen, onClose, onRootAdded }) {
               id="hm-add-root-path"
               type="text"
               className="hm-root-input"
+              autoComplete="off"
               value={pathInput}
               onChange={(e) => {
                 const v = e.target.value;
                 setPathInput(v);
               }}
-              placeholder="e.g. E:\Photography or D:\Renders"
+              placeholder={
+                kindInput === "music"
+                  ? "e.g. C:\\Users\\Hammel\\Music\\Suno"
+                  : kindInput === "hybrid"
+                  ? "e.g. D:\\ComfyUI\\output"
+                  : "e.g. E:\\Photography or D:\\Renders"
+              }
               autoFocus
             />
             <button
@@ -183,6 +241,7 @@ export function AddRootModal({ isOpen, onClose, onRootAdded }) {
             type="text"
             className="hm-root-input"
             style={{ width: "100%" }}
+            autoComplete="off"
             value={labelInput}
             onChange={(e) => setLabelInput(e.target.value)}
             placeholder={deriveFolderName(pathInput) || "Auto from folder name"}
@@ -317,7 +376,16 @@ export function RemoveRootConfirmModal({
             <div>
               <h3 id="hm-remove-root-title">Remove Root Folder from Gallery?</h3>
               <p>
-                <HardDrive size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                {normalizeRootKind(root.kind) === "music" ? (
+                  <Music2 size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                ) : normalizeRootKind(root.kind) === "hybrid" ? (
+                  <span style={{ display: "inline-flex", gap: 2, verticalAlign: -1, marginRight: 4 }}>
+                    <ImageIcon size={10} />
+                    <Music2 size={10} />
+                  </span>
+                ) : (
+                  <ImageIcon size={11} style={{ verticalAlign: -1, marginRight: 4 }} />
+                )}
                 <strong>{root.label}</strong> ({root.path})
               </p>
             </div>

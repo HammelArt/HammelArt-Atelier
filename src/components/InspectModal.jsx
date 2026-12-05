@@ -69,6 +69,7 @@ export default function InspectModal({
   onRescueFromPurgatory,
   onBurnItem,
   onExitingChange,
+  onOpenWatermarkStudio,
 }) {
   const curation = useCuration();
   const favIcon = curation?.favIcon || "star";
@@ -1340,6 +1341,7 @@ export default function InspectModal({
         onSendToPurgatory: handlePurgatoryInsideLightbox,
         onRescueFromPurgatory: handleRescueInsideLightbox,
         onBurnItem: handleBurnInsideLightbox,
+        onOpenWatermarkStudio,
       }),
     };
   }, [
@@ -1358,6 +1360,7 @@ export default function InspectModal({
     handlePurgatoryInsideLightbox,
     handleRescueInsideLightbox,
     handleBurnInsideLightbox,
+    onOpenWatermarkStudio,
   ]);
 
   if (!payload || !activeItem) return null;

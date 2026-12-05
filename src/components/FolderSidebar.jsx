@@ -24,11 +24,16 @@ import {
   AlertTriangle,
   Eye,
   EyeOff,
+  Image as ImageIcon,
+  Music2,
+  Copy,
 } from "lucide-react";
 import {
   buildMultiRootTrees,
   formatCompactFolderSize,
+  normalizeRootKind,
   parseScopedFolderPath,
+  rootSupportsWorld,
   toScopedPath,
 } from "../utils/folderTree";
 import { itemKey } from "../utils/lightboxFlight";
@@ -88,10 +93,13 @@ function SidebarTreeNode({
   expandedSet,
   filterText,
   staticDroppable,
+  dropAllowed = true,
   isDraggingFiles,
   dragHoverTarget,
+  hoverGlowKeys = null,
   onToggleExpand,
   onSelectFolder,
+  onDoubleClickFolder,
   createTarget = null,
   renderCreateForm,
   renamingNode = null,
@@ -111,7 +119,8 @@ function SidebarTreeNode({
   const hasChildren = Boolean(node.children && node.children.length > 0);
   const isExpanded = expandedSet.has(nodeKey) || Boolean(filterText.trim());
   const isExactActive = activeScopedSpec === nodeKey;
-  const isDropHot = staticDroppable && isDraggingFiles && dragHoverTarget === nodeKey;
+  const isHoverOwner = Boolean(hoverGlowKeys && hoverGlowKeys.has(nodeKey));
+  const isDropHot = staticDroppable && dropAllowed && isDraggingFiles && dragHoverTarget === nodeKey;
   const isCreatingChildHere =
     Boolean(createTarget) &&
     createTarget.rootId === node.rootId &&
@@ -145,10 +154,14 @@ function SidebarTreeNode({
     <div className="hm-sb-branch">
       <div
         className={`hm-sb-row ${isExactActive ? "active" : ""} ${
+          isHoverOwner ? "is-hover-owner" : ""
+        } ${
           isDropHot ? "is-drop-hot" : ""
-        } ${isCtxTarget ? "is-ctx-target" : ""} ${isHiddenNode ? "is-hidden-folder" : ""}`}
+        } ${staticDroppable && isDraggingFiles && !dropAllowed ? "is-drop-disabled" : ""} ${
+          isCtxTarget ? "is-ctx-target" : ""
+        } ${isHiddenNode ? "is-hidden-folder" : ""}`}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
-        data-drop-folder={staticDroppable ? nodeKey : undefined}
+        data-drop-folder={staticDroppable && dropAllowed ? nodeKey : undefined}
         onContextMenu={(e) => {
           if (!onOpenContextMenu) return;
           e.preventDefault();
@@ -217,8 +230,9 @@ function SidebarTreeNode({
             <button
               type="button"
               className="hm-sb-row-btn"
-              onClick={() => onSelectFolder(nodeKey)}
-              title={`${node.path} (${node.totalCount} renders • ${formatCompactFolderSize(node.totalSizeMb)})`}
+              onClick={(e) => onSelectFolder(nodeKey, e)}
+              onDoubleClick={(e) => onDoubleClickFolder?.(nodeKey, e)}
+              title={`${node.path} (${node.totalCount} items • ${formatCompactFolderSize(node.totalSizeMb)})`}
             >
               {isExpanded && hasChildren ? (
                 <FolderOpen size={13} className="hm-sb-ficon" />
@@ -257,10 +271,13 @@ function SidebarTreeNode({
                 expandedSet={expandedSet}
                 filterText={filterText}
                 staticDroppable={staticDroppable}
+                dropAllowed={dropAllowed}
                 isDraggingFiles={isDraggingFiles}
                 dragHoverTarget={dragHoverTarget}
+                hoverGlowKeys={hoverGlowKeys}
                 onToggleExpand={onToggleExpand}
                 onSelectFolder={onSelectFolder}
+                onDoubleClickFolder={onDoubleClickFolder}
                 createTarget={createTarget}
                 renderCreateForm={renderCreateForm}
                 renamingNode={renamingNode}
@@ -283,9 +300,22 @@ function SidebarTreeNode({
 
 const SB_WIDTH_KEY = "argon_cb_folder_sb_width_v1";
 const SB_METRIC_KEY = "argon_cb_folder_sb_metric_v1";
+const SB_COLLAPSED_ROOTS_KEY = "argon_cb_sb_collapsed_roots_v1";
+const SB_EXPANDED_KEY = "argon_cb_sb_expanded_folders_v1";
 const SB_DEFAULT_W = 248;
 const SB_MIN_W = 190;
 const SB_MAX_W = 420;
+
+function loadStoredStringSet(storageKey) {
+  try {
+    const raw = localStorage.getItem(storageKey);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.map((x) => String(x))) : new Set();
+  } catch {
+    return new Set();
+  }
+}
 
 export default function FolderSidebar({
   mode = "off", // "off" | "hover" | "static"
@@ -293,17 +323,26 @@ export default function FolderSidebar({
   hidden = false,
   appMode = "classic",
   purgatoryOpen = false,
+  purgatoryTab = "visual",
+  duplicatesOpen = false,
+  duplicatesTab = "visual",
+  duplicateCount = null,
   rawItems = [],
+  audioTracks = [],
   roots = [],
   extraFoldersByRoot = {},
+  audioFoldersByRoot = {},
   singleFolderSpec = "ALL",
   zones = [],
   activeZoneId = null,
   folderCombos = [],
   purgatoryCount = 0,
   isDraggingFiles = false,
+  dragMediaFamily = "visual",
   dragHoverTarget = null,
+  hoverOwnerTargets = null,
   onSelectSpec,
+  onCrossModeSelect,
   onSelectZone,
   onHoverZone,
   onToggleMode,
@@ -312,11 +351,13 @@ export default function FolderSidebar({
   onRenameFolder,
   onDeleteFolder,
   onOpenFolderExplorer,
+  onWatermarkFolder,
   onRefresh,
   refreshing = false,
   activeRootPath = "",
   onOpenAddRootModal,
   onRequestRemoveRoot,
+  onChangeRootKind,
 }) {
   const curation = useCuration();
   const favSet = curation?.favSet;
@@ -344,8 +385,10 @@ export default function FolderSidebar({
   const [resizing, setResizing] = useState(false);
   const resizeCleanupRef = useRef(null);
   const [filterText, setFilterText] = useState("");
-  const [expandedSet, setExpandedSet] = useState(() => new Set());
-  const [collapsedRoots, setCollapsedRoots] = useState(() => new Set());
+  const [expandedSet, setExpandedSet] = useState(() => loadStoredStringSet(SB_EXPANDED_KEY));
+  const [collapsedRoots, setCollapsedRoots] = useState(() =>
+    loadStoredStringSet(SB_COLLAPSED_ROOTS_KEY)
+  );
   const [hiddenFolders, setHiddenFolders] = useState(loadHiddenFoldersSet);
   const [showHiddenRoots, setShowHiddenRoots] = useState(() => new Set());
   const [createTarget, setCreateTarget] = useState(null); // { rootId, parentSub }
@@ -368,19 +411,36 @@ export default function FolderSidebar({
 
   const isStatic = mode === "static";
   const isHover = mode === "hover";
-  const isWall = !purgatoryOpen && appMode === "wall";
+  const isWall = !purgatoryOpen && !duplicatesOpen && appMode === "wall";
   const selectedZone = zones.find((z) => z.id === activeZoneId) || zones[0];
   const activeZoneNum = Math.max(1, zones.findIndex((z) => z.id === selectedZone?.id) + 1);
-  const activeSpec = purgatoryOpen
+  const activeWorld = duplicatesOpen
+    ? duplicatesTab === "music"
+      ? "music"
+      : "visual"
+    : purgatoryOpen
+    ? purgatoryTab === "music"
+      ? "music"
+      : "visual"
+    : appMode === "music"
+    ? "music"
+    : isWall && selectedZone?.engineMode === "music"
+    ? "music"
+    : "visual";
+  const activeSpec = duplicatesOpen
+    ? "__DUPLICATES__"
+    : purgatoryOpen
     ? "__PURGATORY__"
     : isWall
     ? selectedZone?.folderFilter || "ALL"
     : singleFolderSpec || "ALL";
 
+  const worldSourceItems = activeWorld === "music" ? audioTracks : rawItems;
+
   const liveItems = useMemo(() => {
-    if (!purgatorySet || purgatorySet.size === 0) return rawItems;
-    return rawItems.filter((it) => !purgatorySet.has(itemKey(it)));
-  }, [rawItems, purgatorySet]);
+    if (!purgatorySet || purgatorySet.size === 0) return worldSourceItems;
+    return worldSourceItems.filter((it) => !purgatorySet.has(itemKey(it)));
+  }, [worldSourceItems, purgatorySet]);
 
   const { favCount, favSizeMb, liveSizeMb, purgatorySizeMb } = useMemo(() => {
     let lSize = 0;
@@ -396,28 +456,188 @@ export default function FolderSidebar({
     }
     let pSize = 0;
     if (purgatorySet && purgatorySet.size > 0) {
-      for (const it of rawItems) {
+      for (const it of worldSourceItems) {
         if (purgatorySet.has(itemKey(it))) {
           pSize += Number(it?.file_size_mb) || 0;
         }
       }
     }
     return { favCount: fCount, favSizeMb: fSize, liveSizeMb: lSize, purgatorySizeMb: pSize };
-  }, [liveItems, rawItems, favSet, purgatorySet]);
+  }, [liveItems, worldSourceItems, favSet, purgatorySet]);
 
-  const rootSections = useMemo(
-    () => buildMultiRootTrees(liveItems, roots, extraFoldersByRoot),
-    [liveItems, roots, extraFoldersByRoot]
-  );
+  const rootSections = useMemo(() => {
+    const vLive =
+      purgatorySet && purgatorySet.size > 0
+        ? rawItems.filter((it) => !purgatorySet.has(itemKey(it)))
+        : rawItems;
+    const aLive =
+      purgatorySet && purgatorySet.size > 0
+        ? audioTracks.filter((it) => !purgatorySet.has(itemKey(it)))
+        : audioTracks;
+    const effectiveRoots =
+      Array.isArray(roots) && roots.length > 0
+        ? roots
+        : vLive.length > 0
+        ? [{ id: "root_1", label: "Output", path: "", kind: "visual" }]
+        : [];
+    const out = [];
+    for (const r of effectiveRoots) {
+      const kind = normalizeRootKind(r?.kind);
+      const useAudio = kind === "music" || (kind === "hybrid" && activeWorld === "music");
+      const baseItems = (useAudio ? aLive : vLive).filter(
+        (it) => (it?.root_id || effectiveRoots[0]?.id) === r.id
+      );
+      const extras = (useAudio ? audioFoldersByRoot?.[r.id] : extraFoldersByRoot?.[r.id]) || [];
+      const built = buildMultiRootTrees(baseItems, [{ ...r, kind }], { [r.id]: extras });
+      if (built[0]) out.push(built[0]);
+    }
+    return out;
+  }, [roots, rawItems, audioTracks, extraFoldersByRoot, audioFoldersByRoot, purgatorySet, activeWorld]);
 
   const defaultRootId = roots[0]?.id || rootSections[0]?.root?.id || "root_1";
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_COLLAPSED_ROOTS_KEY, JSON.stringify(Array.from(collapsedRoots)));
+    } catch {}
+  }, [collapsedRoots]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SB_EXPANDED_KEY, JSON.stringify(Array.from(expandedSet)));
+    } catch {}
+  }, [expandedSet]);
+
+  const hoverGlowSets = useMemo(() => {
+    const glowRootIds = new Set();
+    const glowScopedKeys = new Set();
+    if (!Array.isArray(hoverOwnerTargets) || hoverOwnerTargets.length === 0) {
+      return { glowRootIds, glowScopedKeys };
+    }
+    const secMap = new Map(rootSections.map((s) => [s.root.id, s]));
+    const hasSearch = Boolean(filterText.trim());
+    for (const tgt of hoverOwnerTargets) {
+      if (!tgt) continue;
+      const rid = tgt.rootId || defaultRootId;
+      const sec = secMap.get(rid);
+      if (!sec) continue;
+      const rootCollapsed = collapsedRoots.has(rid) && !hasSearch;
+      if (rootCollapsed) {
+        glowRootIds.add(rid);
+        continue;
+      }
+      const rawSub = String(tgt.subfolder || "")
+        .replace(/\\/g, "/")
+        .replace(/^\/+|\/+$/g, "");
+      if (!rawSub || rawSub === "(Root)") {
+        if (sec.tree.rootNode.directCount > 0 || isStatic) {
+          glowScopedKeys.add(`${rid}::(Root)`);
+        } else {
+          glowRootIds.add(rid);
+        }
+        continue;
+      }
+      const parts = rawSub.split("/").filter(Boolean);
+      let visibleKey = null;
+      let acc = "";
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        acc = acc ? `${acc}/${parts[idx]}` : parts[idx];
+        const scoped = toScopedPath(acc, rid);
+        visibleKey = scoped;
+        if (!hasSearch && !expandedSet.has(scoped)) break;
+      }
+      if (visibleKey) glowScopedKeys.add(visibleKey);
+    }
+    return { glowRootIds, glowScopedKeys };
+  }, [hoverOwnerTargets, rootSections, collapsedRoots, expandedSet, filterText, defaultRootId, isStatic]);
+
+  const scrollerRef = useRef(null);
+  const [offscreenGlow, setOffscreenGlow] = useState({ above: null, below: null });
+
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return undefined;
+    const hasTargets =
+      hoverGlowSets.glowScopedKeys.size > 0 || hoverGlowSets.glowRootIds.size > 0;
+    if (!hasTargets) {
+      setOffscreenGlow((prev) => (prev.above || prev.below ? { above: null, below: null } : prev));
+      return undefined;
+    }
+
+    const measure = () => {
+      const box = scroller.getBoundingClientRect();
+      if (box.height <= 0) return;
+      const owners = scroller.querySelectorAll(
+        ".hm-sb-row.is-hover-owner, .hm-sb-root-head.is-hover-owner"
+      );
+      let nextAbove = null;
+      let nextBelow = null;
+      for (let i = 0; i < owners.length; i += 1) {
+        const el = owners[i];
+        const r = el.getBoundingClientRect();
+        const label =
+          el.querySelector(".hm-sb-name, .hm-sb-root-name")?.textContent?.trim() ||
+          "Matching folder";
+        if (r.bottom <= box.top + 8) {
+          if (!nextAbove) nextAbove = { label, idx: i };
+          else nextAbove = { ...nextAbove, count: (nextAbove.count || 1) + 1 };
+        } else if (r.top >= box.bottom - 8) {
+          if (!nextBelow) nextBelow = { label, idx: i };
+          else nextBelow = { ...nextBelow, count: (nextBelow.count || 1) + 1 };
+        }
+      }
+      setOffscreenGlow((prev) => {
+        const sameAbove =
+          prev.above?.label === nextAbove?.label && prev.above?.count === nextAbove?.count;
+        const sameBelow =
+          prev.below?.label === nextBelow?.label && prev.below?.count === nextBelow?.count;
+        if (sameAbove && sameBelow) return prev;
+        return { above: nextAbove, below: nextBelow };
+      });
+    };
+
+    const raf = requestAnimationFrame(measure);
+    scroller.addEventListener("scroll", measure, { passive: true });
+    window.addEventListener("resize", measure, { passive: true });
+    const ro =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => measure()) : null;
+    ro?.observe?.(scroller);
+    return () => {
+      cancelAnimationFrame(raf);
+      scroller.removeEventListener("scroll", measure);
+      window.removeEventListener("resize", measure);
+      ro?.disconnect?.();
+    };
+  }, [hoverGlowSets, collapsedRoots, expandedSet, filterText]);
+
+  const scrollToOffscreenGlow = (direction) => {
+    const scroller = scrollerRef.current;
+    if (!scroller) return;
+    const box = scroller.getBoundingClientRect();
+    const owners = scroller.querySelectorAll(
+      ".hm-sb-row.is-hover-owner, .hm-sb-root-head.is-hover-owner"
+    );
+    for (let i = 0; i < owners.length; i += 1) {
+      const el = owners[i];
+      const r = el.getBoundingClientRect();
+      if (direction === "above" && r.bottom <= box.top + 8) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+      if (direction === "below" && r.top >= box.bottom - 8) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        return;
+      }
+    }
+  };
 
   const activeScopedSpec = useMemo(() => {
     if (typeof activeSpec !== "string") return "";
     if (
       activeSpec === "ALL" ||
       activeSpec === "__FAVORITES__" ||
-      activeSpec === "__PURGATORY__"
+      activeSpec === "__PURGATORY__" ||
+      activeSpec === "__DUPLICATES__"
     ) {
       return activeSpec;
     }
@@ -947,6 +1167,9 @@ export default function FolderSidebar({
       onMouseEnter={isHover ? scheduleHoverOpen : undefined}
       onMouseLeave={isHover ? scheduleHoverClose : undefined}
     >
+      <div className="hm-vfx-drawer-bg" aria-hidden="true">
+        <canvas className="hm-vfx-drawer-canvas" />
+      </div>
       {isStatic && (
         <div
           className="hm-sb-resizer"
@@ -1077,8 +1300,24 @@ export default function FolderSidebar({
         )}
       </div>
 
-      {/* Scrollable Tree */}
-      <div className="hm-sb-scroll">
+      {/* Scrollable Tree with Off-Screen Glow Indicators */}
+      <div className="hm-sb-scroll-wrap">
+        {offscreenGlow.above && (
+          <button
+            type="button"
+            className="hm-sb-glow-edge is-above"
+            onClick={() => scrollToOffscreenGlow("above")}
+            title={`Jump to glowing folder above (${offscreenGlow.above.label})`}
+          >
+            <span className="hm-sb-glow-arrow" aria-hidden="true">▲</span>
+            <span className="hm-sb-glow-lbl">
+              {offscreenGlow.above.label}
+              {offscreenGlow.above.count > 1 ? ` (+${offscreenGlow.above.count - 1})` : ""}
+            </span>
+          </button>
+        )}
+
+      <div className="hm-sb-scroll" ref={scrollerRef}>
         {/* Sticky Quick Entries */}
         <div className="hm-sb-section">
           <div className={`hm-sb-quick-row ${activeSpec === "__FAVORITES__" ? "active" : ""}`}>
@@ -1128,6 +1367,26 @@ export default function FolderSidebar({
             </div>
           )}
 
+          <div className={`hm-sb-quick-row is-dup ${activeSpec === "__DUPLICATES__" ? "active" : ""}`}>
+            <button
+              type="button"
+              className="hm-sb-row-btn"
+              onClick={() => onSelectSpec("__DUPLICATES__")}
+              title="Scan mounted libraries for exact SHA-256 duplicates"
+            >
+              <Copy size={12} style={{ color: "var(--hm-accent-bright)" }} />
+              <span className="hm-sb-name">Duplicates</span>
+            </button>
+            {duplicateCount !== null && duplicateCount !== undefined && (
+              <span
+                className={`hm-sb-count ${duplicateCount > 0 ? "is-dup-nonzero" : ""}`}
+                title={`${duplicateCount} exact duplicate group${duplicateCount === 1 ? "" : "s"}`}
+              >
+                {duplicateCount}
+              </span>
+            )}
+          </div>
+
           <div className={`hm-sb-quick-row ${activeSpec === "ALL" ? "active" : ""}`}>
             <button
               type="button"
@@ -1166,25 +1425,72 @@ export default function FolderSidebar({
         <div className={`hm-sb-roots-stack ${multiRoot ? "is-multi" : ""}`}>
           {rootSections.map((sec) => {
             const rid = sec.root.id;
+            const rootKind = normalizeRootKind(sec.root.kind);
+            const isMatchingWorld = rootSupportsWorld(rootKind, activeWorld);
+            const canDropHere = !isDraggingFiles || rootSupportsWorld(rootKind, dragMediaFamily);
             const rootAllSpec = `${rid}::*`;
             const rootTopSpec = `${rid}::(Root)`;
             const isRootCollapsed = collapsedRoots.has(rid) && !filterText.trim();
             const isRootAllActive = activeScopedSpec === rootAllSpec;
-            const isRootDropHot = isStatic && isDraggingFiles && dragHoverTarget === rootTopSpec;
+            const isRootDropHot = isStatic && canDropHere && isDraggingFiles && dragHoverTarget === rootTopSpec;
             const hiddenCountInRoot = countHiddenNodes(sec.tree.rootNode.children, hiddenFolders);
             const showHidden = showHiddenRoots.has(rid);
+
+            const handlePickInRoot = (spec, labelText, immediate = false, ev = null) => {
+              if (isMatchingWorld || !onCrossModeSelect) {
+                onSelectSpec(spec);
+                return;
+              }
+              let px = ev?.clientX;
+              let py = ev?.clientY;
+              if ((!px && !py) && ev?.currentTarget?.getBoundingClientRect) {
+                const r = ev.currentTarget.getBoundingClientRect();
+                px = Math.round(r.left + r.width * 0.5);
+                py = Math.round(r.top + r.height * 0.5);
+              }
+              onCrossModeSelect({
+                targetWorld: rootKind === "music" ? "music" : "visual",
+                spec,
+                rootLabel: sec.root.label,
+                folderLabel: labelText || sec.root.label,
+                immediate,
+                x: px,
+                y: py,
+              });
+            };
 
             return (
               <section
                 key={rid}
-                className={`hm-sb-root-card ${isRootAllActive ? "is-root-active" : ""}`}
-                aria-label={`Root folder ${sec.root.label}`}
+                className={`hm-sb-root-card is-kind-${rootKind} ${
+                  !isMatchingWorld ? "is-cross-world" : ""
+                } ${isStatic && isDraggingFiles && !canDropHere ? "is-drop-disabled" : ""} ${
+                  isRootAllActive ? "is-root-active" : ""
+                }`}
+                aria-label={`Root folder ${sec.root.label} (${rootKind})`}
               >
                 <div
                   className={`hm-sb-root-head ${isRootAllActive ? "active" : ""} ${
+                    hoverGlowSets.glowRootIds.has(rid) ? "is-hover-owner" : ""
+                  } ${
                     isRootDropHot ? "is-drop-hot" : ""
                   }`}
-                  data-drop-folder={isStatic ? rootTopSpec : undefined}
+                  data-drop-folder={isStatic && canDropHere ? rootTopSpec : undefined}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    openContextMenu(e.clientX, e.clientY, {
+                      isRootHeader: true,
+                      isVirtualRoot: true,
+                      rootId: rid,
+                      rootKind,
+                      path: "(Root)",
+                      scopedPath: rootTopSpec,
+                      name: sec.root.label,
+                      totalCount: sec.totalCount,
+                      totalSizeMb: sec.totalSizeMb,
+                    });
+                  }}
                 >
                   <button
                     type="button"
@@ -1201,10 +1507,20 @@ export default function FolderSidebar({
                   <button
                     type="button"
                     className="hm-sb-root-title-btn"
-                    onClick={() => onSelectSpec(rootAllSpec)}
-                    title={`Show all folders inside ${sec.root.path || sec.root.label} (${sec.totalCount} renders • ${formatCompactFolderSize(sec.totalSizeMb)})`}
+                    onClick={(e) => handlePickInRoot(rootAllSpec, sec.root.label, false, e)}
+                    onDoubleClick={(e) => handlePickInRoot(rootAllSpec, sec.root.label, true, e)}
+                    title={`${sec.root.path || sec.root.label} (${rootKind.toUpperCase()} • ${sec.totalCount} items • ${formatCompactFolderSize(sec.totalSizeMb)})`}
                   >
-                    <HardDrive size={12} className="hm-sb-drive-icon" />
+                    {rootKind === "music" ? (
+                      <Music2 size={12} className="hm-sb-drive-icon is-music" />
+                    ) : rootKind === "hybrid" ? (
+                      <span className="hm-sb-hybrid-ico" title="Hybrid Root (Visual + Music)">
+                        <ImageIcon size={10} className="hm-sb-drive-icon is-visual" />
+                        <Music2 size={10} className="hm-sb-drive-icon is-music" />
+                      </span>
+                    ) : (
+                      <ImageIcon size={12} className="hm-sb-drive-icon is-visual" />
+                    )}
                     <span className="hm-sb-root-label">{sec.root.label}</span>
                   </button>
 
@@ -1278,12 +1594,16 @@ export default function FolderSidebar({
                     {(sec.tree.rootNode.directCount > 0 || isStatic) && (
                       <div
                         className={`hm-sb-row ${activeScopedSpec === rootTopSpec ? "active" : ""} ${
-                          isStatic && isDraggingFiles && dragHoverTarget === rootTopSpec
+                          hoverGlowSets.glowScopedKeys.has(rootTopSpec) ? "is-hover-owner" : ""
+                        } ${
+                          isStatic && canDropHere && isDraggingFiles && dragHoverTarget === rootTopSpec
                             ? "is-drop-hot"
                             : ""
-                        } ${ctxMenu?.node?.scopedPath === rootTopSpec ? "is-ctx-target" : ""}`}
+                        } ${isStatic && isDraggingFiles && !canDropHere ? "is-drop-disabled" : ""} ${
+                          ctxMenu?.node?.scopedPath === rootTopSpec ? "is-ctx-target" : ""
+                        }`}
                         style={{ paddingLeft: "8px" }}
-                        data-drop-folder={isStatic ? rootTopSpec : undefined}
+                        data-drop-folder={isStatic && canDropHere ? rootTopSpec : undefined}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           e.stopPropagation();
@@ -1302,8 +1622,11 @@ export default function FolderSidebar({
                         <button
                           type="button"
                           className="hm-sb-row-btn"
-                          onClick={() => onSelectSpec(rootTopSpec)}
-                          title={`Loose renders sitting directly inside ${sec.root.path || sec.root.label} (${sec.tree.rootNode.directCount} renders • ${formatCompactFolderSize(sec.tree.rootNode.directSizeMb)})`}
+                          onClick={(e) => handlePickInRoot(rootTopSpec, `${sec.root.label} · (Root)`, false, e)}
+                          onDoubleClick={(e) =>
+                            handlePickInRoot(rootTopSpec, `${sec.root.label} · (Root)`, true, e)
+                          }
+                          title={`Loose items sitting directly inside ${sec.root.path || sec.root.label} (${sec.tree.rootNode.directCount} • ${formatCompactFolderSize(sec.tree.rootNode.directSizeMb)})`}
                         >
                           <Folder size={13} className="hm-sb-ficon" />
                           <span className="hm-sb-name">(Root)</span>
@@ -1328,10 +1651,19 @@ export default function FolderSidebar({
                         expandedSet={expandedSet}
                         filterText={filterText}
                         staticDroppable={isStatic}
+                        dropAllowed={canDropHere}
                         isDraggingFiles={isDraggingFiles}
                         dragHoverTarget={dragHoverTarget}
+                        hoverGlowKeys={hoverGlowSets.glowScopedKeys}
                         onToggleExpand={toggleExpand}
-                        onSelectFolder={onSelectSpec}
+                        onSelectFolder={(sp, ev) => {
+                          const sub = sp.includes("::") ? sp.split("::").slice(1).join("::") : sp;
+                          handlePickInRoot(sp, `${sec.root.label} · ${sub}`, false, ev);
+                        }}
+                        onDoubleClickFolder={(sp, ev) => {
+                          const sub = sp.includes("::") ? sp.split("::").slice(1).join("::") : sp;
+                          handlePickInRoot(sp, `${sec.root.label} · ${sub}`, true, ev);
+                        }}
                         createTarget={createTarget}
                         renderCreateForm={renderInlineCreateForm}
                         renamingNode={renamingNode}
@@ -1402,6 +1734,22 @@ export default function FolderSidebar({
         )}
       </div>
 
+        {offscreenGlow.below && (
+          <button
+            type="button"
+            className="hm-sb-glow-edge is-below"
+            onClick={() => scrollToOffscreenGlow("below")}
+            title={`Jump to glowing folder below (${offscreenGlow.below.label})`}
+          >
+            <span className="hm-sb-glow-arrow" aria-hidden="true">▼</span>
+            <span className="hm-sb-glow-lbl">
+              {offscreenGlow.below.label}
+              {offscreenGlow.below.count > 1 ? ` (+${offscreenGlow.below.count - 1})` : ""}
+            </span>
+          </button>
+        )}
+      </div>
+
       {/* Footer Launcher for Multi-Branch Combo Builder */}
       <div className="hm-sb-foot">
         <button
@@ -1436,6 +1784,28 @@ export default function FolderSidebar({
                     {ctxMenu.node.totalCount} · {formatCompactFolderSize(ctxMenu.node.totalSizeMb)}
                   </span>
                 </div>
+
+                {ctxMenu.node.isRootHeader && onChangeRootKind && (
+                  <div className="hm-sb-ctx-kind-block">
+                    <div className="hm-sb-ctx-kind-label">Library Type</div>
+                    <div className="hm-sb-ctx-kind-row">
+                      {["visual", "music", "hybrid"].map((k) => (
+                        <button
+                          key={k}
+                          type="button"
+                          className={`hm-sb-ctx-kind-pill ${ctxMenu.node.rootKind === k ? "active" : ""}`}
+                          onClick={() => {
+                            const rId = ctxMenu.node.rootId;
+                            setCtxMenu(null);
+                            onChangeRootKind(rId, k);
+                          }}
+                        >
+                          {k === "visual" ? "Visual" : k === "music" ? "Music" : "Hybrid"}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                )}
 
                 {onCreateFolder && (
                   <button
@@ -1480,6 +1850,26 @@ export default function FolderSidebar({
                   >
                     <ExternalLink size={13} />
                     <span>Open in Explorer</span>
+                  </button>
+                )}
+
+                {onWatermarkFolder && ctxMenu.node.rootKind !== "music" && appMode !== "music" && (
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="hm-sb-ctx-item"
+                    onClick={() => {
+                      const target = ctxMenu.node;
+                      setCtxMenu(null);
+                      onWatermarkFolder({
+                        rootId: target.rootId,
+                        subfolder: target.isVirtualRoot ? "" : target.path,
+                        name: target.name,
+                      });
+                    }}
+                  >
+                    <Sparkles size={13} />
+                    <span>Watermark this Folder…</span>
                   </button>
                 )}
 

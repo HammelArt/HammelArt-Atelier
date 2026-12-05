@@ -111,6 +111,50 @@ async function renderCleanPngBlob(item) {
   }
 }
 
+export async function copyWatermarkedImageToClipboard(item, presetId = null) {
+  if (!item || item.media_type === "video") {
+    return { ok: false, message: "Video files cannot be copied with image watermark" };
+  }
+  if (!navigator.clipboard?.write || typeof ClipboardItem === "undefined") {
+    return { ok: false, message: "Clipboard image write not supported in this browser" };
+  }
+  let usedPresetName = "";
+  const blobPromise = (async () => {
+    const res = await fetch("/api/watermarks/render", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        root_id: item.root_id || "",
+        subfolder: item.subfolder || "",
+        filename: item.filename || "",
+        preset_id: presetId || "",
+        format: "png",
+      }),
+    });
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData?.error || `HTTP ${res.status}`);
+    }
+    usedPresetName = res.headers.get("X-Watermark-Preset") || "";
+    return await res.blob();
+  })();
+  try {
+    await navigator.clipboard.write([
+      new ClipboardItem({
+        "image/png": blobPromise,
+      }),
+    ]);
+    return {
+      ok: true,
+      message: usedPresetName
+        ? `Copied watermarked PNG ("${usedPresetName}")`
+        : "Copied watermarked PNG to clipboard",
+    };
+  } catch {
+    return { ok: false, message: "Clipboard permission or watermark render failed" };
+  }
+}
+
 export async function copyCleanImageToClipboard(item) {
   if (!item || item.media_type === "video") {
     return { ok: false, message: "Video files cannot be copied as clean PNG" };
@@ -474,6 +518,15 @@ export function CurationProvider({ children }) {
     [showToast]
   );
 
+  const copyWatermarkedImage = useCallback(
+    async (item, presetId = null) => {
+      const res = await copyWatermarkedImageToClipboard(item, presetId);
+      showToast(res.message);
+      return res.ok;
+    },
+    [showToast]
+  );
+
   const value = useMemo(
     () => ({
       favorites: state.favorites,
@@ -510,6 +563,7 @@ export function CurationProvider({ children }) {
       videoBadgeMode: state.videoBadgeMode || "always",
       setVideoBadgeMode,
       copyCleanImage,
+      copyWatermarkedImage,
       showToast,
       radialLockedKey,
       setRadialLockedKey,
@@ -546,6 +600,7 @@ export function CurationProvider({ children }) {
       toggleCardLabel,
       setVideoBadgeMode,
       copyCleanImage,
+      copyWatermarkedImage,
       showToast,
       radialLockedKey,
     ]

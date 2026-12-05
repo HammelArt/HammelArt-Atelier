@@ -10,6 +10,10 @@ import {
   FolderSearch,
   Power,
   Trash2,
+  SlidersHorizontal,
+  Bookmark,
+  Globe,
+  RotateCcw,
 } from "lucide-react";
 import { HAMMELART_CREST_PATH } from "../theme";
 import {
@@ -131,7 +135,8 @@ const TABS = [
   { id: "modes", num: "03", label: "Mode Overview" },
   { id: "shortcuts", num: "04", label: "Shortcuts & Controls" },
   { id: "comfy", num: "05", label: "ComfyUI" },
-  { id: "updates", num: "06", label: "Updates" },
+  { id: "search", num: "06", label: "Search & Filters" },
+  { id: "updates", num: "07", label: "Updates" },
 ];
 
 const SHORTCUT_GROUPS = [
@@ -343,7 +348,7 @@ export default function WelcomeModal({
       return {
         mode: "stack",
         activeTabKey: "new",
-        heading: `What's New Since v${updateInfo?.currentVersion || "0.9.6-beta.1"} (${newerReleases.length} releases)`,
+        heading: `What's New Since v${updateInfo?.currentVersion || "0.9.7-beta"} (${newerReleases.length} releases)`,
         publishedAt: newerReleases[0]?.publishedAt || "",
         url: newerReleases[0]?.url || fallbackUrl,
         items: newerReleases,
@@ -1114,6 +1119,177 @@ export default function WelcomeModal({
             );
           })()}
 
+          {activeTab === "search" && (
+            <div className="hm-welcome-pane" data-pane="search">
+              <div className="hm-sc-grid hm-search-guide-grid">
+                <section className="hm-sc-card" style={{ "--sc-accent": "#a855f7" }}>
+                  <div className="hm-sc-card-head">
+                    <div className="hm-sc-card-title">
+                      <span className="hm-welcome-mode-pill" style={{ "--mode-accent": "#a855f7" }}>
+                        Query Syntax
+                      </span>
+                      <h3>Multi-Keyword Search Engine</h3>
+                    </div>
+                    <span className="hm-sc-count">4 rules</span>
+                  </div>
+                  <div className="hm-sc-list">
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">woman blonde Flux</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Space or comma (<code>woman, blonde, Flux</code>) requires ALL words anywhere
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">&quot;dark orchestral&quot;</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Double quotes match exact contiguous words &amp; spaces
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">-cartoon</kbd>
+                        <kbd className="hm-sc-kbd">-&quot;low quality&quot;</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Prefix with minus to exclude unwanted words or phrases
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">woman/skirt</kbd>
+                        <kbd className="hm-sc-kbd">flux | sdxl</kbd>
+                        <kbd className="hm-sc-kbd">OR</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Slash, pipe, or uppercase <code>OR</code> matches either term (ratios like <code>16/9</code> &amp; quotes stay literal)
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="hm-sc-card" style={{ "--sc-accent": "#22d3ee" }}>
+                  <div className="hm-sc-card-head">
+                    <div className="hm-sc-card-title">
+                      <span className="hm-welcome-mode-pill" style={{ "--mode-accent": "#22d3ee" }}>
+                        Indexed Fields
+                      </span>
+                      <h3>What Search Looks Inside</h3>
+                    </div>
+                    <span className="hm-sc-count">2 worlds</span>
+                  </div>
+                  <div className="hm-sc-list">
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">Visual Media</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Filename, subfolder, full prompt, model, LoRAs, sampler, scheduler, VAE, seed &amp; your Notes
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">Music Tracks</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Filename, subfolder, title, artist, album, genre, style prompt, lyrics, format &amp; your Notes
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">Purgatory</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Full multi-keyword filtering works live inside both Visual and Music Purgatory tabs
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="hm-sc-card" style={{ "--sc-accent": "#38bdf8" }}>
+                  <div className="hm-sc-card-head">
+                    <div className="hm-sc-card-title">
+                      <span className="hm-welcome-mode-pill" style={{ "--mode-accent": "#38bdf8" }}>
+                        Topbar Bubble
+                      </span>
+                      <h3>The 5 Filter Buttons</h3>
+                    </div>
+                    <span className="hm-sc-count">Static</span>
+                  </div>
+                  <div className="hm-sc-list">
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">★</kbd>
+                        <kbd className="hm-sc-kbd"><Globe size={11} /></kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Filter to Favorites Only (★) or expand search across ALL mounted folders (<Globe size={10} />)
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd"><SlidersHorizontal size={11} /></kbd>
+                        <kbd className="hm-sc-kbd"><Bookmark size={11} /></kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Detailed Filters modal (MP, aspect, date, model, workflow) &amp; pull-down Saved Presets Drawer
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd"><RotateCcw size={11} /></kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Reset All — glows whenever any filter is active and clears everything cleanly back to idle
+                      </span>
+                    </div>
+                  </div>
+                </section>
+
+                <section className="hm-sc-card" style={{ "--sc-accent": "#f472b6" }}>
+                  <div className="hm-sc-card-head">
+                    <div className="hm-sc-card-title">
+                      <span className="hm-welcome-mode-pill" style={{ "--mode-accent": "#f472b6" }}>
+                        Filter Drawer
+                      </span>
+                      <h3>Pull-Tab Ribbon &amp; Presets</h3>
+                    </div>
+                    <span className="hm-sc-count">Live</span>
+                  </div>
+                  <div className="hm-sc-list">
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">▼ / ▲ Ribbon</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Click the subtle ribbon under the Search bubble (or Bookmark) to pin open the Filter Drawer
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">Single Pill ×</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Remove individual criteria without resetting the rest; presets fall back to None cleanly
+                      </span>
+                    </div>
+                    <div className="hm-sc-row">
+                      <div className="hm-sc-keys">
+                        <kbd className="hm-sc-kbd">Clear Text ×</kbd>
+                      </div>
+                      <span className="hm-sc-desc">
+                        Tiny × inside the input clears only typed text while leaving toggle &amp; preset filters intact
+                      </span>
+                    </div>
+                  </div>
+                </section>
+              </div>
+            </div>
+          )}
+
           {activeTab === "updates" && (
             <div className="hm-welcome-pane" data-pane="updates">
               <div className="hm-update-status-card">
@@ -1121,7 +1297,7 @@ export default function WelcomeModal({
                   <div className="hm-root-label">HAMMELART ATELIER RELEASE TRACKER</div>
                   <div className="hm-update-title-row">
                     <span className="hm-update-ver-pill">
-                      Installed: v{updateInfo?.currentVersion || "0.9.6-beta.1"}
+                      Installed: v{updateInfo?.currentVersion || "0.9.7-beta"}
                     </span>
                     <span className="hm-update-mode-pill">
                       {updateInfo?.installMode === "git" ? "Git Sync Install" : "Portable ZIP Install"}

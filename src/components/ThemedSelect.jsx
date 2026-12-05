@@ -60,6 +60,8 @@ export default function ThemedSelect({
   const [pos, setPos] = useState({ left: 0, top: 0, width: 200, maxHeight: 260, flipUp: false });
   const triggerRef = useRef(null);
   const menuRef = useRef(null);
+  const scrollContainerRef = useRef(null);
+  const activeItemRef = useRef(null);
 
   const normalizedOptions = useMemo(() => {
     if (Array.isArray(options)) return options;
@@ -94,6 +96,16 @@ export default function ThemedSelect({
     if (!open) return;
     updatePosition();
 
+    // Auto-scroll long variation menus cleanly to center the active option
+    let scrollRaf = requestAnimationFrame(() => {
+      const sc = scrollContainerRef.current;
+      const act = activeItemRef.current;
+      if (sc && act) {
+        const targetTop = act.offsetTop - Math.max(0, (sc.clientHeight - act.offsetHeight) * 0.5);
+        sc.scrollTop = Math.max(0, targetTop);
+      }
+    });
+
     const onDown = (e) => {
       if (triggerRef.current?.contains(e.target)) return;
       if (menuRef.current?.contains(e.target)) return;
@@ -112,6 +124,7 @@ export default function ThemedSelect({
     window.addEventListener("resize", onScrollOrResize);
     window.addEventListener("scroll", onScrollOrResize, true);
     return () => {
+      cancelAnimationFrame(scrollRaf);
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("resize", onScrollOrResize);
@@ -192,7 +205,11 @@ export default function ThemedSelect({
                 onMouseMove={(e) => e.stopPropagation()}
                 onPointerDown={(e) => e.stopPropagation()}
               >
-                <div className="hm-themed-menu-scroll" style={{ maxHeight: pos.maxHeight - 10 }}>
+                <div
+                  ref={scrollContainerRef}
+                  className="hm-themed-menu-scroll"
+                  style={{ maxHeight: pos.maxHeight - 10 }}
+                >
                   {normalizedOptions.length === 0 ? (
                     <div className="hm-themed-menu-empty">{emptyText}</div>
                   ) : (
@@ -204,6 +221,7 @@ export default function ThemedSelect({
                           return (
                             <div
                               key={String(opt.value)}
+                              ref={isSel ? activeItemRef : undefined}
                               className={`hm-themed-menu-item ${isSel ? "active" : ""} ${
                                 opt.disabled ? "disabled" : ""
                               }`}

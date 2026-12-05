@@ -107,6 +107,27 @@ function drawTargetSnapshot(ctx, target, x, y, w, h, radius) {
     g.addColorStop(1, "#0f0d16");
     ctx.fillStyle = g;
     ctx.fillRect(x, y, w, h);
+
+    if (target.isAudio && w > 28 && h > 28) {
+      const r = Math.min(w, h) * 0.34;
+      const cx = x + w * 0.5;
+      const cy = y + (h > w * 1.15 ? h * 0.42 : h * 0.5);
+      ctx.fillStyle = "#12101a";
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "rgba(245, 158, 11, 0.55)";
+      ctx.lineWidth = Math.max(1.5, r * 0.08);
+      ctx.stroke();
+      ctx.fillStyle = "rgba(245, 158, 11, 0.85)";
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(4, r * 0.34), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = "#0e0c14";
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(1.5, r * 0.1), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
   ctx.restore();
 }
@@ -208,7 +229,7 @@ function createJobState(mode, target, prevTarget, accentRgb, delayMs) {
     mode,
     target,
     delayMs,
-    durationMs: mode === "zap" ? 250 : mode === "ember" ? 560 : mode === "lightning" ? 540 : 410,
+    durationMs: mode === "zap" ? 320 : mode === "ember" ? 560 : mode === "lightning" ? 540 : 410,
     particles: [],
   };
 

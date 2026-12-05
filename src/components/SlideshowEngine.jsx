@@ -584,7 +584,7 @@ export default function SlideshowEngine({
                   className="cb-slideshow-frame-layer"
                 >
                   <div
-                    className="cb-slide-print-box"
+                    className="cb-tile-fx cb-slide-print-box"
                     onClick={(e) => handleOpenInspect(trans.fromItem, e.currentTarget)}
                     style={{
                       width: `${box.w}px`,
@@ -626,7 +626,8 @@ export default function SlideshowEngine({
                   style={{ opacity: 0 }}
                 >
                   <div
-                    className="cb-slide-print-box"
+                    className="cb-tile-fx cb-slide-print-box"
+                    data-item-key={itemKey(trans.toItem)}
                     onClick={(e) => handleOpenInspect(trans.toItem, e.currentTarget)}
                     style={{
                       width: `${box.w}px`,
@@ -673,6 +674,7 @@ export default function SlideshowEngine({
                 <div
                   ref={restFxRef}
                   className="cb-tile-fx cb-slide-print-box"
+                  data-item-key={key}
                   data-lb-key={key}
                   onClick={() => handleOpenInspect(activeItem, restFxRef.current)}
                   style={{

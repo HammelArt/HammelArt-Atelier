@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Search,
   X,
@@ -25,14 +25,30 @@ import {
   FolderOpen,
   Power,
   RefreshCw,
+  Music,
+  Play,
+  Pause,
+  Disc3,
+  Image as ImageIcon,
+  ChevronDown,
+  ChevronUp,
+  Copy,
+  ListMusic,
+  Sparkles,
 } from "lucide-react";
 import { HAMMELART_CREST_PATH, ACCENT_SLOTS, applyThemeToDOM } from "./theme";
 import { FavMark, useCuration } from "./utils/curation";
-import { getThumbnailUrl, itemKey } from "./utils/lightboxFlight";
+import { audioController, getAudioCoverUrl, useAudioPlayer } from "./utils/audioPlayer";
+import { rhythmBrain } from "./utils/rhythmBrain";
+import { playlistStore, useAudioPlaylists } from "./utils/audioPlaylists";
+import { getMediaUrl, getThumbnailUrl, itemKey } from "./utils/lightboxFlight";
 import { captureTileFxTarget } from "./utils/deletionFx";
 import {
   buildStageRadialItems,
   buildTileRadialItems,
+  buildMusicTileRadialItems,
+  buildDuplicatesTileRadialItems,
+  buildDuplicatesStageRadialItems,
   recycleItemRequest,
   batchDeleteItemsRequest,
   moveBatchItemsRequest,
@@ -55,7 +71,17 @@ import ConveyorBrick from "./components/ConveyorBrick";
 import ClassicGridEngine from "./components/ClassicGridEngine";
 import SlideshowEngine from "./components/SlideshowEngine";
 import ZoneWallRenderer from "./components/ZoneWallRenderer";
+import { MusicEngine } from "./components/MusicEngine";
+import { TrackStudioModal } from "./components/TrackStudioModal";
+import { MiniAudioPlayerBar } from "./components/MiniAudioPlayerBar";
+import { BigAudioPlayerModal } from "./components/BigAudioPlayerModal";
+import {
+  WatermarkStudioModal,
+  WatermarkBatchConfirmModal,
+  WatermarkBatchProgressOverlay,
+} from "./components/WatermarkStudioModal";
 import PurgatoryView, { DEFAULT_PURGATORY_CFG } from "./components/PurgatoryView";
+import DuplicatesView, { DEFAULT_DUPLICATES_CFG } from "./components/DuplicatesView";
 import DeletionFxOverlay from "./components/DeletionFxOverlay";
 import FolderSidebar from "./components/FolderSidebar";
 import CustomizeDrawer from "./components/CustomizeDrawer";
@@ -66,7 +92,9 @@ import RadialMenu from "./components/RadialMenu";
 import NotePopover from "./components/NotePopover";
 import WelcomeModal from "./components/WelcomeModal";
 import FilterOverlayModal from "./components/FilterOverlayModal";
+import ThemedSelect from "./components/ThemedSelect";
 import SpotlightTour from "./components/SpotlightTour";
+import { VfxFpsPill } from "./components/VfxFpsPill";
 import {
   AddRootModal,
   RemoveRootConfirmModal,
@@ -77,19 +105,22 @@ import {
   DEFAULT_CONVEYOR,
   DEFAULT_CLASSIC,
   DEFAULT_SLIDESHOW,
+  DEFAULT_MUSIC,
   BUILTIN_PRESETS,
   filterAndSortItems,
+  filterAndSortAudioTracks,
   isPresetMatched,
   normalizeSlideshowCfg,
+  normalizeMusicCfg,
 } from "./utils/presets";
 import {
   DEFAULT_ADVANCED_FILTER,
+  buildActiveFilterPills,
   cloneAdvancedFilter,
   countActiveAdvancedFilters,
   doesFilterPresetMatchCurrent,
   normalizeSavedFilterPreset,
   suggestFilterPresetName,
-  summarizeFilterPreset,
 } from "./utils/advancedFilter";
 import {
   applyRootRemovalToState,
@@ -102,6 +133,8 @@ import {
   remapFolderSpecForTreeOp,
   remapSubfolderPrefix,
   removeRootPermaPins,
+  normalizeRootKind,
+  rootSupportsWorld,
 } from "./utils/folderTree";
 import {
   applyPresetObjectToZone,
@@ -185,15 +218,18 @@ function loadInitialSingleCfgs() {
     classic: { ...DEFAULT_CLASSIC },
     conveyor: { ...DEFAULT_CONVEYOR },
     slideshow: normalizeSlideshowCfg(),
+    music: { ...DEFAULT_MUSIC },
     presetIds: {
       classic: "classic_explorer",
       conveyor: "snake_studio",
       slideshow: "slideshow_pile",
+      music: null,
     },
     lastUserPresetIds: {
       classic: null,
       conveyor: null,
       slideshow: null,
+      music: null,
     },
   };
   try {
@@ -204,6 +240,7 @@ function loadInitialSingleCfgs() {
         classic: { ...DEFAULT_CLASSIC, ...parsed.classic },
         conveyor: { ...DEFAULT_CONVEYOR, ...parsed.conveyor },
         slideshow: normalizeSlideshowCfg(parsed.slideshow),
+        music: normalizeMusicCfg(parsed.music),
         presetIds: { ...defaults.presetIds, ...parsed.presetIds },
         lastUserPresetIds: { ...defaults.lastUserPresetIds, ...parsed.lastUserPresetIds },
       };
@@ -253,7 +290,13 @@ export default function App() {
     try {
       const saved = localStorage.getItem("argon_cb_app_mode_v4");
       if (saved === "horizon") return "slideshow";
-      if (saved === "classic" || saved === "conveyor" || saved === "slideshow" || saved === "wall") {
+      if (
+        saved === "classic" ||
+        saved === "conveyor" ||
+        saved === "slideshow" ||
+        saved === "wall" ||
+        saved === "music"
+      ) {
         return saved;
       }
       if (localStorage.getItem("argon_cb_wall_tree_v3")) {
@@ -280,6 +323,84 @@ export default function App() {
   const deleteFx = curation?.deleteFx || "ember";
 
   const [purgatoryOpen, setPurgatoryOpen] = useState(false);
+  const [purgatoryTab, setPurgatoryTab] = useState("visual");
+  const [duplicatesOpen, setDuplicatesOpen] = useState(false);
+  const [duplicatesTab, setDuplicatesTab] = useState("visual");
+  const openPurgatoryWithTab = (nextOpen) => {
+    const resolvedOpen = typeof nextOpen === "function" ? nextOpen(purgatoryOpen) : Boolean(nextOpen);
+    if (resolvedOpen && !purgatoryOpen) {
+      setDuplicatesOpen(false);
+      const visCnt = purgatorySet
+        ? rawItems.filter((it) => purgatorySet.has(itemKey(it))).length
+        : 0;
+      const musCnt = purgatorySet
+        ? audioTracks.filter((it) => purgatorySet.has(itemKey(it))).length
+        : 0;
+      let nextTab = appMode === "music" ? "music" : "visual";
+      if (nextTab === "music" && musCnt === 0 && visCnt > 0) nextTab = "visual";
+      else if (nextTab === "visual" && visCnt === 0 && musCnt > 0) nextTab = "music";
+      setPurgatoryTab(nextTab);
+    }
+    setPurgatoryOpen(resolvedOpen);
+  };
+  const [duplicatesCfg, setDuplicatesCfg] = useState(() =>
+    loadSaved("argon_cb_duplicates_cfg_v1", DEFAULT_DUPLICATES_CFG)
+  );
+  const patchDuplicates = (patch) =>
+    setDuplicatesCfg((prev) => ({ ...DEFAULT_DUPLICATES_CFG, ...prev, ...patch }));
+  const [dupScanData, setDupScanData] = useState({
+    loading: false,
+    error: "",
+    visualGroups: [],
+    musicGroups: [],
+    scanned: null,
+    scanSeq: 0,
+  });
+  const [radialDupBurnRequest, setRadialDupBurnRequest] = useState(null);
+  const dupScanAbortRef = useRef(null);
+  const refreshDuplicates = useCallback(async ({ force = false, bumpSeq = false } = {}) => {
+    try {
+      dupScanAbortRef.current?.abort?.();
+    } catch {}
+    const ctrl = new AbortController();
+    dupScanAbortRef.current = ctrl;
+    setDupScanData((prev) => ({ ...prev, loading: true, error: "" }));
+    try {
+      const url = force ? "/api/duplicates?force=1" : "/api/duplicates";
+      const res = await fetch(url, { signal: ctrl.signal });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || `Duplicate scan failed (${res.status})`);
+      }
+      setDupScanData((prev) => ({
+        loading: false,
+        error: "",
+        visualGroups: Array.isArray(data.visual_groups) ? data.visual_groups : [],
+        musicGroups: Array.isArray(data.music_groups) ? data.music_groups : [],
+        scanned: data.scanned || null,
+        scanSeq: force || bumpSeq ? (prev.scanSeq || 0) + 1 : prev.scanSeq || 1,
+      }));
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      setDupScanData((prev) => ({
+        ...prev,
+        loading: false,
+        error: err?.message || "Could not complete duplicate scan",
+      }));
+    }
+  }, []);
+
+  const openDuplicatesWithTab = (nextOpen) => {
+    const resolvedOpen = typeof nextOpen === "function" ? nextOpen(duplicatesOpen) : Boolean(nextOpen);
+    if (resolvedOpen && !duplicatesOpen) {
+      setPurgatoryOpen(false);
+      setPresetMenuOpen(false);
+      setCrossModePrompt(null);
+      setDuplicatesTab(appMode === "music" ? "music" : "visual");
+      refreshDuplicates({ force: false, bumpSeq: true });
+    }
+    setDuplicatesOpen(resolvedOpen);
+  };
   const [purgatoryCfg, setPurgatoryCfg] = useState(() =>
     loadSaved("argon_cb_purgatory_cfg_v1", DEFAULT_PURGATORY_CFG)
   );
@@ -293,10 +414,133 @@ export default function App() {
   const lastSelectedKeyRef = useRef("");
   const fxOverlayRef = useRef(null);
 
-  const [search, setSearch] = useState("");
-  const [searchFavOnly, setSearchFavOnly] = useState(false);
-  const [searchAllFolders, setSearchAllFolders] = useState(false);
-  const [advancedFilter, setAdvancedFilter] = useState(DEFAULT_ADVANCED_FILTER);
+  const createEmptyFilterBundle = () => ({
+    search: "",
+    searchFavOnly: false,
+    searchAllFolders: false,
+    advancedFilter: DEFAULT_ADVANCED_FILTER,
+  });
+
+  const [visualFilterState, setVisualFilterState] = useState(createEmptyFilterBundle);
+  const [musicFilterState, setMusicFilterState] = useState(createEmptyFilterBundle);
+  const [trackStudioState, setTrackStudioState] = useState(null); // { trackId, listIds }
+  const [watermarkTarget, setWatermarkTarget] = useState(null);
+  const [wmBatchConfirm, setWmBatchConfirm] = useState(null);
+  const [wmBatchStatus, setWmBatchStatus] = useState(null);
+  const [bigPlayerOpen, setBigPlayerOpen] = useState(false);
+
+  const activeVfxStageMode =
+    appMode === "slideshow" && singleCfgs?.slideshow?.styleId === "table_pile"
+      ? "pile"
+      : appMode || "classic";
+
+  useEffect(() => {
+    rhythmBrain.setActiveStageMode(activeVfxStageMode);
+  }, [activeVfxStageMode]);
+
+  useEffect(() => {
+    rhythmBrain.setGallerySuspended(
+      Boolean(bigPlayerOpen || watermarkTarget || trackStudioState || inspectPayload)
+    );
+  }, [bigPlayerOpen, watermarkTarget, trackStudioState, inspectPayload]);
+  const [playerDockMode, setPlayerDockMode] = useState(() => {
+    try {
+      const v = window.localStorage.getItem("hm_audio_dock_v1");
+      if (v === "float" || v === "right" || v === "left") return "float";
+      return "bottom";
+    } catch {
+      return "bottom";
+    }
+  });
+  const handleChangePlayerDockMode = useCallback((nextMode) => {
+    const clean = nextMode === "float" || nextMode === "right" || nextMode === "left" ? "float" : "bottom";
+    setPlayerDockMode(clean);
+    try {
+      window.localStorage.setItem("hm_audio_dock_v1", clean);
+    } catch {}
+  }, []);
+  const handleOpenBigPlayer = useCallback(() => {
+    setBigPlayerOpen(true);
+  }, []);
+  const handleTransformToSideplayer = useCallback(() => {
+    setBigPlayerOpen(false);
+    setPlayerDockMode("float");
+    try {
+      window.localStorage.setItem("hm_audio_dock_v1", "float");
+    } catch {}
+  }, []);
+  const [coverPicker, setCoverPicker] = useState(null); // { track, prevFolderFilter, pickedItem }
+  const [stagedStudioCover, setStagedStudioCover] = useState(null); // { trackId, url, label, isObjectUrl, nonce }
+  const { playlists: audioPlaylists } = useAudioPlaylists();
+  const [newPlaylistDraft, setNewPlaylistDraft] = useState(null); // { tracks, name }
+  const [requestedQueueTab, setRequestedQueueTab] = useState(null);
+  useEffect(() => {
+    playlistStore.load();
+  }, []);
+  const coverDiskInputRef = useRef(null);
+  const activeFilterWorld = coverPicker
+    ? "visual"
+    : appMode === "music"
+    ? "music"
+    : "visual";
+  const activeFilterBundle =
+    activeFilterWorld === "music" ? musicFilterState : visualFilterState;
+  const { search, searchFavOnly, searchAllFolders, advancedFilter } = activeFilterBundle;
+
+  const patchActiveFilterBundle = useCallback(
+    (updater) => {
+      const setter =
+        activeFilterWorld === "music" ? setMusicFilterState : setVisualFilterState;
+      setter((prev) => updater(prev));
+    },
+    [activeFilterWorld]
+  );
+
+  const setSearch = useCallback(
+    (nextOrUpdater) =>
+      patchActiveFilterBundle((prev) => ({
+        ...prev,
+        search:
+          typeof nextOrUpdater === "function" ? nextOrUpdater(prev.search) : nextOrUpdater,
+      })),
+    [patchActiveFilterBundle]
+  );
+
+  const setSearchFavOnly = useCallback(
+    (nextOrUpdater) =>
+      patchActiveFilterBundle((prev) => ({
+        ...prev,
+        searchFavOnly:
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(prev.searchFavOnly)
+            : nextOrUpdater,
+      })),
+    [patchActiveFilterBundle]
+  );
+
+  const setSearchAllFolders = useCallback(
+    (nextOrUpdater) =>
+      patchActiveFilterBundle((prev) => ({
+        ...prev,
+        searchAllFolders:
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(prev.searchAllFolders)
+            : nextOrUpdater,
+      })),
+    [patchActiveFilterBundle]
+  );
+
+  const setAdvancedFilter = useCallback(
+    (nextOrUpdater) =>
+      patchActiveFilterBundle((prev) => ({
+        ...prev,
+        advancedFilter:
+          typeof nextOrUpdater === "function"
+            ? nextOrUpdater(prev.advancedFilter)
+            : nextOrUpdater,
+      })),
+    [patchActiveFilterBundle]
+  );
   const [filterModalOpen, setFilterModalOpen] = useState(false);
   const [savedFilterPresets, setSavedFilterPresets] = useState(() => {
     try {
@@ -326,12 +570,14 @@ export default function App() {
       return undefined;
     }
     const onDown = (e) => {
+      if (e.target?.closest?.(".hm-themed-menu")) return;
       if (presetMenuRef.current && !presetMenuRef.current.contains(e.target)) {
         setPresetMenuOpen(false);
       }
     };
     const onKey = (e) => {
       if (e.key === "Escape") {
+        if (document.querySelector(".hm-themed-menu")) return;
         e.stopPropagation();
         if (presetSaveOpen) {
           setPresetSaveOpen(false);
@@ -361,51 +607,79 @@ export default function App() {
   const hasAnyTempFilter = Boolean(
     search.trim() || searchFavOnly || searchAllFolders || activeAdvCount > 0
   );
-  const clearAllTempFilters = () => {
-    setSearch("");
-    setSearchFavOnly(false);
-    setSearchAllFolders(false);
-    setAdvancedFilter(DEFAULT_ADVANCED_FILTER);
-  };
+  const [filterGlowPulse, setFilterGlowPulse] = useState("");
+  const prevHasFilterRef = useRef({ world: activeFilterWorld, has: hasAnyTempFilter });
+  useEffect(() => {
+    const prev = prevHasFilterRef.current;
+    prevHasFilterRef.current = { world: activeFilterWorld, has: hasAnyTempFilter };
+    if (prev.world !== activeFilterWorld || prev.has === hasAnyTempFilter) return undefined;
+    setFilterGlowPulse(hasAnyTempFilter ? "enter" : "leave");
+    const timer = setTimeout(() => setFilterGlowPulse(""), 580);
+    return () => clearTimeout(timer);
+  }, [activeFilterWorld, hasAnyTempFilter]);
+
+  const clearAllTempFilters = useCallback(() => {
+    patchActiveFilterBundle(() => createEmptyFilterBundle());
+  }, [patchActiveFilterBundle]);
+
+  const activeFilterPills = useMemo(
+    () =>
+      buildActiveFilterPills(
+        { search, searchFavOnly, searchAllFolders, advancedFilter },
+        { setSearch, setSearchFavOnly, setSearchAllFolders, setAdvancedFilter }
+      ),
+    [search, searchFavOnly, searchAllFolders, advancedFilter, setSearch, setSearchFavOnly, setSearchAllFolders, setAdvancedFilter]
+  );
+
+  const visibleSavedFilterPresets = useMemo(
+    () => savedFilterPresets.filter((p) => (p.world || "visual") === activeFilterWorld),
+    [savedFilterPresets, activeFilterWorld]
+  );
 
   const activeFilterPreset = useMemo(() => {
     const cur = { search, searchFavOnly, searchAllFolders, advancedFilter };
-    return savedFilterPresets.find((p) => doesFilterPresetMatchCurrent(p, cur)) || null;
-  }, [savedFilterPresets, search, searchFavOnly, searchAllFolders, advancedFilter]);
+    return visibleSavedFilterPresets.find((p) => doesFilterPresetMatchCurrent(p, cur)) || null;
+  }, [visibleSavedFilterPresets, search, searchFavOnly, searchAllFolders, advancedFilter]);
 
-  const handleApplySavedFilterPreset = useCallback(
-    (preset) => {
-      if (!preset) return;
-      if (activeFilterPreset?.id === preset.id) {
+  const handleSelectFilterPresetById = useCallback(
+    (presetId) => {
+      if (!presetId) {
         clearAllTempFilters();
-        setPresetMenuOpen(false);
         return;
       }
-      setSearch(String(preset.search || ""));
-      setSearchFavOnly(Boolean(preset.searchFavOnly));
-      setSearchAllFolders(Boolean(preset.searchAllFolders));
-      setAdvancedFilter(cloneAdvancedFilter(preset.advancedFilter));
-      setPresetMenuOpen(false);
+      const preset = visibleSavedFilterPresets.find((p) => p.id === presetId);
+      if (!preset) return;
+      patchActiveFilterBundle(() => ({
+        search: String(preset.search || ""),
+        searchFavOnly: Boolean(preset.searchFavOnly),
+        searchAllFolders: Boolean(preset.searchAllFolders),
+        advancedFilter: cloneAdvancedFilter(preset.advancedFilter),
+      }));
+      setPresetSaveOpen(false);
     },
-    [activeFilterPreset]
+    [visibleSavedFilterPresets, clearAllTempFilters, patchActiveFilterBundle]
   );
 
-  const handleSaveFilterPreset = useCallback((payload) => {
-    const normalized = normalizeSavedFilterPreset({
-      ...payload,
-      updatedAt: Date.now(),
-    });
-    setSavedFilterPresets((prev) => {
-      const idx = prev.findIndex((p) => p.id === normalized.id);
-      if (idx >= 0) {
-        const next = [...prev];
-        next[idx] = normalized;
-        return next;
-      }
-      return [normalized, ...prev];
-    });
-    return normalized;
-  }, []);
+  const handleSaveFilterPreset = useCallback(
+    (payload) => {
+      const normalized = normalizeSavedFilterPreset({
+        world: activeFilterWorld,
+        ...payload,
+        updatedAt: Date.now(),
+      });
+      setSavedFilterPresets((prev) => {
+        const idx = prev.findIndex((p) => p.id === normalized.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = normalized;
+          return next;
+        }
+        return [normalized, ...prev];
+      });
+      return normalized;
+    },
+    [activeFilterWorld]
+  );
 
   const handleDeleteFilterPreset = useCallback((presetId) => {
     if (!presetId) return;
@@ -810,6 +1084,23 @@ export default function App() {
   const [noteTarget, setNoteTarget] = useState(null);
   const [lightboxExiting, setLightboxExiting] = useState(false);
   const [peekLabels, setPeekLabels] = useState(false);
+  const [hoverFolderGlow, setHoverFolderGlow] = useState(() => {
+    try {
+      return localStorage.getItem("argon_cb_hover_glow_folder_v1") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  useEffect(() => {
+    try {
+      localStorage.setItem("argon_cb_hover_glow_folder_v1", hoverFolderGlow ? "true" : "false");
+    } catch {}
+  }, [hoverFolderGlow]);
+  const [hoverOwnerTargets, setHoverOwnerTargets] = useState([]);
+  const hoverOwnerTimerRef = useRef(null);
+  const lastHoverOwnerKeyRef = useRef("");
+  const topbarRowRef = useRef(null);
+  const [topbarForceTwoRow, setTopbarForceTwoRow] = useState(false);
   const [screensaverMin, setScreensaverMin] = useState(() => {
     try {
       const raw = localStorage.getItem("argon_cb_screensaver_min_v1");
@@ -854,7 +1145,9 @@ export default function App() {
     }
   });
 
-  applyThemeToDOM(stageMode, accentId, buttonTheme, buttonCrispText);
+  useEffect(() => {
+    applyThemeToDOM(stageMode, accentId, buttonTheme, buttonCrispText);
+  }, [stageMode, accentId, buttonTheme, buttonCrispText]);
 
   useEffect(() => {
     try {
@@ -868,7 +1161,7 @@ export default function App() {
       localStorage.setItem("argon_cb_btn_theme_v1", buttonTheme);
     } catch {}
     const BTN_SEL =
-      ".hm-btn, .hm-icon-btn, .hm-mode-pill, .hm-drawer-seg-btn, .hm-drawer-preset-pill, .hm-sb-zone-pill, .hm-search-chip, .hm-purg-seg-btn, .hm-purg-btn, .hm-cap-sb-pill";
+      ".hm-btn, .hm-icon-btn, .hm-mode-pill, .hm-drawer-seg-btn, .hm-drawer-preset-pill, .hm-sb-zone-pill, .hm-search-chip, .hm-purg-seg-btn, .hm-purg-btn, .hm-cap-sb-pill, .hm-wm-btn, .hm-wm-icon-btn, .hm-wm-tab, .hm-ts-btn-ghost, .hm-ts-btn-primary, .hm-ts-icon-btn, .hm-ts-mini-btn, .hm-ts-suno-open-btn, .hm-ts-suno-fetch-btn, .hm-bp-head-btn, .hm-bp-close-btn, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-mini-audio-ico-btn, .hm-side-player-chip";
     const needsMove = buttonTheme === "silk" || buttonTheme === "jelly" || buttonTheme === "bio";
     const onMove = needsMove
       ? (e) => {
@@ -994,6 +1287,12 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem("argon_cb_duplicates_cfg_v1", JSON.stringify(duplicatesCfg));
+    } catch {}
+  }, [duplicatesCfg]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem("argon_cb_single_v4", JSON.stringify(singleCfgs));
     } catch {}
   }, [singleCfgs]);
@@ -1070,6 +1369,23 @@ export default function App() {
     return () => window.removeEventListener("keydown", onGlobalF11);
   }, [toggleAppFullscreen]);
 
+  const anyModalOpen = Boolean(
+    inspectPayload ||
+      treeModalTarget ||
+      filterModalOpen ||
+      welcomeOpen ||
+      addRootOpen ||
+      pendingRemoveRoot ||
+      noteTarget ||
+      tourOpen ||
+      pendingDropChoice ||
+      pendingDiscardIntent ||
+      screensaverActive ||
+      watermarkTarget ||
+      (trackStudioState && !coverPicker) ||
+      (bigPlayerOpen && !trackStudioState && !coverPicker)
+  );
+
   const screensaverDesktopFsRef = useRef(false);
   useEffect(() => {
     if (typeof window === "undefined" || !window.pywebview) return undefined;
@@ -1078,18 +1394,17 @@ export default function App() {
       fetch("/api/desktop-fullscreen", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fullscreen: true }),
+        body: JSON.stringify({ fullscreen: true, topmost: true }),
       })
         .then((res) => (res.ok ? res.json().catch(() => null) : null))
         .then((data) => {
           if (data?.ok) {
             window.dispatchEvent(new CustomEvent("hm:desktop-fs-sync", { detail: Boolean(data.fullscreen) }));
-            const owned = !data.already_fullscreen;
-            if (cancelled && owned) {
+            if (cancelled) {
               fetch("/api/desktop-fullscreen", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ fullscreen: false }),
+                body: JSON.stringify({ fullscreen: false, topmost: false }),
               })
                 .then((r) => (r.ok ? r.json().catch(() => null) : null))
                 .then((d) => {
@@ -1097,7 +1412,7 @@ export default function App() {
                 })
                 .catch(() => {});
             } else {
-              screensaverDesktopFsRef.current = owned;
+              screensaverDesktopFsRef.current = true;
             }
           }
         })
@@ -1107,7 +1422,7 @@ export default function App() {
       fetch("/api/desktop-fullscreen", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fullscreen: false }),
+        body: JSON.stringify({ fullscreen: false, topmost: false }),
       })
         .then((res) => (res.ok ? res.json().catch(() => null) : null))
         .then((data) => {
@@ -1129,7 +1444,7 @@ export default function App() {
         fetch("/api/desktop-fullscreen", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ fullscreen: false }),
+          body: JSON.stringify({ fullscreen: false, topmost: false }),
         }).catch(() => {});
       }
     };
@@ -1202,14 +1517,17 @@ export default function App() {
       window.addEventListener("touchstart", bump, { passive: true });
       document.addEventListener("visibilitychange", onVis);
 
+      const isDesktopShell = typeof window !== "undefined" && Boolean(window.pywebview);
       const targetMs = screensaverMin * 60 * 1000;
+      let cancelled = false;
+      let activeIdleCtrl = null;
       const timer = setInterval(async () => {
-        if (drawerOpen || document.fullscreenElement) {
+        if (drawerOpen || document.fullscreenElement || desktopFsActive) {
           lastTabInputAtRef.current = Date.now();
           return;
         }
-        if (document.visibilityState !== "visible") return;
-        const activeVideo = document.querySelector(".cb-lightbox-backdrop video");
+        if (!isDesktopShell && document.visibilityState !== "visible") return;
+        const activeVideo = document.querySelector(".cb-lightbox-backdrop video, .lb-root video");
         if (activeVideo && !activeVideo.paused && !activeVideo.ended) {
           lastTabInputAtRef.current = Date.now();
           return;
@@ -1219,19 +1537,25 @@ export default function App() {
 
         let effectiveIdle = tabIdle;
         try {
-          const res = await fetch("/api/idle");
+          activeIdleCtrl?.abort();
+          activeIdleCtrl = new AbortController();
+          const res = await fetch("/api/idle", { signal: activeIdleCtrl.signal });
+          if (cancelled) return;
           if (res.ok) {
             const data = await res.json();
+            if (cancelled) return;
             if (data?.supported && typeof data.idle_ms === "number" && data.idle_ms >= 0) {
               effectiveIdle = Math.min(tabIdle, data.idle_ms);
             }
           }
         } catch {}
+        if (cancelled) return;
 
         const latestTabIdle = Date.now() - lastTabInputAtRef.current;
         if (
-          document.visibilityState === "visible" &&
+          (isDesktopShell || document.visibilityState === "visible") &&
           !document.fullscreenElement &&
+          !desktopFsActive &&
           latestTabIdle >= targetMs &&
           effectiveIdle >= targetMs
         ) {
@@ -1240,6 +1564,8 @@ export default function App() {
       }, 4000);
 
       return () => {
+        cancelled = true;
+        activeIdleCtrl?.abort();
         clearInterval(timer);
         window.removeEventListener("pointerdown", bump);
         window.removeEventListener("mousemove", bump);
@@ -1255,7 +1581,7 @@ export default function App() {
     let originPos = null;
     const armTimer = setTimeout(() => {
       armed = true;
-    }, 320);
+    }, 520);
 
     const dismiss = (e) => {
       if (!armed) return;
@@ -1279,8 +1605,9 @@ export default function App() {
       }
     };
 
+    const isDesktopShell = typeof window !== "undefined" && Boolean(window.pywebview);
     const onVisHide = () => {
-      if (document.visibilityState !== "visible") {
+      if (!isDesktopShell && document.visibilityState !== "visible") {
         lastTabInputAtRef.current = Date.now();
         setScreensaverActive(false);
       }
@@ -1302,24 +1629,525 @@ export default function App() {
       window.removeEventListener("mousemove", onMove, true);
       document.removeEventListener("visibilitychange", onVisHide);
     };
-  }, [screensaverMin, screensaverActive, drawerOpen]);
+  }, [screensaverMin, screensaverActive, drawerOpen, desktopFsActive]);
 
   // Fetch gallery metadata (reusable for manual refresh + throttled focus sync)
   const showToastRef = useRef(curation?.showToast);
   showToastRef.current = curation?.showToast;
+
+  // Unified Music Library state (mounted via roots_config.json with kind="music"|"hybrid")
+  const audioPlayer = useAudioPlayer();
+  const [audioTracks, setAudioTracks] = useState([]);
+  const [audioFolders, setAudioFolders] = useState([]);
+  const [audioFoldersByRoot, setAudioFoldersByRoot] = useState({});
+  const [audioNeedsSetup, setAudioNeedsSetup] = useState(false);
+  const [audioLoading, setAudioLoading] = useState(false);
+  const [waveformStatus, setWaveformStatus] = useState(null);
+  const [addRootDefaultKind, setAddRootDefaultKind] = useState("visual");
+  const [crossModePrompt, setCrossModePrompt] = useState(null);
+  const lastVisualModeRef = useRef("classic");
+  const audioLoadedOnceRef = useRef(false);
+  const audioRefreshInFlightRef = useRef(false);
+  const [musicFolderFilter, setMusicFolderFilter] = useState(() => {
+    try {
+      return localStorage.getItem("argon_cb_music_folder_v1") || "ALL";
+    } catch {
+      return "ALL";
+    }
+  });
+
+  useEffect(() => {
+    if (appMode === "classic" || appMode === "conveyor" || appMode === "slideshow") {
+      lastVisualModeRef.current = appMode;
+    }
+  }, [appMode]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("argon_cb_music_folder_v1", musicFolderFilter || "ALL");
+    } catch {}
+  }, [musicFolderFilter]);
+
+  const refreshAudioLibrary = useCallback(async ({ silent = false } = {}) => {
+    if (audioRefreshInFlightRef.current) return;
+    audioRefreshInFlightRef.current = true;
+    setAudioLoading(true);
+    let done = false;
+    let pollTimer = null;
+    const pollCtrl = new AbortController();
+    const delayTimer = setTimeout(() => {
+      if (done) return;
+      const poll = async () => {
+        if (done) return;
+        try {
+          const sr = await fetch("/api/scan-status", { cache: "no-store", signal: pollCtrl.signal });
+          const sd = sr.ok ? await sr.json() : null;
+          if (!done && sd?.active) {
+            setScanOverlayStatus(sd);
+          }
+        } catch {}
+      };
+      poll();
+      pollTimer = setInterval(poll, 180);
+    }, 450);
+
+    try {
+      const r = await fetch("/api/audio/tracks", { cache: "no-store" });
+      const d = r.ok ? await r.json() : null;
+      if (d?.ok) {
+        setAudioTracks(Array.isArray(d.tracks) ? d.tracks : []);
+        setAudioFolders(Array.isArray(d.folders) ? d.folders : []);
+        if (d.folders_by_root && typeof d.folders_by_root === "object") {
+          setAudioFoldersByRoot(d.folders_by_root);
+        } else {
+          setAudioFoldersByRoot({});
+        }
+        if (Array.isArray(d.roots)) {
+          setRoots(d.roots);
+        }
+        if (d.waveformStatus) {
+          setWaveformStatus(d.waveformStatus);
+        }
+        setAudioNeedsSetup(Boolean(d.needs_setup));
+        audioLoadedOnceRef.current = true;
+        if (!silent) {
+          const cnt = Array.isArray(d.tracks) ? d.tracks.length : 0;
+          showToastRef.current?.(`Music Vault synced · ${cnt} ${cnt === 1 ? "track" : "tracks"}`);
+        }
+      }
+    } catch {
+      if (!silent) showToastRef.current?.("Could not scan Music Vault");
+    } finally {
+      done = true;
+      pollCtrl.abort();
+      clearTimeout(delayTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      setScanOverlayStatus(null);
+      setAudioLoading(false);
+      audioRefreshInFlightRef.current = false;
+    }
+  }, []);
+
+  const handleOpenMountMusicModal = useCallback(() => {
+    setAddRootDefaultKind("music");
+    setAddRootOpen(true);
+  }, []);
+
+  const handlePrioritizeWaveform = useCallback(async (track) => {
+    if (!track?.filename || track.waveform_ready) return;
+    try {
+      const res = await fetch("/api/audio/waveform-priority", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root_id: track.root_id || "",
+          subfolder: track.subfolder || "",
+          filename: track.filename,
+          immediate: true,
+        }),
+      });
+      const data = res.ok ? await res.json() : null;
+      if (data?.ok && Array.isArray(data.updated) && data.updated.length > 0) {
+        const patchMap = new Map(data.updated.map((u) => [u.id, u.waveform_peaks]));
+        setAudioTracks((prev) =>
+          prev.map((t) =>
+            patchMap.has(t.id)
+              ? { ...t, waveform_peaks: patchMap.get(t.id), waveform_ready: true }
+              : t
+          )
+        );
+      }
+    } catch {}
+  }, []);
+
+  const handleRevealAudioTrack = useCallback(async (track) => {
+    if (!track?.filename) return;
+    try {
+      await fetch("/api/open-explorer", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root_id: track.root_id || "",
+          subfolder: track.subfolder || "",
+          filename: track.filename || "",
+        }),
+      });
+    } catch {}
+  }, []);
+
+  const handleClearStagedCover = useCallback(() => {
+    setStagedStudioCover((prev) => {
+      if (prev?.isObjectUrl && prev?.url) {
+        try {
+          URL.revokeObjectURL(prev.url);
+        } catch {}
+      }
+      return null;
+    });
+  }, []);
+
+  const handleStageLocalCover = useCallback((track, file) => {
+    if (!track || !file) return;
+    const objUrl = URL.createObjectURL(file);
+    setStagedStudioCover((prev) => {
+      if (prev?.isObjectUrl && prev?.url) {
+        try {
+          URL.revokeObjectURL(prev.url);
+        } catch {}
+      }
+      return {
+        trackId: track.id,
+        url: objUrl,
+        label: file.name,
+        isObjectUrl: true,
+        nonce: Date.now(),
+      };
+    });
+  }, []);
+
+  const handleOpenWatermarkStudio = useCallback(
+    (item = null) => {
+      const isWatermarkedOut = (it) => {
+        const sub = String(it?.subfolder || "").replace(/\\/g, "/").toLowerCase();
+        const fn = String(it?.filename || "").toLowerCase();
+        return sub === "watermark" || sub.endsWith("/watermark") || /_wm\.[a-z0-9]+$/.test(fn);
+      };
+      const candidate =
+        item && item.media_type !== "video"
+          ? item
+          : (rawItems || []).find((it) => it && it.media_type !== "video" && !isWatermarkedOut(it)) ||
+            (rawItems || []).find((it) => it && it.media_type !== "video") ||
+            null;
+      if (!candidate) {
+        curation?.showToast?.("No image available to preview in Watermark Studio");
+        return;
+      }
+      setRadialMenu(null);
+      setWatermarkTarget(candidate);
+    },
+    [rawItems, curation]
+  );
+
+  const handleOpenTrackStudio = useCallback(
+    (track, explicitList = null) => {
+      if (!track) return;
+      const list =
+        Array.isArray(explicitList) && explicitList.length > 0
+          ? explicitList
+          : filterAndSortAudioTracks(audioTracks, {
+              folderFilter: musicFolderFilter,
+              folderCombos,
+              searchQuery: musicFilterState.search,
+              searchFavOnly: musicFilterState.searchFavOnly,
+              searchAllFolders: musicFilterState.searchAllFolders,
+              advancedFilter: musicFilterState.advancedFilter,
+              sortBy,
+              favSet,
+              pinSet,
+              purgatorySet,
+              notesMap,
+            });
+      const baseList = list.some((t) => t?.id === track.id) ? list : [track, ...list];
+      handleClearStagedCover();
+      setCoverPicker(null);
+      setTrackStudioState({
+        trackId: track.id,
+        listIds: baseList.map((t) => t.id).filter(Boolean),
+      });
+    },
+    [
+      audioTracks,
+      musicFolderFilter,
+      folderCombos,
+      musicFilterState,
+      sortBy,
+      favSet,
+      pinSet,
+      purgatorySet,
+      notesMap,
+      handleClearStagedCover,
+    ]
+  );
+
+  const [bigPlayerTrackRevision, setBigPlayerTrackRevision] = useState({
+    nonce: 0,
+    trackId: "",
+    oldId: "",
+    detail: null,
+  });
+
+  const handleTrackStudioUpdated = useCallback(
+    (updatedTrack, oldId = null, updatedDetail = null) => {
+      if (!updatedTrack) return;
+      const matchId = oldId || updatedTrack.id;
+      setAudioTracks((prev) => {
+        const exists = prev.some((t) => t?.id === matchId);
+        if (!exists) return prev;
+        return prev.map((t) => (t?.id === matchId ? { ...t, ...updatedTrack } : t));
+      });
+      audioController.updateTrackMeta(updatedTrack, oldId);
+      setBigPlayerTrackRevision((prev) => ({
+        nonce: (prev?.nonce || 0) + 1,
+        trackId: updatedTrack.id || "",
+        oldId: oldId || "",
+        detail: updatedDetail || null,
+      }));
+
+      if (oldId && oldId !== updatedTrack.id) {
+        curation?.migrateCurationKeys?.([
+          {
+            oldKey: oldId,
+            newKey: updatedTrack.id,
+            filename: updatedTrack.filename,
+            subfolder: updatedTrack.subfolder || "",
+            root_id: updatedTrack.root_id || "root_1",
+          },
+        ]);
+        playlistStore.migrateTrackIds([[oldId, updatedTrack.id]]);
+        setTrackStudioState((prev) =>
+          prev
+            ? {
+                trackId: prev.trackId === oldId ? updatedTrack.id : prev.trackId,
+                listIds: (prev.listIds || []).map((id) => (id === oldId ? updatedTrack.id : id)),
+              }
+            : prev
+        );
+      }
+    },
+    [curation]
+  );
+
+  const handleStartCoverPicker = useCallback(
+    (track) => {
+      if (!track) return;
+      setCoverPicker({
+        track,
+        prevFolderFilter: folderFilter,
+        pickedItem: null,
+      });
+    },
+    [folderFilter]
+  );
+
+  const handleCancelCoverPicker = useCallback(() => {
+    setCoverPicker((prev) => {
+      if (prev && prev.prevFolderFilter !== undefined) {
+        setFolderFilter(prev.prevFolderFilter);
+      }
+      return null;
+    });
+  }, []);
+
+  const handleConfirmGalleryCover = useCallback(
+    (pickedItem) => {
+      if (!pickedItem) return;
+      const cur = coverPicker;
+      if (!cur) {
+        setCoverPicker(null);
+        return;
+      }
+      if (cur.prevFolderFilter !== undefined) {
+        setFolderFilter(cur.prevFolderFilter);
+      }
+      const mediaUrl = getMediaUrl(pickedItem);
+      setStagedStudioCover((old) => {
+        if (old?.isObjectUrl && old?.url) {
+          try {
+            URL.revokeObjectURL(old.url);
+          } catch {}
+        }
+        return {
+          trackId: cur.track.id,
+          url: mediaUrl,
+          label: pickedItem.filename || "Gallery Image",
+          isObjectUrl: false,
+          nonce: Date.now(),
+        };
+      });
+      setCoverPicker(null);
+    },
+    [coverPicker]
+  );
+
+  const handlePlayTracksNext = useCallback((itemsOrOne) => {
+    const arr = (Array.isArray(itemsOrOne) ? itemsOrOne : [itemsOrOne]).filter((t) => t?.id);
+    if (arr.length === 0) return;
+    const res = audioController.enqueueNext(arr);
+    const singleTitle = arr[0].title || arr[0].filename;
+    if (res.alreadyCurrent && arr.length === 1) {
+      showToastRef.current?.(`"${singleTitle}" is already playing`);
+    } else if (arr.length === 1 && res.moved > 0) {
+      showToastRef.current?.(`Moved "${singleTitle}" to play next`);
+    } else if (arr.length === 1) {
+      showToastRef.current?.(`Playing "${singleTitle}" next`);
+    } else {
+      const movedNote = res.moved > 0 ? ` (${res.moved} moved)` : "";
+      showToastRef.current?.(`Queued ${res.added + res.moved} tracks to play next${movedNote}`);
+    }
+  }, []);
+
+  const handleAddTracksToQueue = useCallback((itemsOrOne) => {
+    const arr = (Array.isArray(itemsOrOne) ? itemsOrOne : [itemsOrOne]).filter((t) => t?.id);
+    if (arr.length === 0) return;
+    const res = audioController.enqueueEnd(arr);
+    const singleTitle = arr[0].title || arr[0].filename;
+    if (res.added === 0) {
+      showToastRef.current?.(
+        arr.length === 1
+          ? `"${singleTitle}" is already in Queue`
+          : "All selected tracks are already in Queue"
+      );
+    } else if (res.skipped > 0) {
+      showToastRef.current?.(
+        `Added ${res.added} track${res.added === 1 ? "" : "s"} to Queue (${res.skipped} already in Queue)`
+      );
+    } else {
+      showToastRef.current?.(
+        `Added ${res.added} track${res.added === 1 ? "" : "s"} to Queue`
+      );
+    }
+  }, []);
+
+  const handleToggleTracksInPlaylist = useCallback(
+    async (playlist, itemsOrOne, playAfter = false) => {
+      if (!playlist?.id) return;
+      const arr = (Array.isArray(itemsOrOne) ? itemsOrOne : [itemsOrOne]).filter((t) => t?.id);
+      if (arr.length === 0) return;
+      const existing = new Set(playlist.track_ids || []);
+
+      if (playAfter) {
+        const missingIds = arr.map((t) => t.id).filter((id) => !existing.has(id));
+        let updatedIds = Array.isArray(playlist.track_ids) ? [...playlist.track_ids] : [];
+        if (missingIds.length > 0) {
+          const res = await playlistStore.modifyTracks(playlist.id, { add: missingIds });
+          if (res.ok && Array.isArray(res.playlist?.track_ids)) {
+            updatedIds = res.playlist.track_ids;
+          } else {
+            updatedIds = [...updatedIds, ...missingIds];
+          }
+        }
+        const byId = new Map(audioTracks.map((t) => [t.id, t]));
+        const resolved = updatedIds.map((id) => byId.get(id)).filter(Boolean);
+        if (resolved.length === 0) {
+          showToastRef.current?.(`"${playlist.name}" has no playable tracks`);
+          return;
+        }
+        const focusIdx = Math.max(
+          0,
+          resolved.findIndex((t) => t.id === arr[0].id)
+        );
+        audioController.setQueue(resolved, {
+          startIndex: focusIdx,
+          autoplay: true,
+          lockQueue: true,
+          sourceLabel: `Playlist: ${playlist.name}`,
+        });
+        showToastRef.current?.(
+          missingIds.length > 0
+            ? `Added to "${playlist.name}" & playing`
+            : `Playing "${playlist.name}"`
+        );
+        return;
+      }
+
+      if (arr.length === 1 && existing.has(arr[0].id)) {
+        const res = await playlistStore.modifyTracks(playlist.id, { remove: [arr[0].id] });
+        if (res.ok) {
+          showToastRef.current?.(`Removed from "${playlist.name}"`);
+        }
+        return;
+      }
+      const ids = arr.map((t) => t.id);
+      const res = await playlistStore.modifyTracks(playlist.id, { add: ids });
+      if (res.ok) {
+        showToastRef.current?.(
+          res.addedCount > 0
+            ? `Added ${res.addedCount} track${res.addedCount === 1 ? "" : "s"} to "${playlist.name}"`
+            : `Already in "${playlist.name}"`
+        );
+      }
+    },
+    [audioTracks]
+  );
+
+  const handlePlayPlaylistFromRadial = useCallback(
+    (playlist, appendOnly = false) => {
+      if (!playlist?.id) return;
+      const byId = new Map(audioTracks.map((t) => [t.id, t]));
+      const resolved = (playlist.track_ids || []).map((id) => byId.get(id)).filter(Boolean);
+      if (resolved.length === 0) {
+        showToastRef.current?.(`"${playlist.name}" has no playable tracks`);
+        return;
+      }
+      if (appendOnly) {
+        const res = audioController.enqueueEnd(resolved);
+        showToastRef.current?.(
+          res.added > 0
+            ? `Added ${res.added} track${res.added === 1 ? "" : "s"} from "${playlist.name}" to Queue`
+            : `All tracks from "${playlist.name}" are already in Queue`
+        );
+        return;
+      }
+      audioController.setQueue(resolved, {
+        startIndex: 0,
+        autoplay: true,
+        lockQueue: true,
+        sourceLabel: `Playlist: ${playlist.name}`,
+      });
+      showToastRef.current?.(`Playing "${playlist.name}" (${resolved.length} tracks)`);
+    },
+    [audioTracks]
+  );
+
+  const handleOpenCreatePlaylist = useCallback((itemsOrOne) => {
+    const arr = (Array.isArray(itemsOrOne) ? itemsOrOne : [itemsOrOne]).filter((t) => t?.id);
+    setNewPlaylistDraft({
+      tracks: arr,
+      name: "",
+    });
+  }, []);
+
+  const handleSubmitNewPlaylistDraft = useCallback(
+    async (e) => {
+      e?.preventDefault?.();
+      if (!newPlaylistDraft) return;
+      const cleanName = String(newPlaylistDraft.name || "").trim();
+      if (!cleanName) return;
+      const ids = (newPlaylistDraft.tracks || []).map((t) => t.id).filter(Boolean);
+      const res = await playlistStore.create(cleanName, ids);
+      if (res.ok) {
+        showToastRef.current?.(
+          `Created playlist "${res.playlist.name}" (${ids.length} track${ids.length === 1 ? "" : "s"})`
+        );
+        setNewPlaylistDraft(null);
+      } else {
+        showToastRef.current?.(res.error || "Could not create playlist");
+      }
+    },
+    [newPlaylistDraft]
+  );
+
+  const handleOpenPlaylistStudio = useCallback(() => {
+    setBigPlayerOpen(true);
+    setRequestedQueueTab({ tab: "playlists", nonce: Date.now() });
+  }, []);
 
   const refreshLibrary = useCallback(async ({ silent = false } = {}) => {
     if (refreshInFlightRef.current) return;
     refreshInFlightRef.current = true;
     if (!silent) setLibraryRefreshing(true);
 
+    let done = false;
     let pollTimer = null;
+    const pollCtrl = new AbortController();
     const delayTimer = setTimeout(() => {
+      if (done) return;
       const poll = async () => {
+        if (done) return;
         try {
-          const sr = await fetch("/api/roots/scan-status", { cache: "no-store" });
+          const sr = await fetch("/api/roots/scan-status", { cache: "no-store", signal: pollCtrl.signal });
           const sd = sr.ok ? await sr.json() : null;
-          if (sd?.active) {
+          if (!done && sd?.active) {
             setScanOverlayStatus(sd);
           }
         } catch {}
@@ -1366,6 +2194,8 @@ export default function App() {
       setRootsLoaded(true);
       if (!silent) showToastRef.current?.("Could not refresh folders");
     } finally {
+      done = true;
+      pollCtrl.abort();
       clearTimeout(delayTimer);
       if (pollTimer) clearInterval(pollTimer);
       setScanOverlayStatus(null);
@@ -1379,6 +2209,111 @@ export default function App() {
       }
     }
   }, []);
+
+  const handleRequestBatchWatermark = useCallback(
+    (targets = []) => {
+      const imgs = (targets || []).filter((it) => it && it.media_type !== "video");
+      if (imgs.length === 0) {
+        curation?.showToast?.("No watermarkable images in selection");
+        return;
+      }
+      setRadialMenu(null);
+      setWmBatchConfirm({
+        mode: "items",
+        items: imgs.map((it) => ({
+          root_id: it.root_id || "",
+          subfolder: it.subfolder || "",
+          filename: it.filename || "",
+        })),
+        count: imgs.length,
+      });
+    },
+    [curation]
+  );
+
+  const handleRequestFolderWatermark = useCallback(
+    ({ rootId, subfolder = "", name = "Folder" }) => {
+      const norm = (s) => {
+        const v = String(s || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+        return v === "(Root)" ? "" : v;
+      };
+      const normSub = norm(subfolder);
+      const count = (rawItems || []).filter((it) => {
+        if (!it || it.media_type === "video") return false;
+        if ((it.root_id || "") !== (rootId || "")) return false;
+        return norm(it.subfolder) === normSub;
+      }).length;
+      if (count <= 0) {
+        curation?.showToast?.(`No images directly inside "${name}"`);
+        return;
+      }
+      setWmBatchConfirm({
+        mode: "folder",
+        rootId: rootId || "",
+        subfolder: normSub,
+        name,
+        count,
+      });
+    },
+    [rawItems, curation]
+  );
+
+  const handleConfirmWmBatch = useCallback(
+    async (presetId) => {
+      const req = wmBatchConfirm;
+      if (!req) return;
+      setWmBatchConfirm(null);
+      try {
+        const res = await fetch("/api/watermarks/batch/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(
+            req.mode === "folder"
+              ? { mode: "folder", root_id: req.rootId, subfolder: req.subfolder, preset_id: presetId }
+              : { mode: "items", items: req.items, preset_id: presetId }
+          ),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.ok) {
+          curation?.showToast?.(data.error || "Could not start watermark batch");
+          return;
+        }
+        setWmBatchStatus({
+          active: true,
+          done: 0,
+          total: data.total || req.count,
+          current: "",
+          target_label: data.target_label || req.name || "Images",
+        });
+        const poll = async () => {
+          try {
+            const sr = await fetch("/api/watermarks/batch/status", { cache: "no-store" });
+            const st = await sr.json().catch(() => ({}));
+            if (st.active) {
+              setWmBatchStatus(st);
+              setTimeout(poll, 240);
+            } else {
+              setWmBatchStatus(null);
+              refreshLibrary({ silent: true });
+              const saved = Number(st.saved) || 0;
+              const failed = Number(st.failed) || 0;
+              curation?.showToast?.(
+                failed > 0
+                  ? `Watermarked ${saved} image(s) into watermark/ (${failed} failed)`
+                  : `Watermarked ${saved} image(s) into watermark/`
+              );
+            }
+          } catch {
+            setWmBatchStatus(null);
+          }
+        };
+        setTimeout(poll, 240);
+      } catch (err) {
+        curation?.showToast?.(err?.message || "Watermark batch failed");
+      }
+    },
+    [wmBatchConfirm, curation, refreshLibrary]
+  );
 
   useEffect(() => {
     refreshLibrary({ silent: true });
@@ -1395,7 +2330,51 @@ export default function App() {
     };
   }, [refreshLibrary]);
 
-  // Live background folder watcher SSE subscription
+  const handleChangeRootKind = useCallback(
+    async (rootId, nextKind) => {
+      try {
+        const res = await fetch("/api/roots/set-kind", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ rootId, kind: nextKind }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          showToastRef.current?.(data?.error || "Could not change Library Type");
+          return data;
+        }
+        lastMutationAtRef.current = Date.now();
+        if (Array.isArray(data.roots)) setRoots(data.roots);
+        await refreshLibrary({ silent: true });
+        if (nextKind === "music" || nextKind === "hybrid" || audioLoadedOnceRef.current) {
+          await refreshAudioLibrary({ silent: true });
+        }
+        const label = data.root?.label || "Root";
+        const tag = nextKind === "hybrid" ? "Hybrid" : nextKind === "music" ? "Music" : "Visual";
+        showToastRef.current?.(`"${label}" is now a ${tag} Library`);
+        return data;
+      } catch {
+        showToastRef.current?.("Could not change Library Type");
+        return { ok: false };
+      }
+    },
+    [refreshLibrary, refreshAudioLibrary]
+  );
+
+  const musicCapableRoots = useMemo(
+    () => roots.filter((r) => rootSupportsWorld(r, "music")),
+    [roots]
+  );
+  const musicCapableRootsCountRef = useRef(0);
+  musicCapableRootsCountRef.current = musicCapableRoots.length;
+
+  useEffect(() => {
+    if (rootsLoaded && musicCapableRoots.length > 0 && !audioLoadedOnceRef.current) {
+      refreshAudioLibrary({ silent: true });
+    }
+  }, [rootsLoaded, musicCapableRoots.length, refreshAudioLibrary]);
+
+  // Live background folder watcher SSE + waveform warmup subscription
   useEffect(() => {
     if (typeof EventSource === "undefined") return undefined;
     const es = new EventSource("/api/events");
@@ -1416,13 +2395,40 @@ export default function App() {
           );
         }
       });
+      if (audioLoadedOnceRef.current || musicCapableRootsCountRef.current > 0) {
+        refreshAudioLibrary({ silent: true });
+      }
+    };
+    const onWaveformProgress = (ev) => {
+      let info = null;
+      try {
+        info = JSON.parse(ev.data || "{}");
+      } catch {}
+      if (!info) return;
+      setWaveformStatus({
+        done: Number(info.done) || 0,
+        total: Number(info.total) || 0,
+        active: Boolean(info.active),
+      });
+      if (Array.isArray(info.updated) && info.updated.length > 0) {
+        const patchMap = new Map(info.updated.map((u) => [u.id, u.waveform_peaks]));
+        setAudioTracks((prev) =>
+          prev.map((t) =>
+            patchMap.has(t.id)
+              ? { ...t, waveform_peaks: patchMap.get(t.id), waveform_ready: true }
+              : t
+          )
+        );
+      }
     };
     es.addEventListener("library-changed", onLibraryChanged);
+    es.addEventListener("audio-waveform-progress", onWaveformProgress);
     return () => {
       es.removeEventListener("library-changed", onLibraryChanged);
+      es.removeEventListener("audio-waveform-progress", onWaveformProgress);
       es.close();
     };
-  }, [refreshLibrary]);
+  }, [refreshLibrary, refreshAudioLibrary]);
 
   const rawItemMap = useMemo(() => {
     const map = new Map();
@@ -1432,16 +2438,107 @@ export default function App() {
     return map;
   }, [rawItems]);
 
+  const audioTrackMap = useMemo(() => {
+    const map = new Map();
+    for (let i = 0; i < audioTracks.length; i++) {
+      map.set(itemKey(audioTracks[i]), audioTracks[i]);
+    }
+    return map;
+  }, [audioTracks]);
+
+  const liveDuplicateInfo = useMemo(() => {
+    const countWorld = (groups, map) => {
+      let n = 0;
+      const itemToGroup = new Map();
+      for (let i = 0; i < groups.length; i += 1) {
+        const g = groups[i];
+        const liveMembers = [];
+        const keys = Array.isArray(g.keys) ? g.keys : [];
+        for (let j = 0; j < keys.length; j += 1) {
+          const k = keys[j];
+          if (purgatorySet && purgatorySet.has(k)) continue;
+          const it = map.get(k);
+          if (it) liveMembers.push(it);
+        }
+        if (liveMembers.length >= 2) {
+          n += 1;
+          for (let j = 0; j < liveMembers.length; j += 1) {
+            itemToGroup.set(itemKey(liveMembers[j]), liveMembers);
+          }
+        }
+      }
+      return { count: n, itemToGroup };
+    };
+    const vis = countWorld(dupScanData.visualGroups || [], rawItemMap);
+    const mus = countWorld(dupScanData.musicGroups || [], audioTrackMap);
+    return {
+      totalCount: vis.count + mus.count,
+      visualCount: vis.count,
+      musicCount: mus.count,
+      visualItemToGroup: vis.itemToGroup,
+      musicItemToGroup: mus.itemToGroup,
+    };
+  }, [dupScanData.visualGroups, dupScanData.musicGroups, rawItemMap, audioTrackMap, purgatorySet]);
+
+  // Background incremental duplicate check so sidebar Duplicates badge stays live
+  useEffect(() => {
+    if (!rootsLoaded) return undefined;
+    if (rawItems.length === 0 && audioTracks.length === 0) {
+      setDupScanData((prev) => ({
+        ...prev,
+        loading: false,
+        visualGroups: [],
+        musicGroups: [],
+      }));
+      return undefined;
+    }
+    const delayMs = dupScanData.scanned ? 1200 : 350;
+    const t = setTimeout(() => {
+      refreshDuplicates({ force: false, bumpSeq: false });
+    }, delayMs);
+    return () => clearTimeout(t);
+  }, [rootsLoaded, roots.length, rawItems.length, audioTracks.length, refreshDuplicates]);
+
   const folders = useMemo(
-    () => flattenQuickFolderEntries(rawItems, favSet, purgatorySet, roots, extraFoldersByRoot),
+    () =>
+      flattenQuickFolderEntries(
+        rawItems,
+        favSet,
+        purgatorySet,
+        roots.filter((r) => rootSupportsWorld(r, "visual")),
+        extraFoldersByRoot
+      ),
     [rawItems, favSet, purgatorySet, roots, extraFoldersByRoot]
   );
 
-  // Prune stale Purgatory keys when files disappear externally on disk
+  const musicFolderEntries = useMemo(
+    () =>
+      flattenQuickFolderEntries(
+        audioTracks,
+        favSet,
+        purgatorySet,
+        musicCapableRoots,
+        audioFoldersByRoot
+      ),
+    [audioTracks, favSet, purgatorySet, musicCapableRoots, audioFoldersByRoot]
+  );
+
+  // Prune stale Purgatory keys safely across BOTH Visual & Music worlds
   useEffect(() => {
-    if (rawItems.length === 0 || !curation?.prunePurgatory) return;
-    curation.prunePurgatory(new Set(rawItemMap.keys()));
-  }, [rawItems.length, rawItemMap, curation?.prunePurgatory]);
+    if (!rootsLoaded || !curation?.prunePurgatory) return;
+    if (rawItems.length === 0 && audioTracks.length === 0) return;
+    if (musicCapableRoots.length > 0 && !audioLoadedOnceRef.current) return;
+    const valid = new Set([...rawItemMap.keys(), ...audioTrackMap.keys()]);
+    curation.prunePurgatory(valid);
+  }, [
+    rootsLoaded,
+    rawItems.length,
+    audioTracks.length,
+    musicCapableRoots.length,
+    rawItemMap,
+    audioTrackMap,
+    curation?.prunePurgatory,
+  ]);
 
   // Trigger top-bar Purgatory arrival flash pulse whenever staged prints beam in
   useEffect(() => {
@@ -1451,14 +2548,29 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [curation?.purgatoryPulseNonce]);
 
-  const purgatoryItems = useMemo(() => {
+  const purgatoryVisualItems = useMemo(() => {
     if (!purgatorySet || purgatorySet.size === 0) return [];
     const list = rawItems.filter((it) => purgatorySet.has(itemKey(it)));
     list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
     return list;
   }, [rawItems, purgatorySet]);
 
-  const livePurgatoryCount = purgatoryItems.length;
+  const purgatoryAudioItems = useMemo(() => {
+    if (!purgatorySet || purgatorySet.size === 0) return [];
+    const list = audioTracks.filter((it) => purgatorySet.has(itemKey(it)));
+    list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
+    return list;
+  }, [audioTracks, purgatorySet]);
+
+  const purgatoryItems = purgatoryVisualItems;
+
+  const livePurgatoryCount = useMemo(() => {
+    if (appMode === "music") return purgatoryAudioItems.length;
+    if (appMode === "wall" || purgatoryOpen) {
+      return purgatoryVisualItems.length + purgatoryAudioItems.length;
+    }
+    return purgatoryVisualItems.length;
+  }, [appMode, purgatoryOpen, purgatoryVisualItems.length, purgatoryAudioItems.length]);
 
   const singleFilteredItems = useMemo(
     () =>
@@ -1488,15 +2600,130 @@ export default function App() {
     ]
   );
 
+  const screensaverItems = useMemo(() => {
+    const livePool =
+      purgatorySet && purgatorySet.size > 0
+        ? rawItems.filter((it) => !purgatorySet.has(itemKey(it)))
+        : rawItems;
+    if (screensaverSource === "favorites") {
+      const favOnly = livePool.filter((it) => favSet?.has(itemKey(it)));
+      return favOnly.length > 0 ? favOnly : livePool;
+    }
+    if (screensaverSource === "all") return livePool;
+    return singleFilteredItems.length > 0 ? singleFilteredItems : livePool;
+  }, [rawItems, purgatorySet, screensaverSource, favSet, singleFilteredItems]);
+
+  const filterDrawerMatchCount = useMemo(() => {
+    if (!presetMenuOpen) return 0;
+    if (!purgatoryOpen && appMode === "music") {
+      return filterAndSortAudioTracks(audioTracks, {
+        folderFilter: musicFolderFilter,
+        folderCombos,
+        searchQuery: search,
+        searchFavOnly,
+        searchAllFolders,
+        advancedFilter: musicFilterState.advancedFilter,
+        favSet,
+        pinSet,
+        purgatorySet,
+        notesMap,
+      }).length;
+    }
+    if (purgatoryOpen) return livePurgatoryCount;
+    return singleFilteredItems.length;
+  }, [
+    presetMenuOpen,
+    purgatoryOpen,
+    appMode,
+    audioTracks,
+    musicFolderFilter,
+    folderCombos,
+    search,
+    searchFavOnly,
+    searchAllFolders,
+    musicFilterState.advancedFilter,
+    favSet,
+    pinSet,
+    purgatorySet,
+    notesMap,
+    livePurgatoryCount,
+    singleFilteredItems.length,
+  ]);
+
+  const itemOwnerLookupMap = useMemo(() => {
+    const map = new Map();
+    const fallbackRid = roots[0]?.id || "root_1";
+    for (const it of rawItems) {
+      const k = itemKey(it);
+      if (k) map.set(k, { rootId: it.root_id || fallbackRid, subfolder: it.subfolder || "" });
+    }
+    for (const tr of audioTracks) {
+      const k = itemKey(tr);
+      if (k) map.set(k, { rootId: tr.root_id || fallbackRid, subfolder: tr.subfolder || "" });
+    }
+    return map;
+  }, [rawItems, audioTracks, roots]);
+
+  useEffect(() => {
+    if (!hoverFolderGlow || inspectPayload || activeDrag) {
+      if (hoverOwnerTimerRef.current) clearTimeout(hoverOwnerTimerRef.current);
+      if (lastHoverOwnerKeyRef.current !== "") {
+        lastHoverOwnerKeyRef.current = "";
+        setHoverOwnerTargets([]);
+      }
+    }
+  }, [hoverFolderGlow, inspectPayload, activeDrag]);
+
+  const radialTileOpen = radialMenu?.kind === "tile" && Boolean(radialMenu?.item);
+
+  const updateStageHoverKey = useCallback(
+    (rawKey) => {
+      if (!hoverFolderGlow || inspectPayload || activeDrag || radialTileOpen) return;
+      const cleanKey = rawKey || "";
+      if (cleanKey === lastHoverOwnerKeyRef.current) return;
+      lastHoverOwnerKeyRef.current = cleanKey;
+      if (hoverOwnerTimerRef.current) clearTimeout(hoverOwnerTimerRef.current);
+      if (!cleanKey) {
+        hoverOwnerTimerRef.current = setTimeout(() => {
+          setHoverOwnerTargets([]);
+        }, 65);
+        return;
+      }
+      const owner = itemOwnerLookupMap.get(cleanKey);
+      if (!owner) {
+        setHoverOwnerTargets([]);
+        return;
+      }
+      hoverOwnerTimerRef.current = setTimeout(() => {
+        setHoverOwnerTargets([owner]);
+      }, 45);
+    },
+    [hoverFolderGlow, inspectPayload, activeDrag, radialTileOpen, itemOwnerLookupMap]
+  );
+
+  const filterPresetOptions = useMemo(
+    () => [
+      { value: "", label: "None" },
+      ...visibleSavedFilterPresets.map((p) => ({
+        value: p.id,
+        label: p.label,
+      })),
+    ],
+    [visibleSavedFilterPresets]
+  );
+
   // Clear multi-select when context shifts cleanly
   useEffect(() => {
     setSelectedKeys(new Set());
     setDockBurnArmed(false);
     lastSelectedKeyRef.current = "";
-  }, [appMode, folderFilter, purgatoryOpen]);
+  }, [appMode, folderFilter, musicFolderFilter, purgatoryOpen, purgatoryTab]);
 
   useEffect(() => {
-    if (selectedKeys.size === 0) setDockBurnArmed(false);
+    if (selectedKeys.size === 0) {
+      setDockBurnArmed(false);
+      lastSelectedKeyRef.current = "";
+    }
   }, [selectedKeys.size]);
 
   // Wall zones sync
@@ -1527,6 +2754,7 @@ export default function App() {
     appMode,
     singleCfgs: JSON.parse(JSON.stringify(singleCfgs)),
     purgatoryCfg: { ...purgatoryCfg },
+    duplicatesCfg: { ...duplicatesCfg },
     wallTree: JSON.parse(JSON.stringify(wallTree)),
     seamGap,
     folderFilter,
@@ -1551,7 +2779,7 @@ export default function App() {
     if (!drawerOpen) {
       draftSnapshotRef.current = captureSnapshot();
       setDraftRevision((r) => r + 1);
-      if (appMode === "wall" && !purgatoryOpen) {
+      if (appMode === "wall" && !purgatoryOpen && !duplicatesOpen) {
         setDrawerTab("wall");
       }
       setPendingDiscardIntent(null);
@@ -1576,6 +2804,7 @@ export default function App() {
       setAppMode(snap.appMode);
       setSingleCfgs(snap.singleCfgs);
       if (snap.purgatoryCfg) setPurgatoryCfg(snap.purgatoryCfg);
+      if (snap.duplicatesCfg) setDuplicatesCfg(snap.duplicatesCfg);
       setWallTree(snap.wallTree);
       setSeamGap(snap.seamGap);
       setFolderFilter(snap.folderFilter);
@@ -1610,6 +2839,7 @@ export default function App() {
       appMode,
       singleCfgs,
       purgatoryCfg,
+      duplicatesCfg,
       wallTree,
       seamGap,
       folderFilter,
@@ -1636,6 +2866,7 @@ export default function App() {
     appMode,
     singleCfgs,
     purgatoryCfg,
+    duplicatesCfg,
     wallTree,
     seamGap,
     folderFilter,
@@ -1657,7 +2888,7 @@ export default function App() {
   ]);
 
   const executePostGuardIntent = (intent) => {
-    if (intent === "purgatory") setPurgatoryOpen((v) => !v);
+    if (intent === "purgatory") openPurgatoryWithTab((v) => !v);
   };
 
   const requestGuardedCloseDrawer = (intent = "close") => {
@@ -1691,19 +2922,7 @@ export default function App() {
   drawerGuardRef.current = requestGuardedCloseDrawer;
 
   useEffect(() => {
-    if (
-      inspectPayload ||
-      treeModalTarget ||
-      filterModalOpen ||
-      welcomeOpen ||
-      addRootOpen ||
-      pendingRemoveRoot ||
-      noteTarget ||
-      tourOpen ||
-      pendingDropChoice ||
-      pendingDiscardIntent ||
-      screensaverActive
-    ) {
+    if (anyModalOpen) {
       setPeekLabels(false);
       return;
     }
@@ -1715,9 +2934,13 @@ export default function App() {
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === "a") {
         if (
-          !H.purgatoryOpen &&
           !H.drawerOpen &&
-          (H.appMode === "classic" || H.appMode === "conveyor" || H.appMode === "wall")
+          !H.modalBlocked &&
+          (H.purgatoryOpen ||
+            H.appMode === "classic" ||
+            H.appMode === "conveyor" ||
+            H.appMode === "wall" ||
+            H.appMode === "music")
         ) {
           e.preventDefault();
           H.selectAllVisible?.();
@@ -1727,11 +2950,80 @@ export default function App() {
 
       if (e.ctrlKey || e.metaKey || e.altKey) return;
 
+      if (e.code === "Space" && !e.repeat) {
+        if (
+          !H.drawerOpen &&
+          !H.modalBlocked &&
+          H.appMode !== "slideshow" &&
+          (H.appMode === "music" ||
+            (H.purgatoryOpen && H.purgatoryTab === "music") ||
+            H.hasAudioLoaded)
+        ) {
+          e.preventDefault();
+          H.toggleAudioSpace?.();
+        }
+        return;
+      }
+
+      if (e.key === "Escape" && coverPicker) {
+        e.preventDefault();
+        if (coverPicker.pickedItem) {
+          setCoverPicker((prev) => (prev ? { ...prev, pickedItem: null } : null));
+        } else {
+          handleCancelCoverPicker();
+        }
+        return;
+      }
+
       if (e.key === "Escape" && H.selectedCount > 0 && !H.drawerOpen) {
         e.preventDefault();
         H.clearSelection?.();
         return;
       }
+
+      if (
+        e.key === "Escape" &&
+        H.duplicatesOpen &&
+        !H.drawerOpen &&
+        !H.modalBlocked &&
+        !H.radialOpen &&
+        !e.defaultPrevented
+      ) {
+        e.preventDefault();
+        H.closeDuplicates?.();
+        return;
+      }
+
+      if (
+        e.key === "Escape" &&
+        H.purgatoryOpen &&
+        !H.drawerOpen &&
+        !H.modalBlocked &&
+        !H.radialOpen &&
+        !e.defaultPrevented
+      ) {
+        e.preventDefault();
+        H.closePurgatory?.();
+        return;
+      }
+
+      const resolveHoveredItem = () => {
+        const hoveredTileFx =
+          document.querySelector(".cb-tile.is-hovered .cb-tile-fx[data-lb-key]") ||
+          document.querySelector(".cb-tile:hover .cb-tile-fx[data-lb-key]");
+        if (hoveredTileFx && !hoveredTileFx.closest?.(".cb-slideshow-stage")) {
+          const kHover = hoveredTileFx.getAttribute?.("data-lb-key");
+          const found = kHover ? H.rawItemMap?.get(kHover) || H.audioTrackMap?.get(kHover) : null;
+          if (found) return { key: kHover, item: found };
+        }
+        const hoveredDataEl = document.querySelector("[data-item-key]:hover");
+        if (hoveredDataEl && !hoveredDataEl.closest?.(".cb-slideshow-stage")) {
+          const kHover = hoveredDataEl.getAttribute?.("data-item-key");
+          const found = kHover ? H.rawItemMap?.get(kHover) || H.audioTrackMap?.get(kHover) : null;
+          if (found) return { key: kHover, item: found };
+        }
+        return null;
+      };
 
       if (k === "f" && !e.shiftKey) {
         if (H.selectedCount > 0 && !H.purgatoryOpen && H.appMode !== "slideshow") {
@@ -1742,39 +3034,32 @@ export default function App() {
             return;
           }
         }
-        const hovered =
-          document.querySelector(".cb-tile.is-hovered .cb-tile-fx[data-lb-key]") ||
-          document.querySelector(".cb-tile:hover .cb-tile-fx[data-lb-key]");
-        const key = hovered?.getAttribute?.("data-lb-key");
-        if (key) {
+        const hovered = resolveHoveredItem();
+        if (hovered?.key) {
           e.preventDefault();
-          curation?.toggleFavorite?.(key);
+          curation?.toggleFavorite?.(hovered.key);
         }
       } else if (e.key === "Delete" || k === "x") {
-        // Multi-selected tiles take precedence over single hovered tile across Classic, Conveyor & Wall
-        if (H.selectedCount > 0 && !H.purgatoryOpen && H.appMode !== "slideshow") {
-          e.preventDefault();
+        // Multi-selected tiles take precedence over single hovered tile across Gallery, Music & Purgatory
+        if (H.selectedCount > 0 && H.appMode !== "slideshow") {
           const chosen = H.getSelectedItems?.() || [];
           if (chosen.length > 0) {
+            e.preventDefault();
             if (e.shiftKey) H.handlePermanentBurn?.(chosen);
+            else if (H.purgatoryOpen) H.handleRescueFromPurgatory?.(chosen);
             else H.handleSendToPurgatory?.(chosen);
+            return;
           }
-          return;
         }
-        const hovered =
-          document.querySelector(".cb-tile.is-hovered .cb-tile-fx[data-lb-key]") ||
-          document.querySelector(".cb-tile:hover .cb-tile-fx[data-lb-key]");
-        if (!hovered || hovered.closest?.(".cb-slideshow-stage")) return;
-        const key = hovered.getAttribute?.("data-lb-key");
-        const item = key ? H.rawItemMap?.get(key) : null;
-        if (item) {
+        const hovered = resolveHoveredItem();
+        if (hovered?.item) {
           e.preventDefault();
           if (e.shiftKey) {
-            H.handlePermanentBurn?.(item);
+            H.handlePermanentBurn?.(hovered.item);
           } else if (H.purgatoryOpen) {
-            H.handleRescueFromPurgatory?.(item);
+            H.handleRescueFromPurgatory?.(hovered.item);
           } else {
-            H.handleSendToPurgatory?.(item);
+            H.handleSendToPurgatory?.(hovered.item);
           }
         }
       } else if (k === "v" && !e.repeat && !e.shiftKey) {
@@ -1805,6 +3090,10 @@ export default function App() {
     pendingDropChoice,
     pendingDiscardIntent,
     screensaverActive,
+    trackStudioState,
+    bigPlayerOpen,
+    coverPicker,
+    handleCancelCoverPicker,
     curation,
   ]);
 
@@ -1821,6 +3110,48 @@ export default function App() {
       window.removeEventListener("blur", stopPeek);
     };
   }, [peekLabels]);
+
+  // Auto-snap topbar to dual right-locked 2-row whenever dynamic filter/preset pills need extra width
+  useLayoutEffect(() => {
+    const row = topbarRowRef.current;
+    if (!row) return undefined;
+    const measureFit = () => {
+      const brand = row.querySelector(".hm-brand");
+      const center = row.querySelector(".hm-topbar-center");
+      const tools = row.querySelector(".hm-toolbar-group");
+      if (!brand || !center || !tools) {
+        setTopbarForceTwoRow(false);
+        return;
+      }
+      const rowW = row.clientWidth;
+      const neededW = brand.offsetWidth + center.scrollWidth + tools.scrollWidth + 36;
+      setTopbarForceTwoRow((prev) => (prev ? rowW < neededW + 20 : rowW < neededW));
+    };
+    measureFit();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(measureFit) : null;
+    if (ro) {
+      ro.observe(row);
+      const center = row.querySelector(".hm-topbar-center");
+      const tools = row.querySelector(".hm-toolbar-group");
+      if (center) ro.observe(center);
+      if (tools) ro.observe(tools);
+    }
+    window.addEventListener("resize", measureFit);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", measureFit);
+    };
+  }, [
+    appMode,
+    purgatoryOpen,
+    search,
+    searchFavOnly,
+    searchAllFolders,
+    activeAdvCount,
+    activeFilterPreset?.id,
+    folderFilter,
+    musicFolderFilter,
+  ]);
 
   // Escape closes Drawer through Unsaved Changes Guard when no child overlay sits above it
   useEffect(() => {
@@ -1861,6 +3192,20 @@ export default function App() {
   const drawerConveyorCfg = isWallMode ? activeZone.conveyorCfg : singleCfgs.conveyor;
   const drawerClassicCfg = isWallMode ? activeZone.classicCfg : singleCfgs.classic;
   const drawerSlideshowCfg = isWallMode ? activeZone.slideshowCfg : singleCfgs.slideshow;
+  const drawerMusicCfg = isWallMode
+    ? normalizeMusicCfg(activeZone.musicCfg)
+    : normalizeMusicCfg(singleCfgs.music);
+
+  // Lazy-load Music Vault tracks the first time user enters Music mode or assigns a Music zone
+  const hasMusicZone = useMemo(
+    () => appMode === "wall" && zones.some((z) => z.engineMode === "music"),
+    [appMode, zones]
+  );
+  useEffect(() => {
+    if ((appMode === "music" || hasMusicZone) && !audioLoadedOnceRef.current) {
+      refreshAudioLibrary({ silent: true });
+    }
+  }, [appMode, hasMusicZone, refreshAudioLibrary]);
   const drawerActivePresetId = isWallMode
     ? activeZone.activePresetId
     : singleCfgs.presetIds[drawerEngineMode];
@@ -1906,27 +3251,32 @@ export default function App() {
     }
   };
 
+  const patchMusic = (patch) => {
+    if (isWallMode) {
+      patchWallActiveZone((z) => ({
+        ...z,
+        activePresetId: null,
+        musicCfg: normalizeMusicCfg({ ...z.musicCfg, ...patch }),
+      }));
+    } else {
+      setSingleCfgs((prev) => ({
+        ...prev,
+        music: normalizeMusicCfg({ ...prev.music, ...patch }),
+        presetIds: { ...prev.presetIds, music: null },
+      }));
+    }
+  };
+
   // Ctrl + MouseWheel gallery card zoom (controls Columns / Lanes live without browser page-zoom)
   const ctrlWheelRef = useRef({});
   ctrlWheelRef.current = {
-    disabled: Boolean(
-      inspectPayload ||
-        screensaverActive ||
-        treeModalTarget ||
-        noteTarget ||
-        addRootOpen ||
-        welcomeOpen ||
-        filterModalOpen ||
-        tourOpen ||
-        pendingRemoveRoot ||
-        pendingDropChoice ||
-        pendingDiscardIntent
-    ),
+    disabled: Boolean(duplicatesOpen || anyModalOpen),
     purgatoryOpen,
     purgatoryCols: purgatoryCfg.cols || 10,
     appMode,
     classicCols: singleCfgs.classic.cols || 7,
     conveyorLanes: singleCfgs.conveyor.lanes || 3,
+    musicCols: singleCfgs.music?.cols || 5,
     zones,
     activeZoneId: activeZone?.id,
     updatePurgatoryCols: (next) =>
@@ -1943,6 +3293,12 @@ export default function App() {
         conveyor: { ...DEFAULT_CONVEYOR, ...prev.conveyor, lanes: next },
         presetIds: { ...prev.presetIds, conveyor: null },
       })),
+    updateSingleMusicCols: (next) =>
+      setSingleCfgs((prev) => ({
+        ...prev,
+        music: normalizeMusicCfg({ ...prev.music, cols: next }),
+        presetIds: { ...prev.presetIds, music: null },
+      })),
     updateZoneGridCount: (zoneId, engine, next) => {
       setActiveWallPresetId(null);
       setWallTree((prev) =>
@@ -1951,6 +3307,8 @@ export default function App() {
           activePresetId: null,
           ...(engine === "classic"
             ? { classicCfg: { ...DEFAULT_CLASSIC, ...z.classicCfg, cols: next } }
+            : engine === "music"
+            ? { musicCfg: normalizeMusicCfg({ ...z.musicCfg, cols: next }) }
             : { conveyorCfg: { ...DEFAULT_CONVEYOR, ...z.conveyorCfg, lanes: next } }),
         }))
       );
@@ -2018,6 +3376,11 @@ export default function App() {
           const next = clampInt(cur + step, 1, 14);
           if (next !== cur) S.updateZoneGridCount(zone.id, "classic", next);
           S.showToast?.(`${labelPrefix} · ${next} ${next === 1 ? "Column" : "Columns"}`);
+        } else if (zone.engineMode === "music") {
+          const cur = zone.musicCfg?.cols ?? 3;
+          const next = clampInt(cur + step, 1, 8);
+          if (next !== cur) S.updateZoneGridCount(zone.id, "music", next);
+          S.showToast?.(`${labelPrefix} · ${next} ${next === 1 ? "Record" : "Records"}`);
         } else if (zone.engineMode === "conveyor") {
           const cur = zone.conveyorCfg?.lanes ?? 3;
           const next = clampInt(cur + step, 1, 14);
@@ -2030,6 +3393,10 @@ export default function App() {
       if (S.appMode === "classic") {
         const next = clampInt(S.classicCols + step, 1, 14);
         if (next !== S.classicCols) S.updateSingleClassicCols(next);
+        S.showToast?.(`${next} ${next === 1 ? "Column" : "Columns"}`);
+      } else if (S.appMode === "music") {
+        const next = clampInt(S.musicCols + step, 1, 10);
+        if (next !== S.musicCols) S.updateSingleMusicCols(next);
         S.showToast?.(`${next} ${next === 1 ? "Column" : "Columns"}`);
       } else if (S.appMode === "conveyor") {
         const next = clampInt(S.conveyorLanes + step, 1, 14);
@@ -2086,6 +3453,7 @@ export default function App() {
   const handleResetEngineDefaults = () => {
     if (drawerEngineMode === "classic") patchClassic({ ...DEFAULT_CLASSIC });
     else if (drawerEngineMode === "slideshow") patchSlideshow({ ...DEFAULT_SLIDESHOW });
+    else if (drawerEngineMode === "music") patchMusic({ ...DEFAULT_MUSIC });
     else patchConveyor({ ...DEFAULT_CONVEYOR });
   };
 
@@ -2095,6 +3463,9 @@ export default function App() {
       ...z,
       engineMode: nextEngine,
       activePresetId: null,
+      ...(nextEngine === "music" && (!z.musicCfg || z.musicCfg.cols === 5)
+        ? { musicCfg: normalizeMusicCfg({ ...(z.musicCfg || {}), cols: 2 }) }
+        : {}),
     }));
   };
 
@@ -2130,6 +3501,7 @@ export default function App() {
   const getActiveEngineCfgCopy = () => {
     if (drawerEngineMode === "classic") return { ...drawerClassicCfg };
     if (drawerEngineMode === "slideshow") return normalizeSlideshowCfg(drawerSlideshowCfg);
+    if (drawerEngineMode === "music") return normalizeMusicCfg(drawerMusicCfg);
     return { ...drawerConveyorCfg };
   };
 
@@ -2257,9 +3629,59 @@ export default function App() {
     setSwapSourceId(null);
   };
 
+  const applyFolderSpecToZoneObj = (z, fol) => {
+    const curWorld = z.engineMode === "music" ? "music" : "visual";
+    const resolvedFol =
+      fol && typeof fol === "object" && fol.type === "combo"
+        ? folderCombos.find((c) => c.id === fol.comboId) || fol
+        : fol;
+    const candidatePaths =
+      typeof resolvedFol === "string"
+        ? [resolvedFol]
+        : Array.isArray(resolvedFol?.paths)
+        ? resolvedFol.paths.map(String)
+        : [];
+    let hasMusOnly = false;
+    let hasVisOnly = false;
+    for (const ps of candidatePaths) {
+      if (!ps.includes("::")) continue;
+      const rid = ps.split("::")[0];
+      const rootObj = roots.find((r) => r.id === rid);
+      if (!rootObj) continue;
+      const rk = normalizeRootKind(rootObj.kind);
+      if (rk === "music") hasMusOnly = true;
+      else if (rk === "visual") hasVisOnly = true;
+    }
+    let targetWorld = curWorld;
+    if (hasMusOnly && !hasVisOnly) targetWorld = "music";
+    else if (hasVisOnly && !hasMusOnly) targetWorld = "visual";
+
+    if (targetWorld === "music" && curWorld !== "music") {
+      return {
+        ...z,
+        lastVisualEngine: z.engineMode || "classic",
+        engineMode: "music",
+        folderFilter: fol,
+        activePresetId: null,
+        ...(!z.musicCfg || z.musicCfg.cols === 5
+          ? { musicCfg: normalizeMusicCfg({ ...(z.musicCfg || {}), cols: 2 }) }
+          : {}),
+      };
+    }
+    if (targetWorld === "visual" && curWorld === "music") {
+      return {
+        ...z,
+        engineMode: z.lastVisualEngine || "classic",
+        folderFilter: fol,
+        activePresetId: null,
+      };
+    }
+    return { ...z, folderFilter: fol };
+  };
+
   const handleSetZoneFolder = (zoneId, fol) => {
     setActiveWallPresetId(null);
-    setWallTree((prev) => updateZone(prev, zoneId, (z) => ({ ...z, folderFilter: fol })));
+    setWallTree((prev) => updateZone(prev, zoneId, (z) => applyFolderSpecToZoneObj(z, fol)));
   };
 
   // Saved Folder Combo CRUD + Master Folder Tree Modal handlers
@@ -2286,7 +3708,7 @@ export default function App() {
     setWallTree((prev) => {
       let next = prev;
       for (const [zId, spec] of Object.entries(specsByZoneId)) {
-        next = updateZone(next, zId, (z) => ({ ...z, folderFilter: spec }));
+        next = updateZone(next, zId, (z) => applyFolderSpecToZoneObj(z, spec));
       }
       return next;
     });
@@ -2382,6 +3804,8 @@ export default function App() {
   // Switch between top-level modes smoothly
   const handleSwitchAppMode = (nextMode) => {
     setPurgatoryOpen(false);
+    setDuplicatesOpen(false);
+    setCrossModePrompt(null);
     setAppMode(nextMode);
     setBlueprintMode(false);
     setSwapSourceId(null);
@@ -2437,13 +3861,109 @@ export default function App() {
   };
 
   const handleSelectFolderFilter = (nextSpec) => {
+    setCrossModePrompt(null);
     if (nextSpec === "__PURGATORY__") {
-      setPurgatoryOpen(true);
+      openPurgatoryWithTab(true);
       return;
     }
+    if (nextSpec === "__DUPLICATES__") {
+      openDuplicatesWithTab(true);
+      return;
+    }
+    const wasPurgatory = purgatoryOpen;
+    const prevPurgTab = purgatoryTab;
+    const wasDuplicates = duplicatesOpen;
+    const prevDupTab = duplicatesTab;
     setPurgatoryOpen(false);
-    setFolderFilter(nextSpec);
+    setDuplicatesOpen(false);
+
+    let targetWorld = null;
+    if (typeof nextSpec === "string" && nextSpec.includes("::")) {
+      const rid = nextSpec.split("::")[0];
+      const rootObj = roots.find((r) => r.id === rid);
+      if (rootObj) {
+        const rk = normalizeRootKind(rootObj.kind);
+        if (rk === "music") targetWorld = "music";
+        else if (rk === "visual") targetWorld = "visual";
+      }
+    } else if (wasDuplicates) {
+      targetWorld = prevDupTab === "music" ? "music" : "visual";
+    } else if (wasPurgatory) {
+      targetWorld = prevPurgTab === "music" ? "music" : "visual";
+    }
+
+    if (targetWorld === "music") {
+      if (appMode !== "music") setAppMode("music");
+      setMusicFolderFilter(nextSpec);
+      return;
+    }
+    if (targetWorld === "visual") {
+      if (appMode === "music") setAppMode(lastVisualModeRef.current || "classic");
+      setFolderFilter(nextSpec);
+      return;
+    }
+
+    if (appMode === "music") {
+      setMusicFolderFilter(nextSpec);
+    } else {
+      setFolderFilter(nextSpec);
+    }
   };
+
+  const handleCrossModeSelect = (specOrPayload, maybeTargetWorld, maybeMeta = {}) => {
+    const payload =
+      specOrPayload && typeof specOrPayload === "object" && "targetWorld" in specOrPayload
+        ? specOrPayload
+        : {
+            spec: specOrPayload,
+            targetWorld: maybeTargetWorld,
+            rootLabel: maybeMeta?.rootLabel || "",
+            folderLabel: maybeMeta?.folderLabel || "",
+            immediate: Boolean(maybeMeta?.immediate),
+            x: maybeMeta?.x,
+            y: maybeMeta?.y,
+          };
+    const { spec, targetWorld, rootLabel, folderLabel, immediate, x, y } = payload;
+    if (immediate) {
+      setCrossModePrompt(null);
+      setPurgatoryOpen(false);
+      setDuplicatesOpen(false);
+      if (targetWorld === "music") {
+        setAppMode("music");
+        setMusicFolderFilter(spec || "ALL");
+      } else {
+        setAppMode(lastVisualModeRef.current || "classic");
+        setFolderFilter(spec || "ALL");
+      }
+      return;
+    }
+    setCrossModePrompt({
+      targetWorld: targetWorld === "music" ? "music" : "visual",
+      spec: spec || "ALL",
+      rootLabel: rootLabel || (targetWorld === "music" ? "Music Library" : "Visual Library"),
+      folderLabel: folderLabel || "",
+      x: typeof x === "number" && Number.isFinite(x) ? x : 260,
+      y: typeof y === "number" && Number.isFinite(y) ? y : 180,
+    });
+  };
+
+  useEffect(() => {
+    if (!crossModePrompt) return undefined;
+    const onKey = (e) => {
+      if (e.key === "Escape") setCrossModePrompt(null);
+    };
+    const onPointerDown = (e) => {
+      if (e.target.closest?.(".hm-cross-mode-popover")) return;
+      if (e.target.closest?.(".hm-sb-root-card")) return;
+      setCrossModePrompt(null);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointerdown", onPointerDown);
+    };
+  }, [crossModePrompt]);
 
   // Proportional true-aspect stage sizing when Drawer is open
   const previewFrameStyle = useMemo(() => {
@@ -2464,6 +3984,60 @@ export default function App() {
 
   const activeAccentRgb = (ACCENT_SLOTS[accentId] || ACCENT_SLOTS.cyber_violet).rgb;
 
+  const fmtQuickTime = (sec) => {
+    const s = Math.max(0, Math.floor(Number(sec) || 0));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r < 10 ? "0" : ""}${r}`;
+  };
+
+  const quickMusicTooltip = useMemo(() => {
+    const cur = audioPlayer.currentTrack;
+    if (cur) {
+      const label = cur.title || cur.filename || "Track";
+      if (audioPlayer.isPlaying) {
+        return `Pause Music · ${label}${cur.artist ? ` (${cur.artist})` : ""}`;
+      }
+      return `Resume Music · ${label} (${fmtQuickTime(audioPlayer.currentTime)})`;
+    }
+    const snap = audioController.getResumeSnapshot?.();
+    if (snap?.trackId) {
+      const match = audioTracks.find((t) => t?.id === snap.trackId);
+      const label = match ? match.title || match.filename : "Last Session Track";
+      const atStr = snap.currentTime > 1 ? ` · ${fmtQuickTime(snap.currentTime)}` : "";
+      return `Quick Resume · ${label}${atStr}`;
+    }
+    return "Quick Play · Start Music Vault";
+  }, [audioPlayer.currentTrack, audioPlayer.isPlaying, audioPlayer.currentTime, audioTracks]);
+
+  const handleQuickMusicToggle = useCallback(async () => {
+    if (audioPlayer.currentTrack) {
+      audioController.togglePlayPause();
+      return;
+    }
+    let list = audioTracks;
+    if (!list || list.length === 0) {
+      try {
+        const r = await fetch("/api/audio/tracks", { cache: "no-store" });
+        const d = r.ok ? await r.json() : null;
+        if (d?.ok && Array.isArray(d.tracks)) {
+          list = d.tracks;
+          setAudioTracks(list);
+          setAudioFolders(Array.isArray(d.folders) ? d.folders : []);
+          if (d.folders_by_root && typeof d.folders_by_root === "object") {
+            setAudioFoldersByRoot(d.folders_by_root);
+          }
+          setAudioNeedsSetup(Boolean(d.needs_setup));
+          audioLoadedOnceRef.current = true;
+        }
+      } catch {}
+    }
+    const res = audioController.resumeLastOrFirst(list || []);
+    if (!res?.ok) {
+      showToastRef.current?.("No audio tracks loaded yet — mount a Music folder first");
+    }
+  }, [audioPlayer.currentTrack, audioTracks]);
+
   const normalizeItemsArg = (itemsOrOne) => {
     const arr = Array.isArray(itemsOrOne) ? itemsOrOne : [itemsOrOne];
     return arr.filter(Boolean);
@@ -2472,6 +4046,7 @@ export default function App() {
   const handleSendToPurgatory = async (itemsOrOne, explicitEl = null) => {
     const arr = normalizeItemsArg(itemsOrOne).filter((it) => !curation?.isInPurgatory?.(it));
     if (arr.length === 0) return false;
+    audioController.detachTracks?.(arr);
     const keys = arr.map(itemKey).filter(Boolean);
     const targets = arr
       .map((it, idx) => captureTileFxTarget(itemKey(it), idx === 0 ? explicitEl : null))
@@ -2512,11 +4087,48 @@ export default function App() {
     }
   };
 
-  const handleRescueFromPurgatory = (itemsOrOne) => {
+  const handleRescueFromPurgatory = async (itemsOrOne, explicitEl = null) => {
     const arr = normalizeItemsArg(itemsOrOne);
     if (!arr.length) return false;
-    curation?.removeFromPurgatory?.(arr);
-    return true;
+    const keys = arr.map(itemKey).filter(Boolean);
+    const targets = arr
+      .map((it, idx) => captureTileFxTarget(itemKey(it), idx === 0 ? explicitEl : null))
+      .filter(Boolean);
+
+    if (targets.length > 0) {
+      setVanishingKeys((prev) => {
+        const next = new Set(prev);
+        keys.forEach((k) => next.add(k));
+        return next;
+      });
+    }
+
+    try {
+      if (targets.length > 0 && fxOverlayRef.current) {
+        await fxOverlayRef.current.playFx({
+          mode: "poof",
+          targets,
+          accentRgb: activeAccentRgb,
+        });
+      }
+      curation?.removeFromPurgatory?.(arr);
+      setSelectedKeys((prev) => {
+        if (!prev.size) return prev;
+        const next = new Set(prev);
+        keys.forEach((k) => next.delete(k));
+        return next;
+      });
+      return true;
+    } finally {
+      if (targets.length > 0) {
+        setVanishingKeys((prev) => {
+          if (!prev.size) return prev;
+          const next = new Set(prev);
+          keys.forEach((k) => next.delete(k));
+          return next;
+        });
+      }
+    }
   };
 
   const handleCreateFolder = async (parentSubfolder, name, targetRootId = "") => {
@@ -2529,37 +4141,50 @@ export default function App() {
     }
     lastMutationAtRef.current = Date.now();
     const createdRootId = res.rootId || rid;
-    setExtraFoldersByRoot((prev) => {
-      const existing = prev[createdRootId] || [];
-      if (existing.includes(res.subfolder)) return prev;
-      return { ...prev, [createdRootId]: [...existing, res.subfolder] };
-    });
-    if (createdRootId === fallbackRid) {
-      setExtraFolders((prev) =>
-        prev.includes(res.subfolder) ? prev : [...prev, res.subfolder]
-      );
+    const rootObj = roots.find((r) => r.id === createdRootId);
+    if (!rootObj || rootSupportsWorld(rootObj, "visual")) {
+      setExtraFoldersByRoot((prev) => {
+        const existing = prev[createdRootId] || [];
+        if (existing.includes(res.subfolder)) return prev;
+        return { ...prev, [createdRootId]: [...existing, res.subfolder] };
+      });
+      if (createdRootId === fallbackRid) {
+        setExtraFolders((prev) =>
+          prev.includes(res.subfolder) ? prev : [...prev, res.subfolder]
+        );
+      }
+    }
+    if (rootObj && rootSupportsWorld(rootObj, "music")) {
+      setAudioFoldersByRoot((prev) => {
+        const existing = prev[createdRootId] || [];
+        if (existing.includes(res.subfolder)) return prev;
+        return { ...prev, [createdRootId]: [...existing, res.subfolder] };
+      });
     }
     curation?.showToast?.(`Created folder "${res.subfolder}"`);
     void refreshLibrary({ silent: true });
+    if (audioLoadedOnceRef.current || rootSupportsWorld(rootObj, "music")) {
+      void refreshAudioLibrary({ silent: true });
+    }
     return res.scopedSubfolder || `${createdRootId}::${res.subfolder}`;
   };
 
   const removeFolderFromLocalState = (targetRid, cleanSub) => {
     const fallbackRid = roots[0]?.id || "root_1";
     const removedKeys = new Set();
+    const matchFilter = (it) => {
+      const itemRid = it.root_id || fallbackRid;
+      if (itemRid !== targetRid) return true;
+      const curSub = normalizeSubfolder(it.subfolder);
+      if (curSub === cleanSub || curSub.startsWith(`${cleanSub}/`)) {
+        removedKeys.add(itemKey(it));
+        return false;
+      }
+      return true;
+    };
 
-    setRawItems((prev) =>
-      prev.filter((it) => {
-        const itemRid = it.root_id || fallbackRid;
-        if (itemRid !== targetRid) return true;
-        const curSub = normalizeSubfolder(it.subfolder);
-        if (curSub === cleanSub || curSub.startsWith(`${cleanSub}/`)) {
-          removedKeys.add(itemKey(it));
-          return false;
-        }
-        return true;
-      })
-    );
+    setRawItems((prev) => prev.filter(matchFilter));
+    setAudioTracks((prev) => prev.filter(matchFilter));
 
     if (removedKeys.size > 0) {
       setSelectedKeys((prev) => {
@@ -2606,6 +4231,15 @@ export default function App() {
       return { ...prev, [rid]: nextList };
     });
 
+    setAudioFoldersByRoot((prev) => {
+      const list = prev[rid] || [];
+      if (!list.length) return prev;
+      const nextList = nextSubOrNull
+        ? Array.from(new Set(list.map((f) => remapSubfolderPrefix(f, oldSub, nextSubOrNull))))
+        : list.filter((f) => !isMatch(f));
+      return { ...prev, [rid]: nextList };
+    });
+
     if (rid === fallbackRid) {
       setExtraFolders((prev) =>
         nextSubOrNull
@@ -2615,6 +4249,9 @@ export default function App() {
     }
 
     setFolderFilter((prev) =>
+      remapFolderSpecForTreeOp(prev, rid, oldSub, nextSubOrNull, fallbackRid)
+    );
+    setMusicFolderFilter((prev) =>
       remapFolderSpecForTreeOp(prev, rid, oldSub, nextSubOrNull, fallbackRid)
     );
     setWallTree((prev) => mapWallNode(prev));
@@ -2664,7 +4301,7 @@ export default function App() {
     lastMutationAtRef.current = Date.now();
     if (oldSub !== newSub) {
       const moves = [];
-      setRawItems((prev) =>
+      const remapList = (prev) =>
         prev.map((it) => {
           const itemRid = it.root_id || fallbackRid;
           if (itemRid !== targetRid) return it;
@@ -2675,9 +4312,15 @@ export default function App() {
           const nextItem = { ...it, subfolder: nextSub };
           const newKey = itemKey(nextItem);
           moves.push({ oldKey, newKey });
-          return { ...nextItem, file_key: newKey, id: newKey };
-        })
-      );
+          return {
+            ...nextItem,
+            file_key: newKey,
+            id: newKey,
+            scoped_subfolder: `${itemRid}::${nextSub || "(Root)"}`,
+          };
+        });
+      setRawItems(remapList);
+      setAudioTracks(remapList);
       if (moves.length > 0) {
         curation?.migrateCurationKeys?.(moves);
         const moveSet = new Map(moves.map((m) => [m.oldKey, m.newKey]));
@@ -2690,6 +4333,9 @@ export default function App() {
       }
       applyTreeFolderStateChange(targetRid, oldSub, newSub);
       void refreshLibrary({ silent: true });
+      if (audioLoadedOnceRef.current || musicCapableRoots.length > 0) {
+        void refreshAudioLibrary({ silent: true });
+      }
     }
 
     const oldLeaf = oldSub.split("/").pop();
@@ -2719,6 +4365,9 @@ export default function App() {
     lastMutationAtRef.current = Date.now();
     removeFolderFromLocalState(targetRid, cleanSub);
     void refreshLibrary({ silent: true });
+    if (audioLoadedOnceRef.current || musicCapableRoots.length > 0) {
+      void refreshAudioLibrary({ silent: true });
+    }
 
     const leaf = cleanSub.split("/").pop();
     curation?.showToast?.(
@@ -2760,6 +4409,24 @@ export default function App() {
         : String(parsedTarget.subfolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
     const targetScoped = `${targetRootId}::${cleanDst || "(Root)"}`;
 
+    const isAudioItem = (it) =>
+      Boolean(
+        it &&
+          (it.media_family === "audio" ||
+            /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(it.filename || "")))
+      );
+    const targetKind = normalizeRootKind(roots.find((r) => r.id === targetRootId)?.kind || "visual");
+    const hasAudio = arr.some(isAudioItem);
+    const hasVisual = arr.some((it) => !isAudioItem(it));
+    if (hasAudio && !hasVisual && targetKind === "visual") {
+      curation?.showToast?.("Cannot move audio into a Visual-only library");
+      return false;
+    }
+    if (hasVisual && !hasAudio && targetKind === "music") {
+      curation?.showToast?.("Cannot move visual media into a Music-only library");
+      return false;
+    }
+
     const movable = arr.filter((it) => {
       const srcRid = it.root_id || fallbackRid;
       const srcSub = String(it.subfolder || "").replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
@@ -2770,12 +4437,13 @@ export default function App() {
       return false;
     }
 
+    const activeViewFilter = appMode === "music" ? musicFolderFilter : folderFilter;
     const leavesActiveView =
       !purgatoryOpen &&
       appMode !== "wall" &&
-      folderFilter !== "ALL" &&
+      activeViewFilter !== "ALL" &&
       !searchAllFolders &&
-      !matchesFolderSpec(cleanDst || "(Root)", folderFilter, folderCombos, true, false, targetRootId);
+      !matchesFolderSpec(cleanDst || "(Root)", activeViewFilter, folderCombos, true, false, targetRootId);
 
     const keys = movable.map(itemKey).filter(Boolean);
     const targets = leavesActiveView
@@ -2805,21 +4473,24 @@ export default function App() {
       const movedList = Array.isArray(res?.moved) ? res.moved : [];
       if (movedList.length > 0) {
         const moveMap = new Map(movedList.map((m) => [m.oldKey, m]));
-        setRawItems((prev) =>
+        const remapMoved = (prev) =>
           prev.map((it) => {
             const k = itemKey(it);
             const mv = moveMap.get(k);
             if (!mv) return it;
+            const nextSub = mv.subfolder || "";
             return {
               ...it,
               filename: mv.filename,
-              subfolder: mv.subfolder,
+              subfolder: nextSub,
               root_id: mv.root_id || targetRootId,
               file_key: mv.newKey,
               id: mv.newKey,
+              scoped_subfolder: `${mv.root_id || targetRootId}::${nextSub || "(Root)"}`,
             };
-          })
-        );
+          });
+        setRawItems(remapMoved);
+        setAudioTracks(remapMoved);
         curation?.migrateCurationKeys?.(movedList);
         setSelectedKeys((prev) => {
           if (!prev.size) return prev;
@@ -2861,6 +4532,25 @@ export default function App() {
     let dstLabel = "folder";
     if (!isDuplicateInPlace) {
       const parsed = parseScopedFolderPath(String(targetFolder), fallbackRid);
+      const isAudioItem = (it) =>
+        Boolean(
+          it &&
+            (it.media_family === "audio" ||
+              /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(it.filename || "")))
+        );
+      const targetKind = normalizeRootKind(
+        roots.find((r) => r.id === parsed.rootId)?.kind || "visual"
+      );
+      const hasAudio = arr.some(isAudioItem);
+      const hasVisual = arr.some((it) => !isAudioItem(it));
+      if (hasAudio && !hasVisual && targetKind === "visual") {
+        curation?.showToast?.("Cannot copy audio into a Visual-only library");
+        return false;
+      }
+      if (hasVisual && !hasAudio && targetKind === "music") {
+        curation?.showToast?.("Cannot copy visual media into a Music-only library");
+        return false;
+      }
       const cleanDst =
         parsed.subfolder === "(Root)" || parsed.subfolder === "*"
           ? ""
@@ -2880,6 +4570,16 @@ export default function App() {
     const copiedList = Array.isArray(res?.copied) ? res.copied : [];
     if (copiedList.length > 0) {
       await refreshLibrary({ silent: true });
+      if (
+        audioLoadedOnceRef.current ||
+        arr.some(
+          (it) =>
+            it?.media_family === "audio" ||
+            /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(it?.filename || ""))
+        )
+      ) {
+        await refreshAudioLibrary({ silent: true });
+      }
       curation?.showToast?.(
         isDuplicateInPlace
           ? `Duplicated ${copiedList.length} clean ${copiedList.length === 1 ? "copy" : "copies"}`
@@ -2916,11 +4616,17 @@ export default function App() {
       setUserWallPresets(nextWallPresets);
       if (nextWallTree) setWallTree(nextWallTree);
       setFolderFilter(nextFolderFilter);
+      if (musicFolderFilter && String(musicFolderFilter).startsWith(`${root.id}::`)) {
+        setMusicFolderFilter("ALL");
+      }
       removeRootPermaPins(root.id);
       setTablePileQueue((prev) => prev.filter((it) => it?.root_id !== root.id));
       setPendingRemoveRoot(null);
 
       await refreshLibrary({ silent: true });
+      if (audioLoadedOnceRef.current || rootSupportsWorld(root, "music")) {
+        await refreshAudioLibrary({ silent: true });
+      }
       curation?.showToast?.(`Removed "${root.label}" from gallery (files untouched on disk)`);
       if (!data.roots || data.roots.length === 0) {
         setWelcomeInitialTab("root");
@@ -2954,15 +4660,20 @@ export default function App() {
 
   const handleBeginTileDrag = (triggerItem, pt) => {
     if (!triggerItem || folderSidebarMode !== "static" || purgatoryOpen || drawerOpen) return;
+    const isAudio =
+      triggerItem.media_family === "audio" ||
+      /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(triggerItem.filename || ""));
+    const pool = isAudio ? audioTracks : rawItems;
     const k = itemKey(triggerItem);
     const inSel = selectedKeys.size > 0 && selectedKeys.has(k);
     const dragItems = inSel
-      ? rawItems.filter((it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it)))
+      ? pool.filter((it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it)))
       : [triggerItem];
     if (!dragItems.length) return;
     document.body.classList.add("hm-dragging-cards");
     setActiveDrag({
       items: dragItems,
+      mediaFamily: isAudio ? "audio" : "visual",
       x: pt.x,
       y: pt.y,
       hoverTarget: null,
@@ -3046,16 +4757,7 @@ export default function App() {
       purgatoryOpen ||
         drawerOpen ||
         welcomeOpen ||
-        addRootOpen ||
-        pendingRemoveRoot ||
-        inspectPayload ||
-        filterModalOpen ||
-        treeModalTarget ||
-        noteTarget ||
-        tourOpen ||
-        pendingDropChoice ||
-        pendingDiscardIntent ||
-        screensaverActive
+        anyModalOpen
     ),
   };
 
@@ -3305,6 +5007,7 @@ export default function App() {
       if (deletedList.length > 0) {
         const delSet = new Set(deletedList);
         setRawItems((prev) => prev.filter((it) => !delSet.has(itemKey(it))));
+        setAudioTracks((prev) => prev.filter((it) => !delSet.has(itemKey(it))));
         curation?.purgeCurationKeys?.(deletedList);
         setSelectedKeys((prev) => {
           if (!prev.size) return prev;
@@ -3342,45 +5045,125 @@ export default function App() {
   kbHandlersRef.current = {
     selectedCount: selectedKeys.size,
     purgatoryOpen,
+    purgatoryTab,
+    duplicatesOpen,
+    closeDuplicates: () => setDuplicatesOpen(false),
+    closePurgatory: () => setPurgatoryOpen(false),
     drawerOpen,
+    radialOpen: Boolean(radialMenu),
     appMode,
     rawItemMap,
+    audioTrackMap,
+    hasAudioLoaded: Boolean(audioPlayer.currentTrack),
+    modalBlocked: anyModalOpen,
     clearSelection: () => setSelectedKeys(new Set()),
-    getSelectedItems: () =>
-      rawItems.filter((it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it))),
+    getSelectedItems: () => {
+      const pool = purgatoryOpen
+        ? purgatoryTab === "music"
+          ? purgatoryAudioItems
+          : purgatoryVisualItems
+        : appMode === "music"
+        ? audioTracks
+        : [...rawItems, ...audioTracks];
+      return pool.filter((it) => {
+        const k = itemKey(it);
+        if (!selectedKeys.has(k)) return false;
+        return purgatoryOpen ? purgatorySet?.has?.(k) : !purgatorySet?.has?.(k);
+      });
+    },
     selectAllVisible: () => {
-      const targetItems =
-        appMode === "wall" && activeZone
-          ? filterAndSortItems(
-              rawItems,
-              activeZone.folderFilter || "ALL",
-              search,
-              activeZone.sortBy || sortBy,
-              shuffleSeed,
-              folderCombos,
-              {
-                favSet,
-                pinSet,
-                purgatorySet,
-                notesMap,
-                favoritesOnly: searchFavOnly,
-                searchAllFolders,
-                advancedFilter,
-              }
-            )
-          : singleFilteredItems;
+      const targetItems = purgatoryOpen
+        ? purgatoryTab === "music"
+          ? purgatoryAudioItems
+          : purgatoryVisualItems
+        : appMode === "music"
+        ? filterAndSortAudioTracks(audioTracks, {
+            folderFilter: musicFolderFilter,
+            folderCombos,
+            searchQuery: search,
+            searchFavOnly,
+            searchAllFolders,
+            advancedFilter: musicFilterState.advancedFilter,
+            sortBy,
+            favSet,
+            pinSet,
+            purgatorySet,
+            notesMap,
+          })
+        : appMode === "wall" && activeZone
+        ? filterAndSortItems(
+            rawItems,
+            activeZone.folderFilter || "ALL",
+            search,
+            activeZone.sortBy || sortBy,
+            shuffleSeed,
+            folderCombos,
+            {
+              favSet,
+              pinSet,
+              purgatorySet,
+              notesMap,
+              favoritesOnly: searchFavOnly,
+              searchAllFolders,
+              advancedFilter,
+            }
+          )
+        : singleFilteredItems;
       const next = new Set();
       targetItems.forEach((it) => {
         const k = itemKey(it);
         if (k) next.add(k);
       });
       setSelectedKeys(next);
-      const scopeMsg = appMode === "wall" ? " in active zone" : "";
+      const scopeMsg = purgatoryOpen
+        ? purgatoryTab === "music"
+          ? " in Music Purgatory"
+          : " in Visual Purgatory"
+        : appMode === "wall"
+        ? " in active zone"
+        : appMode === "music"
+        ? " tracks"
+        : "";
       curation?.showToast?.(
         next.size > 0
-          ? `Selected ${next.size} items${scopeMsg} (Esc to clear)`
+          ? `Selected ${next.size}${scopeMsg} (Esc to clear)`
           : "No visible items to select"
       );
+    },
+    toggleAudioSpace: () => {
+      if (audioPlayer.currentTrack) {
+        audioController.toggleTrack(audioPlayer.currentTrack, audioTracks);
+        return;
+      }
+      const hoveredKey = document
+        .querySelector("[data-item-key]:hover")
+        ?.getAttribute?.("data-item-key");
+      const hoveredTrack = hoveredKey ? audioTrackMap.get(hoveredKey) : null;
+      const candidate =
+        hoveredTrack ||
+        (purgatoryOpen && purgatoryTab === "music"
+          ? purgatoryAudioItems[0]
+          : appMode === "music"
+          ? filterAndSortAudioTracks(audioTracks, {
+              folderFilter: musicFolderFilter,
+              folderCombos,
+              searchQuery: search,
+              searchFavOnly,
+              searchAllFolders,
+              advancedFilter: musicFilterState.advancedFilter,
+              sortBy,
+              favSet,
+              pinSet,
+              purgatorySet,
+              notesMap,
+            })[0]
+          : null);
+      if (candidate) {
+        if (!candidate.waveform_ready) handlePrioritizeWaveform(candidate);
+        audioController.toggleTrack(candidate, audioTracks);
+      } else {
+        curation?.showToast?.("No audio track loaded to play");
+      }
     },
     toggleBatchFavorite: (items) => {
       const list = Array.isArray(items) ? items : [];
@@ -3416,7 +5199,7 @@ export default function App() {
     e.stopPropagation();
 
     const list = Array.isArray(scopeItems) ? scopeItems : singleFilteredItems;
-    if (e.shiftKey && lastSelectedKeyRef.current) {
+    if (e.shiftKey && selectedKeys.size > 0 && lastSelectedKeyRef.current) {
       const idxA = list.findIndex((it) => itemKey(it) === lastSelectedKeyRef.current);
       const idxB = list.findIndex((it) => itemKey(it) === k);
       if (idxA >= 0 && idxB >= 0) {
@@ -3466,46 +5249,167 @@ export default function App() {
 
   const resolvedRadialMenu = useMemo(() => {
     if (!radialMenu) return null;
+    if (duplicatesOpen) {
+      if (radialMenu.kind === "tile" && radialMenu.item) {
+        const targetKey = itemKey(radialMenu.item);
+        const itemIsAudio =
+          radialMenu.item.media_family === "audio" ||
+          /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(radialMenu.item.filename || ""));
+        const grpMap = itemIsAudio
+          ? liveDuplicateInfo.musicItemToGroup
+          : liveDuplicateInfo.visualItemToGroup;
+        const groupItems = grpMap.get(targetKey) || [radialMenu.item];
+        const idx = Math.max(
+          0,
+          groupItems.findIndex((it) => itemKey(it) === targetKey)
+        );
+        const others = groupItems.filter((it) => itemKey(it) !== targetKey);
+        return {
+          ...radialMenu,
+          title: radialMenu.item.title || radialMenu.item.filename,
+          items: buildDuplicatesTileRadialItems({
+            item: radialMenu.item,
+            copyCount: groupItems.length,
+            isMusic: itemIsAudio,
+            isTrackPlaying: Boolean(
+              audioPlayer.isPlaying && audioPlayer.currentTrack?.id === radialMenu.item.id
+            ),
+            curation,
+            comfyState: { cfg: comfyCfg, status: comfyStatus, uiState: comfyUiState },
+            onInspect: (it) =>
+              safeInspectSingle?.({
+                item: it,
+                items: groupItems,
+                index: idx,
+                sourceLabel: "Duplicates",
+              }),
+            onToggleTrackPlay: (tr) => {
+              if (!tr) return;
+              if (!tr.waveform_ready) handlePrioritizeWaveform(tr);
+              audioController.toggleTrack(tr, groupItems);
+            },
+            onKeepOnlyThis: (it, shiftBurn) => {
+              if (!others.length) return;
+              if (shiftBurn) {
+                setRadialDupBurnRequest({
+                  mode: "keep_only",
+                  keptItem: it,
+                  targets: others,
+                });
+              } else {
+                handleSendToPurgatory(others);
+              }
+            },
+            onSendToPurgatory: (it) => handleSendToPurgatory([it]),
+            onBurnItem: (it) =>
+              setRadialDupBurnRequest({
+                mode: "single",
+                targets: [it],
+              }),
+            onOpenNote: (it) => setNoteTarget({ item: it, x: radialMenu.x, y: radialMenu.y }),
+            onOpenTrackStudio: handleOpenTrackStudio,
+          }),
+        };
+      }
+      return {
+        ...radialMenu,
+        title: "Duplicate Finder",
+        items: buildDuplicatesStageRadialItems({
+          activeTab: duplicatesTab,
+          sortBy: duplicatesCfg?.sortBy || "wasted",
+          curation,
+          onChangeTab: setDuplicatesTab,
+          onChangeSort: (v) => patchDuplicates({ sortBy: v }),
+          onToggleCustomize: () => (drawerOpen ? handleSaveChanges() : openDrawer()),
+          onRescan: () => {
+            refreshLibrary?.({ silent: true });
+            refreshDuplicates({ force: true, bumpSeq: true });
+          },
+          onExit: () => setDuplicatesOpen(false),
+        }),
+      };
+    }
     if (radialMenu.kind === "tile" && radialMenu.item) {
       const targetKey = itemKey(radialMenu.item);
+      const itemIsAudio =
+        radialMenu.item.media_family === "audio" ||
+        /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(radialMenu.item.filename || ""));
+      const pool = itemIsAudio ? audioTracks : rawItems;
       const inMultiSelection =
-        !purgatoryOpen &&
         appMode !== "slideshow" &&
         selectedKeys.size > 1 &&
         selectedKeys.has(targetKey);
       const radialTargets = inMultiSelection
-        ? rawItems.filter(
-            (it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it))
-          )
+        ? pool.filter((it) => {
+            const k = itemKey(it);
+            if (!selectedKeys.has(k)) return false;
+            return purgatoryOpen ? purgatorySet?.has?.(k) : !purgatorySet?.has?.(k);
+          })
         : radialMenu.item;
       const batchCount = Array.isArray(radialTargets) ? radialTargets.length : 1;
 
       return {
         ...radialMenu,
-        title: batchCount > 1 ? `${batchCount} selected renders` : radialMenu.item.filename,
-        items: buildTileRadialItems({
-          item: radialMenu.item,
-          curation,
-          comfyState: { cfg: comfyCfg, status: comfyStatus, uiState: comfyUiState },
-          inPurgatoryView: purgatoryOpen,
-          batchCount,
-          queuedTableCount: tablePileQueue.length,
-          onOpenNote: (it) => setNoteTarget({ item: it, x: radialMenu.x, y: radialMenu.y }),
-          onDuplicateItem: () => handleCopyItemsToFolder(radialTargets, null),
-          onPushToTablePile:
-            !purgatoryOpen && appMode !== "slideshow"
-              ? (_, opts) => handlePushToTablePile(radialTargets, opts)
-              : undefined,
-          onSendToPurgatory: () => handleSendToPurgatory(radialTargets),
-          onRescueFromPurgatory: () => handleRescueFromPurgatory(radialTargets),
-          onBurnItem: () => handlePermanentBurn(radialTargets),
-        }),
+        title:
+          batchCount > 1
+            ? `${batchCount} selected ${itemIsAudio ? "tracks" : "renders"}`
+            : radialMenu.item.title || radialMenu.item.filename,
+        items: itemIsAudio
+          ? buildMusicTileRadialItems({
+              item: radialMenu.item,
+              curation,
+              comfyState: { cfg: comfyCfg, status: comfyStatus, uiState: comfyUiState },
+              inPurgatoryView: purgatoryOpen,
+              batchCount,
+              isTrackPlaying: Boolean(
+                audioPlayer.isPlaying && audioPlayer.currentTrack?.id === radialMenu.item.id
+              ),
+              onToggleTrackPlay: (tr) => {
+                if (!tr) return;
+                if (!tr.waveform_ready) handlePrioritizeWaveform(tr);
+                audioController.toggleTrack(tr, audioTracks);
+              },
+              onOpenNote: (it) => setNoteTarget({ item: it, x: radialMenu.x, y: radialMenu.y }),
+              playlists: audioPlaylists,
+              onPlayNext: () => handlePlayTracksNext(radialTargets),
+              onAddToQueue: () => handleAddTracksToQueue(radialTargets),
+              onToggleTrackInPlaylist: (pl, playAfter) =>
+                handleToggleTracksInPlaylist(pl, radialTargets, playAfter),
+              onCreatePlaylistWithTracks: () => handleOpenCreatePlaylist(radialTargets),
+              onOpenPlaylistStudio: handleOpenPlaylistStudio,
+              onOpenTrackStudio: handleOpenTrackStudio,
+              onSendToPurgatory: () => handleSendToPurgatory(radialTargets),
+              onRescueFromPurgatory: () => handleRescueFromPurgatory(radialTargets),
+              onBurnItem: () => handlePermanentBurn(radialTargets),
+            })
+          : buildTileRadialItems({
+              item: radialMenu.item,
+              curation,
+              comfyState: { cfg: comfyCfg, status: comfyStatus, uiState: comfyUiState },
+              inPurgatoryView: purgatoryOpen,
+              batchCount,
+              queuedTableCount: tablePileQueue.length,
+              onOpenNote: (it) => setNoteTarget({ item: it, x: radialMenu.x, y: radialMenu.y }),
+              onDuplicateItem: () => handleCopyItemsToFolder(radialTargets, null),
+              onPushToTablePile:
+                !purgatoryOpen && appMode !== "slideshow"
+                  ? (_, opts) => handlePushToTablePile(radialTargets, opts)
+                  : undefined,
+              onSendToPurgatory: () => handleSendToPurgatory(radialTargets),
+              onRescueFromPurgatory: () => handleRescueFromPurgatory(radialTargets),
+              onBurnItem: () => handlePermanentBurn(radialTargets),
+              onOpenWatermarkStudio: handleOpenWatermarkStudio,
+              onBatchWatermark: () => handleRequestBatchWatermark(radialTargets),
+            }),
       };
     }
+    const activeMusicCfg = normalizeMusicCfg(singleCfgs.music);
     return {
       ...radialMenu,
       title: purgatoryOpen
         ? "Purgatory Mode"
+        : appMode === "music"
+        ? "Music Vault"
         : appMode === "wall"
         ? "Wall Stage"
         : appMode === "slideshow"
@@ -3515,8 +5419,12 @@ export default function App() {
         : "Classic Grid",
       items: buildStageRadialItems({
         appMode,
+        inPurgatoryView: purgatoryOpen,
         isPaused: Boolean(activeStageEngineCfg.paused),
         showMetadata: activeStageEngineCfg.showMetadata ?? true,
+        musicCfg: activeMusicCfg,
+        audioPlaying: Boolean(audioPlayer.isPlaying),
+        hasCurrentTrack: Boolean(audioPlayer.currentTrack),
         sortBy,
         searchFavOnly,
         curation,
@@ -3524,6 +5432,47 @@ export default function App() {
         onSwitchMode: handleSwitchAppMode,
         onTogglePause: handleToggleStagePause,
         onToggleLabels: handleToggleStageLabels,
+        onToggleAudioPlayback: () => {
+          const res = audioController.resumeLastOrFirst(audioTracks);
+          if (!res.ok) {
+            curation?.showToast?.("No audio tracks loaded");
+            return;
+          }
+          if (res.track && !res.track.waveform_ready) {
+            handlePrioritizeWaveform(res.track);
+          }
+          if (res.action === "restored" && res.track) {
+            const name = res.track.title || res.track.filename;
+            curation?.showToast?.(`Resumed "${name}"`);
+          }
+        },
+        onNextAudioTrack: () => audioController.next(),
+        playlists: audioPlaylists,
+        hasAudioTracks: audioTracks.length > 0,
+        hasResumeTrack: Boolean(audioController.getResumeSnapshot()?.trackId),
+        onPlayPlaylist: handlePlayPlaylistFromRadial,
+        onOpenBigPlayer: (openPlaylistsTab = false) => {
+          setBigPlayerOpen(true);
+          if (openPlaylistsTab) {
+            setRequestedQueueTab({ tab: "playlists", nonce: Date.now() });
+          }
+        },
+        onToggleCoverArt: () => {
+          const nextShow = activeMusicCfg.showCoverArt === false;
+          setSingleCfgs((prev) => ({
+            ...prev,
+            music: normalizeMusicCfg({ ...prev.music, showCoverArt: nextShow }),
+          }));
+          curation?.showToast?.(
+            nextShow ? "Showing song Cover Art" : "Showing HammelArt Vinyl discs"
+          );
+        },
+        onChangeMusicLayout: (styleId) => {
+          setSingleCfgs((prev) => ({
+            ...prev,
+            music: normalizeMusicCfg({ ...prev.music, cardStyle: styleId }),
+          }));
+        },
         onChangeSort: setSortBy,
         onReshuffle: () => setShuffleSeed((s) => s + 1),
         onToggleSearchFav: () => setSearchFavOnly((v) => !v),
@@ -3535,9 +5484,20 @@ export default function App() {
     curation,
     appMode,
     purgatoryOpen,
+    duplicatesOpen,
+    duplicatesTab,
+    duplicatesCfg,
+    liveDuplicateInfo,
+    refreshDuplicates,
     selectedKeys,
-    singleFilteredItems,
+    rawItems,
+    audioTracks,
+    audioPlaylists,
+    audioPlayer.isPlaying,
+    audioPlayer.currentTrack?.id,
+    purgatorySet,
     activeStageEngineCfg,
+    singleCfgs.music,
     sortBy,
     searchFavOnly,
     drawerOpen,
@@ -3545,6 +5505,16 @@ export default function App() {
     comfyCfg,
     comfyStatus,
     comfyUiState,
+    handlePrioritizeWaveform,
+    handleOpenTrackStudio,
+    handlePlayTracksNext,
+    handleAddTracksToQueue,
+    handleToggleTracksInPlaylist,
+    handlePlayPlaylistFromRadial,
+    handleOpenCreatePlaylist,
+    handleOpenPlaylistStudio,
+    handleOpenWatermarkStudio,
+    handleRequestBatchWatermark,
   ]);
 
   const openGalleryRadialAt = (clientX, clientY, targetEl, shiftHeld = false) => {
@@ -3560,9 +5530,11 @@ export default function App() {
     const tileFx = targetEl
       ?.closest?.(".cb-tile")
       ?.querySelector?.(".cb-tile-fx[data-lb-key]");
-    const key = tileFx?.getAttribute?.("data-lb-key");
-    const item = key ? rawItemMap.get(key) : null;
-    if (item) {
+    const key =
+      tileFx?.getAttribute?.("data-lb-key") ||
+      targetEl?.closest?.("[data-item-key]")?.getAttribute?.("data-item-key");
+    const item = key ? rawItemMap.get(key) || audioTrackMap.get(key) : null;
+    if (item && !audioTrackMap.has(key)) {
       refreshComfyStatus();
     }
     setRadialMenu({
@@ -3587,13 +5559,29 @@ export default function App() {
   };
 
   useEffect(() => {
-    if (!curation?.setRadialLockedKey) return;
     if (radialMenu?.kind === "tile" && radialMenu?.item) {
-      curation.setRadialLockedKey(itemKey(radialMenu.item));
+      curation?.setRadialLockedKey?.(itemKey(radialMenu.item));
+      if (hoverFolderGlow) {
+        if (hoverOwnerTimerRef.current) clearTimeout(hoverOwnerTimerRef.current);
+        lastHoverOwnerKeyRef.current = itemKey(radialMenu.item);
+        setHoverOwnerTargets([
+          {
+            rootId: radialMenu.item.root_id || "root_1",
+            subfolder: radialMenu.item.subfolder || "",
+          },
+        ]);
+      }
     } else {
-      curation.setRadialLockedKey("");
+      curation?.setRadialLockedKey?.("");
+      if (lastHoverOwnerKeyRef.current && !hoverOwnerTimerRef.current) {
+        lastHoverOwnerKeyRef.current = "";
+        setHoverOwnerTargets([]);
+      } else if (!radialMenu) {
+        lastHoverOwnerKeyRef.current = "";
+        setHoverOwnerTargets([]);
+      }
     }
-  }, [radialMenu, curation?.setRadialLockedKey]);
+  }, [radialMenu, hoverFolderGlow, curation?.setRadialLockedKey]);
 
   // Lightbox clicks are intentionally paused while Drawer is open
   const handleInspectSingle = (payload) => {
@@ -3614,17 +5602,116 @@ export default function App() {
   const classicResetKey = `${typeof folderFilter === "string" ? folderFilter : JSON.stringify(folderFilter)}|${search}|${sortBy}|${shuffleSeed}|${searchFavOnly}|${searchAllFolders}`;
 
   const renderMainStage = () => {
+    if (coverPicker) {
+      const pickerImages = singleFilteredItems.filter((it) => it && it.media_type !== "video");
+      const pickVisualTile = (e, item) => {
+        if (!item) return true;
+        if ((e?.detail || 1) >= 2) {
+          handleConfirmGalleryCover(item);
+          return true;
+        }
+        const rect = e?.currentTarget?.getBoundingClientRect?.();
+        const cx = Number.isFinite(e?.clientX)
+          ? e.clientX
+          : rect
+          ? rect.left + rect.width / 2
+          : Math.round(window.innerWidth / 2);
+        const cy = Number.isFinite(e?.clientY)
+          ? e.clientY
+          : rect
+          ? rect.top + rect.height / 2
+          : Math.round(window.innerHeight / 2);
+        setCoverPicker((prev) => (prev ? { ...prev, pickedItem: item, x: cx, y: cy } : null));
+        return true;
+      };
+      if (lastVisualModeRef.current === "conveyor") {
+        const cfg = singleCfgs.conveyor;
+        return (
+          <ConveyorBrick
+            items={pickerImages}
+            axis={cfg.axis}
+            flowMode={cfg.flowMode}
+            turnStyle={cfg.turnStyle}
+            lanes={cfg.lanes}
+            laneFill={cfg.laneFill}
+            tileShape={cfg.tileShape}
+            gap={cfg.gap}
+            cornerRadius={cfg.cornerRadius ?? 12}
+            bend={cfg.bend}
+            autoSpeed={cfg.paused ? 0 : cfg.autoSpeed}
+            cursorSteer={cfg.cursorSteer}
+            hoverBrake={cfg.hoverBrake}
+            edgeFade={cfg.edgeFade}
+            showGuideWire={cfg.showGuideWire}
+            showMetadata={cfg.showMetadata ?? true}
+            hoverFX={cfg.hoverFX}
+            uncropHover={cfg.uncropHover ?? false}
+            isActiveZone={true}
+            selectedKeys={selectedKeys}
+            vanishingKeys={vanishingKeys}
+            onTileClick={pickVisualTile}
+            onClearSelection={() => {}}
+            dragToMoveEnabled={false}
+            isDraggingFiles={false}
+            onInspect={(payload) => pickVisualTile(null, payload?.item || payload)}
+          />
+        );
+      }
+      const cfg = singleCfgs.classic;
+      return (
+        <ClassicGridEngine
+          items={pickerImages}
+          layoutStyle={cfg.layoutStyle}
+          cols={cfg.cols}
+          sizeFill={cfg.sizeFill}
+          tileShape={cfg.tileShape}
+          ratioTame={cfg.ratioTame ?? 0}
+          wideSpan={cfg.wideSpan ?? false}
+          gap={cfg.gap}
+          cornerRadius={cfg.cornerRadius ?? 12}
+          autoSpeed={cfg.paused ? 0 : cfg.autoSpeed}
+          edgeFX={cfg.edgeFX}
+          cursorSteer={cfg.cursorSteer}
+          hoverBrake={cfg.hoverBrake}
+          loopWrap={cfg.loopWrap}
+          edgeFade={cfg.edgeFade}
+          showMetadata={cfg.showMetadata ?? true}
+          hoverFX={cfg.hoverFX}
+          uncropHover={cfg.uncropHover ?? false}
+          isActiveZone={!anyModalOpen}
+          resetKey={classicResetKey}
+          selectedKeys={new Set()}
+          vanishingKeys={vanishingKeys}
+          onTileClick={pickVisualTile}
+          onClearSelection={() => {}}
+          dragToMoveEnabled={false}
+          isDraggingFiles={false}
+          onInspect={(payload) => pickVisualTile(null, payload?.item || payload)}
+        />
+      );
+    }
     if (purgatoryOpen) {
       return (
         <PurgatoryView
-          items={purgatoryItems}
+          visualItems={purgatoryVisualItems}
+          audioItems={purgatoryAudioItems}
+          activeTab={purgatoryTab}
+          onChangeTab={setPurgatoryTab}
           cfg={purgatoryCfg}
+          patchCfg={patchPurgatory}
+          musicShowCoverArt={normalizeMusicCfg(singleCfgs.music).showCoverArt !== false}
+          selectedKeys={selectedKeys}
+          onTileClick={(e, it, scope) => handleClassicTileClick(e, it, scope)}
+          onClearSelection={() => setSelectedKeys(new Set())}
           vanishingKeys={vanishingKeys}
           purging={purgatoryBusy}
           onExit={() => setPurgatoryOpen(false)}
-          onRescueAll={() => curation?.clearPurgatory?.()}
+          onRescueCategory={(list) => handleRescueFromPurgatory(list)}
+          onRescueBoth={() => handleRescueFromPurgatory([...purgatoryVisualItems, ...purgatoryAudioItems])}
           onPurgeAll={(list) => handlePermanentBurn(list)}
-          onOpenCustomize={openDrawer}
+          onOpenTrackStudio={handleOpenTrackStudio}
+          onRevealTrack={handleRevealAudioTrack}
+          onPrioritizeTrack={handlePrioritizeWaveform}
           onInspect={
             drawerOpen
               ? undefined
@@ -3632,9 +5719,48 @@ export default function App() {
                   openLightboxPayload(
                     payload && typeof payload === "object" && payload.item
                       ? { ...payload, sourceLabel: "Purgatory" }
-                      : { item: payload, items: purgatoryItems, sourceLabel: "Purgatory" }
+                      : { item: payload, items: purgatoryVisualItems, sourceLabel: "Purgatory" }
                   )
           }
+        />
+      );
+    }
+    if (duplicatesOpen) {
+      return (
+        <DuplicatesView
+          rawItems={rawItems}
+          audioTracks={audioTracks}
+          roots={roots}
+          purgatorySet={purgatorySet}
+          notesMap={notesMap}
+          search={search}
+          activeTab={duplicatesTab}
+          onChangeTab={setDuplicatesTab}
+          onExit={() => setDuplicatesOpen(false)}
+          cfg={duplicatesCfg}
+          patchCfg={patchDuplicates}
+          scanData={dupScanData}
+          onRescan={(force = true) => {
+            refreshLibrary?.({ silent: true });
+            refreshDuplicates({ force, bumpSeq: true });
+          }}
+          onSendToPurgatory={(items) => handleSendToPurgatory(items)}
+          onBurnItems={(items) => handlePermanentBurn(items)}
+          onInspect={safeInspectSingle}
+          onPlayTrack={(tr, list) => {
+            if (!tr) return;
+            if (!tr.waveform_ready) handlePrioritizeWaveform(tr);
+            audioController.toggleTrack(tr, list || audioTracks);
+          }}
+          audioPlayer={audioPlayer}
+          musicShowCoverArt={normalizeMusicCfg(singleCfgs.music).showCoverArt !== false}
+          hoverFolderGlow={hoverFolderGlow}
+          onHoverFolderTargets={setHoverOwnerTargets}
+          radialLocked={radialTileOpen}
+          radialBurnRequest={radialDupBurnRequest}
+          onClearRadialBurnRequest={() => setRadialDupBurnRequest(null)}
+          vanishingKeys={vanishingKeys}
+          busy={purgatoryBusy}
         />
       );
     }
@@ -3660,7 +5786,7 @@ export default function App() {
           showMetadata={cfg.showMetadata ?? true}
           hoverFX={cfg.hoverFX}
           uncropHover={cfg.uncropHover ?? false}
-          isActiveZone={true}
+          isActiveZone={!anyModalOpen}
           resetKey={classicResetKey}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
@@ -3695,7 +5821,7 @@ export default function App() {
           showMetadata={cfg.showMetadata ?? true}
           hoverFX={cfg.hoverFX}
           uncropHover={cfg.uncropHover ?? false}
-          isActiveZone={true}
+          isActiveZone={!anyModalOpen}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
           onTileClick={handleClassicTileClick}
@@ -3714,7 +5840,7 @@ export default function App() {
           items={singleFilteredItems}
           cfg={cfg}
           isActiveZone={true}
-          lightboxOpen={Boolean(inspectPayload) || screensaverActive}
+          lightboxOpen={anyModalOpen}
           editing={drawerOpen}
           queuedPushItems={tablePileQueue}
           queuedPushNonce={tablePilePushNonce}
@@ -3722,6 +5848,41 @@ export default function App() {
           onInspect={safeInspectSingle}
           onPatchCfg={patchSlideshow}
           onOpenDrawer={openDrawer}
+        />
+      );
+    }
+
+    if (appMode === "music") {
+      return (
+        <MusicEngine
+          tracks={audioTracks}
+          audioFolders={audioFolders}
+          audioNeedsSetup={audioNeedsSetup}
+          audioLoading={audioLoading}
+          waveformStatus={waveformStatus}
+          cfg={normalizeMusicCfg(singleCfgs.music)}
+          compactZone={false}
+          folderFilter={musicFolderFilter}
+          folderCombos={folderCombos}
+          searchQuery={search}
+          searchFavOnly={searchFavOnly}
+          searchAllFolders={searchAllFolders}
+          advancedFilter={musicFilterState.advancedFilter}
+          sortBy={sortBy}
+          selectedKeys={selectedKeys}
+          vanishingKeys={vanishingKeys}
+          dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
+          onClearSelection={() => setSelectedKeys(new Set())}
+          onCardClick={(e, tr, list) => handleClassicTileClick(e, tr, list)}
+          onBeginTileDrag={(tr, x, y) => handleBeginTileDrag(tr, { x, y })}
+          onOpenMountMusicModal={handleOpenMountMusicModal}
+          onRefreshAudio={() => refreshAudioLibrary({ silent: false })}
+          onPatchCfg={patchMusic}
+          onOpenCustomize={openDrawer}
+          onRevealTrack={handleRevealAudioTrack}
+          onPrioritizeTrack={handlePrioritizeWaveform}
+          onOpenTrackStudio={handleOpenTrackStudio}
+          onOpenBigPlayer={handleOpenBigPlayer}
         />
       );
     }
@@ -3748,7 +5909,7 @@ export default function App() {
         advancedFilter={advancedFilter}
         allZonePresets={allZonePresets}
         swapSourceId={swapSourceId}
-        lightboxOpen={Boolean(inspectPayload) || screensaverActive}
+        lightboxOpen={anyModalOpen}
         selectedKeys={selectedKeys}
         vanishingKeys={vanishingKeys}
         dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
@@ -3767,6 +5928,17 @@ export default function App() {
         onOpenZoneDrawer={openZoneInDrawer}
         onOpenZoneTree={(zid) => handleOpenTreeModal(zid)}
         onResetZoneAll={(zid) => handleSetZoneFolder(zid, "ALL")}
+        audioTracks={audioTracks}
+        audioFolders={audioFolders}
+        audioNeedsSetup={audioNeedsSetup}
+        audioLoading={audioLoading}
+        waveformStatus={waveformStatus}
+        onOpenMountMusicModal={handleOpenMountMusicModal}
+        onRefreshAudio={() => refreshAudioLibrary({ silent: false })}
+        onRevealAudioTrack={handleRevealAudioTrack}
+        onPrioritizeAudioTrack={handlePrioritizeWaveform}
+        onOpenTrackStudio={handleOpenTrackStudio}
+        onOpenBigPlayer={handleOpenBigPlayer}
       />
     );
   };
@@ -3774,8 +5946,8 @@ export default function App() {
   return (
     <div className={`cb-app ${peekLabels ? "is-peeking-labels" : ""}`}>
       {/* Whisper-Quiet Top Bar: 4 Modes + Search + Customize */}
-      <header className="hm-topbar hm-topbar-quiet">
-        <div className="hm-topbar-row">
+      <header className={`hm-topbar hm-topbar-quiet ${topbarForceTwoRow ? "is-two-row" : ""}`}>
+        <div className="hm-topbar-row" ref={topbarRowRef}>
           <div className="hm-brand">
             <div className="hm-crest-seal">
               <svg viewBox="0 0 1024 960" width="18" height="18" fill="currentColor">
@@ -3787,16 +5959,26 @@ export default function App() {
                 HAMMELART <span className="hm-pill-tag">ATELIER</span>
               </div>
               <div className="hm-brand-sub">
-                {rawItems.length} renders •{" "}
-                {purgatoryOpen
-                  ? `Purgatory (${livePurgatoryCount})`
-                  : appMode === "wall"
-                  ? `Wall (${totalZones} ${totalZones === 1 ? "Zone" : "Zones"})`
-                  : appMode === "slideshow"
-                  ? "Slideshow"
-                  : appMode === "conveyor"
-                  ? "Conveyor"
-                  : "Classic"}
+                {!purgatoryOpen && !duplicatesOpen && appMode === "music" ? (
+                  <>
+                    {audioTracks.length} {audioTracks.length === 1 ? "track" : "tracks"} • Music
+                  </>
+                ) : (
+                  <>
+                    {rawItems.length} renders •{" "}
+                    {duplicatesOpen
+                      ? "Duplicates"
+                      : purgatoryOpen
+                      ? `Purgatory (${livePurgatoryCount})`
+                      : appMode === "wall"
+                      ? `Wall (${totalZones} ${totalZones === 1 ? "Zone" : "Zones"})`
+                      : appMode === "slideshow"
+                      ? "Slideshow"
+                      : appMode === "conveyor"
+                      ? "Conveyor"
+                      : "Classic"}
+                  </>
+                )}
               </div>
             </div>
           </div>
@@ -3805,135 +5987,162 @@ export default function App() {
             <nav className="hm-mode-nav" aria-label="Gallery Modes">
               <button
                 type="button"
-                className={`hm-mode-pill ${!purgatoryOpen && appMode === "classic" ? "active" : ""}`}
+                className={`hm-mode-pill ${!purgatoryOpen && !duplicatesOpen && appMode === "classic" ? "active" : ""}`}
                 onClick={() => handleSwitchAppMode("classic")}
               >
-                <LayoutGrid size={13} /> Classic Mode
+                <LayoutGrid size={13} /> Classic
               </button>
               <button
                 type="button"
-                className={`hm-mode-pill ${!purgatoryOpen && appMode === "conveyor" ? "active" : ""}`}
+                className={`hm-mode-pill ${!purgatoryOpen && !duplicatesOpen && appMode === "conveyor" ? "active" : ""}`}
                 onClick={() => handleSwitchAppMode("conveyor")}
               >
-                <GitCommitHorizontal size={13} /> Conveyor Mode
+                <GitCommitHorizontal size={13} /> Conveyor
               </button>
               <button
                 type="button"
-                className={`hm-mode-pill ${!purgatoryOpen && appMode === "slideshow" ? "active" : ""}`}
+                className={`hm-mode-pill ${!purgatoryOpen && !duplicatesOpen && appMode === "slideshow" ? "active" : ""}`}
                 onClick={() => handleSwitchAppMode("slideshow")}
               >
                 <Presentation size={13} /> Slideshow
               </button>
               <button
                 type="button"
-                className={`hm-mode-pill ${!purgatoryOpen && appMode === "wall" ? "active" : ""}`}
+                className={`hm-mode-pill ${!purgatoryOpen && !duplicatesOpen && appMode === "wall" ? "active" : ""}`}
                 onClick={() => handleSwitchAppMode("wall")}
               >
-                <Layers size={13} /> Wall Mode
+                <Layers size={13} /> Wall
+              </button>
+              <button
+                type="button"
+                className={`hm-mode-pill ${!purgatoryOpen && !duplicatesOpen && appMode === "music" ? "active" : ""}`}
+                onClick={() => handleSwitchAppMode("music")}
+              >
+                <Music size={13} /> Music
+              </button>
+              <span className="hm-mode-nav-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className={`hm-mode-pill hm-mode-play-btn ${
+                  audioPlayer.isPlaying ? "is-playing active" : audioPlayer.currentTrack ? "is-paused" : ""
+                }`}
+                onClick={handleQuickMusicToggle}
+                title={quickMusicTooltip}
+                aria-label={audioPlayer.isPlaying ? "Pause music" : "Play or resume music"}
+              >
+                {audioPlayer.isPlaying ? (
+                  <Pause size={12} fill="currentColor" />
+                ) : (
+                  <Play size={12} fill="currentColor" style={{ marginLeft: 1 }} />
+                )}
               </button>
             </nav>
 
-            <FolderSourceBar
-              appMode={appMode}
-              purgatoryOpen={purgatoryOpen}
-              folders={folders}
-              roots={roots}
-              singleFolderSpec={folderFilter}
-              onSetSingleFolder={handleSelectFolderFilter}
-              zones={zones}
-              activeZoneId={activeZone.id}
-              onSelectZoneTarget={setActiveZoneId}
-              onHoverWallZone={setHoveredBarZoneId}
-              onSetZoneFolder={handleSetZoneFolder}
-              folderCombos={folderCombos}
-              onDeleteCombo={handleDeleteFolderCombo}
-              onOpenTreeModal={handleOpenTreeModal}
-              folderSidebarMode={folderSidebarMode}
-              onChangeFolderSidebarMode={setFolderSidebarMode}
-            />
+            {!purgatoryOpen && !duplicatesOpen && (
+              <FolderSourceBar
+                appMode={appMode}
+                purgatoryOpen={purgatoryOpen}
+                folders={appMode === "music" ? musicFolderEntries : folders}
+                audioFolders={musicFolderEntries}
+                roots={
+                  appMode === "wall"
+                    ? roots
+                    : roots.filter((r) =>
+                        rootSupportsWorld(r, appMode === "music" ? "music" : "visual")
+                      )
+                }
+                singleFolderSpec={appMode === "music" ? musicFolderFilter : folderFilter}
+                onSetSingleFolder={handleSelectFolderFilter}
+                zones={zones}
+                activeZoneId={activeZone.id}
+                onSelectZoneTarget={setActiveZoneId}
+                onHoverWallZone={setHoveredBarZoneId}
+                onSetZoneFolder={handleSetZoneFolder}
+                folderCombos={folderCombos}
+                onDeleteCombo={handleDeleteFolderCombo}
+                onOpenTreeModal={handleOpenTreeModal}
+                folderSidebarMode={folderSidebarMode}
+                onChangeFolderSidebarMode={setFolderSidebarMode}
+              />
+            )}
           </div>
 
           <div className="hm-toolbar-group">
-            <div className="hm-search-box">
-              <Search size={13} style={{ color: "var(--stage-text-muted)" }} />
-              <input
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search prompt, model, note, seed..."
-              />
-              {search && (
-                <button
-                  type="button"
-                  onClick={() => setSearch("")}
-                  style={{ background: "none", border: "none", color: "inherit", cursor: "pointer" }}
-                >
-                  <X size={12} />
-                </button>
-              )}
-              <button
-                type="button"
-                className={`hm-search-chip ${searchFavOnly ? "active" : ""}`}
-                onClick={() => setSearchFavOnly((v) => !v)}
-                title={
-                  searchFavOnly
-                    ? "Showing Favorites Only (click to show all)"
-                    : "Filter current view to Favorites only"
-                }
+            <div className="hm-filter-bubble-wrap" ref={presetMenuRef}>
+              <div
+                className={`hm-search-box ${hasAnyTempFilter ? "has-active-filters" : ""} ${
+                  filterGlowPulse ? `is-glow-${filterGlowPulse}` : ""
+                } ${presetMenuOpen ? "is-drawer-open" : ""}`}
               >
-                <FavMark favIcon={favIcon} filled={searchFavOnly} size={12} />
-              </button>
-              <button
-                type="button"
-                className={`hm-search-chip wide ${searchAllFolders ? "active" : ""}`}
-                onClick={() => setSearchAllFolders((v) => !v)}
-                title={
-                  searchAllFolders
-                    ? "Searching across ALL folders (click to scope back to active folder)"
-                    : "Expand search & Favorites filter across ALL folders"
-                }
-              >
-                <Globe size={11} />
-                <span>All</span>
-              </button>
+                <Search size={13} style={{ color: "var(--stage-text-muted)", flexShrink: 0 }} />
+                <div className="hm-search-input-wrap">
+                  <input
+                    value={search}
+                    onChange={(e) => setSearch(e.target.value)}
+                    placeholder={
+                      appMode === "music"
+                        ? "Search title, artist, style…"
+                        : "Search prompt, model, seed…"
+                    }
+                  />
+                  {search && (
+                    <button
+                      type="button"
+                      className="hm-search-clear-inner"
+                      onClick={() => setSearch("")}
+                      title="Clear search text"
+                      aria-label="Clear search text"
+                    >
+                      <X size={11} />
+                    </button>
+                  )}
+                </div>
 
-              {activeAdvCount === 0 ? (
                 <button
                   type="button"
-                  className="hm-search-chip hm-filter-open-btn"
+                  className={`hm-search-chip ${searchFavOnly ? "active" : ""}`}
+                  onClick={() => setSearchFavOnly((v) => !v)}
+                  title={
+                    searchFavOnly
+                      ? "Showing Favorites Only (click to show all)"
+                      : "Filter current view to Favorites only"
+                  }
+                  aria-label="Toggle Favorites only filter"
+                >
+                  <FavMark favIcon={favIcon} filled={searchFavOnly} size={12} />
+                </button>
+
+                <button
+                  type="button"
+                  className={`hm-search-chip ${searchAllFolders ? "active" : ""}`}
+                  onClick={() => setSearchAllFolders((v) => !v)}
+                  title={
+                    searchAllFolders
+                      ? "Searching across ALL folders (click to scope back to active folder)"
+                      : "Expand search & Favorites filter across ALL folders"
+                  }
+                  aria-label="Toggle Global Search across all folders"
+                >
+                  <Globe size={11} />
+                </button>
+
+                <button
+                  type="button"
+                  className={`hm-search-chip hm-filter-open-btn ${activeAdvCount > 0 ? "active" : ""}`}
                   onClick={() => setFilterModalOpen(true)}
-                  title="Detailed Filters (file size, megapixels, aspect ratios, date, workflow…)"
+                  title={
+                    activeAdvCount > 0
+                      ? `Detailed Filters (${activeAdvCount} active — click to edit)`
+                      : "Detailed Filters (file size, megapixels, aspect ratios, date, workflow…)"
+                  }
                   aria-label="Open Detailed Filters"
                 >
                   <SlidersHorizontal size={11} />
                 </button>
-              ) : (
-                <span className="hm-filter-split-pill">
-                  <button
-                    type="button"
-                    className="hm-search-chip wide active"
-                    onClick={() => setFilterModalOpen(true)}
-                    title={`Edit ${activeAdvCount} active detailed filter${activeAdvCount === 1 ? "" : "s"}`}
-                    aria-label="Edit Detailed Filters"
-                  >
-                    <SlidersHorizontal size={11} />
-                    <span>{activeAdvCount}</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="hm-search-chip active hm-filter-split-clear"
-                    onClick={() => setAdvancedFilter(DEFAULT_ADVANCED_FILTER)}
-                    title="Turn off Detailed Filters (snap back to base view)"
-                    aria-label="Clear Detailed Filters"
-                  >
-                    <X size={11} />
-                  </button>
-                </span>
-              )}
 
-              <div className="hm-preset-trigger-wrap" ref={presetMenuRef}>
                 <button
                   type="button"
-                  className={`hm-search-chip ${activeFilterPreset ? "wide active" : ""} ${
+                  className={`hm-search-chip hm-filter-bookmark-btn ${activeFilterPreset ? "active" : ""} ${
                     presetMenuOpen ? "is-open" : ""
                   }`}
                   onClick={() => {
@@ -3942,204 +6151,245 @@ export default function App() {
                   }}
                   title={
                     activeFilterPreset
-                      ? `Active Filter Preset: ${activeFilterPreset.label} (click to switch or manage)`
-                      : savedFilterPresets.length > 0
-                      ? `Saved Filter Presets (${savedFilterPresets.length})`
-                      : "Saved Filter Presets (click to save or open presets)"
+                      ? `Preset "${activeFilterPreset.label}" active — click to open Filter Drawer`
+                      : "Open Filter Drawer & Saved Presets"
                   }
                   aria-expanded={presetMenuOpen}
-                  aria-haspopup="menu"
+                  aria-haspopup="region"
                   aria-label="Saved Filter Presets"
                 >
                   <Bookmark size={11} />
-                  {activeFilterPreset && (
-                    <span className="hm-preset-btn-lbl">{activeFilterPreset.label}</span>
-                  )}
                 </button>
 
-                {presetMenuOpen && (
-                  <div className="hm-preset-menu" role="menu" aria-label="Saved Filter Presets">
-                    <div className="hm-preset-menu-head">
-                      <span>Saved Filter Presets</span>
-                      {savedFilterPresets.length > 0 && (
-                        <span className="hm-preset-menu-cnt">{savedFilterPresets.length}</span>
-                      )}
-                    </div>
+                <button
+                  type="button"
+                  className={`hm-search-chip hm-filter-reset-chip ${hasAnyTempFilter ? "active" : ""}`}
+                  disabled={!hasAnyTempFilter}
+                  onClick={clearAllTempFilters}
+                  title={
+                    hasAnyTempFilter
+                      ? "Reset Search, Favorites, All & Detailed Filters back to idle"
+                      : "No active filters to reset"
+                  }
+                  aria-label="Reset all active filters"
+                >
+                  <RotateCcw size={11} />
+                </button>
+              </div>
 
-                    {savedFilterPresets.length > 0 ? (
-                      <div className="hm-preset-menu-list">
-                        {savedFilterPresets.map((preset) => {
-                          const isAct = activeFilterPreset?.id === preset.id;
-                          const tags = summarizeFilterPreset(preset);
-                          const liveCount = filterAndSortItems(
-                            rawItems,
-                            purgatoryOpen ? "__PURGATORY__" : folderFilter,
-                            preset.search,
-                            "newest",
-                            0,
-                            folderCombos,
-                            {
-                              favSet,
-                              pinSet,
-                              purgatorySet,
-                              notesMap,
-                              favoritesOnly: preset.searchFavOnly,
-                              searchAllFolders: preset.searchAllFolders,
-                              advancedFilter: preset.advancedFilter,
-                            }
-                          ).length;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              role="menuitem"
-                              className={`hm-preset-menu-item ${isAct ? "active" : ""}`}
-                              onClick={() => handleApplySavedFilterPreset(preset)}
-                              title={
-                                isAct
-                                  ? `Click to turn off "${preset.label}"`
-                                  : `Apply "${preset.label}"`
-                              }
-                            >
-                              <div className="hm-preset-menu-row">
-                                <span className="hm-preset-menu-name">
-                                  {isAct ? <Check size={12} /> : <Bookmark size={11} />}
-                                  <span>{preset.label}</span>
-                                </span>
-                                <span className="hm-preset-menu-badge">{liveCount}</span>
-                              </div>
-                              {tags.length > 0 && (
-                                <div className="hm-preset-menu-tags">
-                                  {tags.slice(0, 4).join(" · ")}
-                                  {tags.length > 4 ? ` +${tags.length - 4}` : ""}
-                                </div>
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    ) : (
-                      <div className="hm-preset-menu-empty">
-                        No presets saved yet. Apply any keywords/filters or click{" "}
-                        <strong>Manage in Detailed Filters…</strong> below.
-                      </div>
-                    )}
+              {!presetMenuOpen && (
+                <button
+                  type="button"
+                  className={`hm-filter-pull-tab ${hasAnyTempFilter ? "is-active" : ""} ${
+                    filterGlowPulse ? `is-glow-${filterGlowPulse}` : ""
+                  }`}
+                  onClick={() => {
+                    setPresetMenuOpen(true);
+                    setPresetSaveOpen(false);
+                  }}
+                  title={
+                    hasAnyTempFilter
+                      ? `${activeFilterPills.length} active filter${
+                          activeFilterPills.length === 1 ? "" : "s"
+                        } — open Filter Drawer`
+                      : "Open Filter Drawer & Saved Presets"
+                  }
+                  aria-label="Open Filter Drawer"
+                  aria-expanded={false}
+                >
+                  <ChevronDown size={11} />
+                </button>
+              )}
 
-                    <div className="hm-preset-menu-foot">
-                      {hasAnyTempFilter && !activeFilterPreset && (
-                        !presetSaveOpen ? (
-                          <button
-                            type="button"
-                            className="hm-preset-foot-btn is-save"
-                            onClick={() => {
-                              setPresetSaveName(
-                                suggestFilterPresetName({
-                                  search,
-                                  searchFavOnly,
-                                  searchAllFolders,
-                                  advancedFilter,
-                                })
-                              );
-                              setPresetSaveOpen(true);
-                            }}
-                          >
-                            <BookmarkPlus size={12} />
-                            <span>Save Current as Preset…</span>
-                          </button>
-                        ) : (
-                          <div className="hm-preset-inline-save">
-                            <input
-                              ref={presetSaveInputRef}
-                              type="text"
-                              value={presetSaveName}
-                              onChange={(e) => setPresetSaveName(e.target.value)}
-                              placeholder="Preset name…"
-                              onKeyDown={(e) => {
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  const nm = presetSaveName.trim();
-                                  if (nm) {
-                                    handleSaveFilterPreset({
-                                      label: nm,
-                                      search,
-                                      searchFavOnly,
-                                      searchAllFolders,
-                                      advancedFilter,
-                                    });
-                                    setPresetSaveOpen(false);
-                                    setPresetMenuOpen(false);
-                                  }
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="hm-btn hm-flt-preset-act is-update"
-                              disabled={!presetSaveName.trim()}
-                              onClick={() => {
-                                const nm = presetSaveName.trim();
-                                if (!nm) return;
-                                handleSaveFilterPreset({
-                                  label: nm,
-                                  search,
-                                  searchFavOnly,
-                                  searchAllFolders,
-                                  advancedFilter,
-                                });
-                                setPresetSaveOpen(false);
-                                setPresetMenuOpen(false);
-                              }}
-                            >
-                              <Check size={11} />
-                            </button>
-                          </div>
-                        )
-                      )}
-
+              {presetMenuOpen && (
+                <div className="hm-filter-drawer" role="region" aria-label="Active Filters & Presets Drawer">
+                  <div className="hm-filter-drawer-preset-row">
+                    <span className="hm-filter-drawer-lbl">Preset</span>
+                    <ThemedSelect
+                      className="hm-filter-drawer-select"
+                      value={activeFilterPreset?.id || ""}
+                      onChange={handleSelectFilterPresetById}
+                      options={filterPresetOptions}
+                      placeholder="None"
+                      leadingIcon={<Bookmark size={11} />}
+                    />
+                    {hasAnyTempFilter && !activeFilterPreset && (
                       <button
                         type="button"
-                        className="hm-preset-foot-btn"
+                        className={`hm-icon-btn sm hm-filter-drawer-save-btn ${
+                          presetSaveOpen ? "active" : ""
+                        }`}
                         onClick={() => {
-                          setPresetMenuOpen(false);
-                          setFilterModalOpen(true);
+                          if (!presetSaveOpen) {
+                            setPresetSaveName(
+                              suggestFilterPresetName({
+                                search,
+                                searchFavOnly,
+                                searchAllFolders,
+                                advancedFilter,
+                              })
+                            );
+                          }
+                          setPresetSaveOpen((v) => !v);
                         }}
+                        title="Save current criteria as a Preset"
+                        aria-label="Save current filters as Preset"
                       >
-                        <SlidersHorizontal size={12} />
-                        <span>Manage in Detailed Filters…</span>
+                        <BookmarkPlus size={12} />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className={`hm-icon-btn sm ${activeAdvCount > 0 ? "active" : ""}`}
+                      onClick={() => {
+                        setPresetMenuOpen(false);
+                        setFilterModalOpen(true);
+                      }}
+                      title="Open Detailed Filters window"
+                      aria-label="Open Detailed Filters window"
+                    >
+                      <SlidersHorizontal size={12} />
+                    </button>
+                  </div>
+
+                  {presetSaveOpen && hasAnyTempFilter && !activeFilterPreset && (
+                    <div className="hm-filter-drawer-save-row">
+                      <input
+                        ref={presetSaveInputRef}
+                        type="text"
+                        value={presetSaveName}
+                        onChange={(e) => setPresetSaveName(e.target.value)}
+                        placeholder="Preset name…"
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            const nm = presetSaveName.trim();
+                            if (nm) {
+                              handleSaveFilterPreset({
+                                label: nm,
+                                search,
+                                searchFavOnly,
+                                searchAllFolders,
+                                advancedFilter,
+                              });
+                              setPresetSaveOpen(false);
+                            }
+                          }
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="hm-btn hm-flt-preset-act is-update"
+                        disabled={!presetSaveName.trim()}
+                        onClick={() => {
+                          const nm = presetSaveName.trim();
+                          if (!nm) return;
+                          handleSaveFilterPreset({
+                            label: nm,
+                            search,
+                            searchFavOnly,
+                            searchAllFolders,
+                            advancedFilter,
+                          });
+                          setPresetSaveOpen(false);
+                        }}
+                        title="Save Preset"
+                      >
+                        <Check size={11} />
                       </button>
                     </div>
-                  </div>
-                )}
-              </div>
-            </div>
+                  )}
 
-            {hasAnyTempFilter && (
-              <button
-                type="button"
-                className="hm-btn hm-search-reset-all"
-                onClick={clearAllTempFilters}
-                title="Reset Search, Favorites, All & Detailed Filters back to your saved view"
-                aria-label="Reset all active filters"
-              >
-                <RotateCcw size={12} />
-                <span>Reset</span>
-              </button>
-            )}
+                  <div className="hm-filter-drawer-body">
+                    {activeFilterPills.length === 0 ? (
+                      <div className="hm-filter-drawer-empty">No filters selected</div>
+                    ) : (
+                      <>
+                        <div className="hm-filter-drawer-meta">
+                          <span>
+                            <strong>{filterDrawerMatchCount}</strong> matching
+                          </span>
+                          <span className="hm-filter-drawer-meta-sep">•</span>
+                          <span>
+                            {activeFilterPills.length}{" "}
+                            {activeFilterPills.length === 1 ? "criterion" : "criteria"}
+                          </span>
+                        </div>
+                        <div className="hm-filter-pills-grid">
+                          {activeFilterPills.map((pill) => (
+                            <span
+                              key={pill.id}
+                              className={`hm-filter-criterion-pill is-${pill.kind}`}
+                            >
+                              <span className="hm-filter-criterion-lbl">{pill.label}</span>
+                              <button
+                                type="button"
+                                className="hm-filter-criterion-rm"
+                                onClick={pill.onRemove}
+                                title={`Remove ${pill.label}`}
+                                aria-label={`Remove filter ${pill.label}`}
+                              >
+                                <X size={10} />
+                              </button>
+                            </span>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+
+                  <div className="hm-filter-drawer-foot">
+                    <button
+                      type="button"
+                      className="hm-comfy-hub-link"
+                      onClick={() => {
+                        setPresetMenuOpen(false);
+                        setTourOpen(false);
+                        setWelcomeInitialTab("search");
+                        setWelcomeOpen(true);
+                      }}
+                    >
+                      <HelpCircle size={12} />
+                      <span>Open ? → 06 Search &amp; Filters Guide</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="hm-comfy-hub-link hm-dup-drawer-trigger"
+                      onClick={() => openDuplicatesWithTab(true)}
+                      title="Scan all mounted libraries for exact SHA-256 duplicates"
+                    >
+                      <Copy size={12} />
+                      <span>Find Duplicates</span>
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    className="hm-filter-drawer-close-tab"
+                    onClick={() => setPresetMenuOpen(false)}
+                    title="Close Filter Drawer"
+                    aria-label="Close Filter Drawer"
+                  >
+                    <ChevronUp size={11} />
+                  </button>
+                </div>
+              )}
+            </div>
 
             {appMode !== "slideshow" && (
               <button
                 type="button"
-                className={`hm-btn hm-peek-btn ${peekLabels ? "active" : ""}`}
+                className={`hm-icon-btn hm-peek-btn ${peekLabels ? "active" : ""}`}
                 onPointerDown={(e) => {
                   if (e.button === 0) {
                     e.preventDefault();
                     setPeekLabels(true);
                   }
                 }}
-                title="Hold to reveal all card hover labels (or hold V)"
+                title="Peek — hold to reveal all card hover labels (or hold V)"
+                aria-label="Peek card hover labels (hold V)"
               >
-                <Eye size={13} />
-                <span>Peek</span>
+                <Eye size={14} />
               </button>
             )}
 
@@ -4150,7 +6400,7 @@ export default function App() {
               } ${purgatoryOpen ? "active" : ""} ${purgatoryPulsing ? "is-pulsing" : ""}`}
               onClick={() => {
                 if (drawerOpen) requestGuardedCloseDrawer("purgatory");
-                else setPurgatoryOpen((v) => !v);
+                else openPurgatoryWithTab((v) => !v);
               }}
               title={
                 livePurgatoryCount > 0
@@ -4161,6 +6411,16 @@ export default function App() {
               <Flame size={13} />
               <span>Purgatory</span>
               <span className="hm-purgatory-badge">{livePurgatoryCount}</span>
+            </button>
+
+            <button
+              type="button"
+              className={`hm-btn ${watermarkTarget ? "active" : ""}`}
+              onClick={() => handleOpenWatermarkStudio()}
+              title="Open Watermark Studio (manage presets, logos, captions & metadata)"
+            >
+              <Sparkles size={13} />
+              <span>Watermarks</span>
             </button>
 
             <button
@@ -4206,19 +6466,6 @@ export default function App() {
                 <span className={`hm-comfy-dot is-${comfyUiState}`} aria-hidden="true" />
                 <Workflow size={13} />
                 <span>ComfyUI</span>
-                {comfyUiState !== "off" && (
-                  <span className="hm-comfy-state-tag">
-                    {comfyUiState === "connected"
-                      ? "Live"
-                      : comfyUiState === "sleeping"
-                      ? "Sleeping"
-                      : comfyUiState === "detected"
-                      ? "Detected"
-                      : comfyStatus.restart_needed
-                      ? "Restart"
-                      : "Setup"}
-                  </span>
-                )}
               </button>
 
               {comfyToast && !comfyPopoverOpen && (
@@ -4517,10 +6764,16 @@ export default function App() {
           conveyorCfg={drawerConveyorCfg}
           classicCfg={drawerClassicCfg}
           slideshowCfg={drawerSlideshowCfg}
+          musicCfg={drawerMusicCfg}
           patchConveyor={patchConveyor}
           patchClassic={patchClassic}
           patchSlideshow={patchSlideshow}
+          patchMusic={patchMusic}
           onResetEngineDefaults={handleResetEngineDefaults}
+          audioFolders={audioFolders}
+          musicFolderFilter={musicFolderFilter}
+          setMusicFolderFilter={setMusicFolderFilter}
+          onRefreshAudio={() => refreshAudioLibrary({ silent: false })}
           allZonePresets={allZonePresets}
           userPresets={userPresets}
           activePresetId={drawerActivePresetId}
@@ -4530,8 +6783,9 @@ export default function App() {
           onUpdateUserPreset={updateUserPreset}
           onSaveNewUserPreset={saveNewUserPreset}
           onDeleteUserPreset={deleteUserPreset}
-          folders={folders}
-          folderFilter={folderFilter}
+          folders={appMode === "music" ? musicFolderEntries : folders}
+          musicFolders={musicFolderEntries}
+          folderFilter={appMode === "music" ? musicFolderFilter : folderFilter}
           setFolderFilter={handleSelectFolderFilter}
           folderCombos={folderCombos}
           onOpenTreeModal={handleOpenTreeModal}
@@ -4552,21 +6806,65 @@ export default function App() {
           setScreensaverSource={setScreensaverSource}
           activeRootPath={activeRootPath}
           roots={roots}
-          onOpenAddRootModal={() => setAddRootOpen(true)}
+          onOpenAddRootModal={() => {
+            setAddRootDefaultKind(appMode === "music" ? "music" : "visual");
+            setAddRootOpen(true);
+          }}
           onRequestRemoveRoot={(r) => setPendingRemoveRoot(r)}
           onReorderRoots={handleReorderRoots}
+          onChangeRootKind={handleChangeRootKind}
           dropActionMode={dropActionMode}
           setDropActionMode={setDropActionMode}
+          hoverFolderGlow={hoverFolderGlow}
+          setHoverFolderGlow={setHoverFolderGlow}
           purgatoryOpen={purgatoryOpen}
+          purgatoryTab={purgatoryTab}
           purgatoryCfg={purgatoryCfg}
           patchPurgatory={patchPurgatory}
-          purgatoryCount={livePurgatoryCount}
-          onRescueAllPurgatory={() => curation?.clearPurgatory?.()}
+          purgatoryCount={
+            purgatoryOpen
+              ? purgatoryTab === "music"
+                ? purgatoryAudioItems.length
+                : purgatoryVisualItems.length
+              : livePurgatoryCount
+          }
+          onRescueAllPurgatory={() =>
+            handleRescueFromPurgatory(
+              purgatoryOpen
+                ? purgatoryTab === "music"
+                  ? purgatoryAudioItems
+                  : purgatoryVisualItems
+                : appMode === "music"
+                ? purgatoryAudioItems
+                : appMode === "wall"
+                ? [...purgatoryVisualItems, ...purgatoryAudioItems]
+                : purgatoryVisualItems
+            )
+          }
+          duplicatesOpen={duplicatesOpen}
+          duplicatesTab={duplicatesTab}
+          duplicatesCfg={duplicatesCfg}
+          patchDuplicates={patchDuplicates}
+          duplicatesCount={
+            duplicatesTab === "music" ? liveDuplicateInfo.musicCount : liveDuplicateInfo.visualCount
+          }
+          onRescanDuplicates={() => {
+            refreshLibrary?.({ silent: true });
+            refreshDuplicates({ force: true, bumpSeq: true });
+          }}
         />
 
         <section
           ref={viewportRef}
           className={`cb-stage-viewport ${drawerOpen ? "is-preview-scaled" : ""}`}
+          onPointerOver={(e) => {
+            if (!hoverFolderGlow || inspectPayload || activeDrag || duplicatesOpen || radialTileOpen) return;
+            const k = e.target?.closest?.("[data-item-key]")?.getAttribute?.("data-item-key") || "";
+            updateStageHoverKey(k);
+          }}
+          onPointerLeave={() => {
+            if (!duplicatesOpen && !radialTileOpen) updateStageHoverKey("");
+          }}
           onContextMenu={(e) => {
             const tag = e.target?.tagName;
             if (tag === "INPUT" || tag === "TEXTAREA") return;
@@ -4578,13 +6876,116 @@ export default function App() {
               drawerOpen ||
               (inspectPayload && !lightboxExiting) ||
               treeModalTarget ||
-              noteTarget
+              noteTarget ||
+              coverPicker ||
+              trackStudioState ||
+              watermarkTarget ||
+              bigPlayerOpen
             ) {
               return;
             }
             openGalleryRadialAt(e.clientX, e.clientY, e.target, e.shiftKey);
           }}
         >
+          <VfxFpsPill />
+          {coverPicker && (
+            <div className="hm-cover-picker-banner" role="region" aria-label="Gallery Cover Art Picker">
+              <div className="hm-cover-picker-banner-left">
+                <ImageIcon size={15} />
+                <span>
+                  Select Cover Art for{" "}
+                  <strong>{coverPicker.track?.title || coverPicker.track?.filename}</strong> — click
+                  to preview or double-click to select
+                </span>
+              </div>
+              <div className="hm-cover-picker-banner-actions">
+                <input
+                  ref={coverDiskInputRef}
+                  type="file"
+                  accept="image/*"
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    e.target.value = "";
+                    if (f && coverPicker.track) {
+                      handleStageLocalCover(coverPicker.track, f);
+                      handleCancelCoverPicker();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="hm-btn"
+                  onClick={() => coverDiskInputRef.current?.click()}
+                >
+                  <Upload size={13} />
+                  <span>Browse Disk…</span>
+                </button>
+                <button
+                  type="button"
+                  className="hm-btn"
+                  onClick={handleCancelCoverPicker}
+                >
+                  <X size={13} />
+                  <span>Cancel</span>
+                </button>
+              </div>
+            </div>
+          )}
+
+          {coverPicker?.pickedItem && (() => {
+            const popW = 340;
+            const popH = 92;
+            const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+            const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+            const px = Number.isFinite(coverPicker.x) ? coverPicker.x : vw / 2;
+            const py = Number.isFinite(coverPicker.y) ? coverPicker.y : vh / 2;
+            const preferLeft = px > vw - popW - 36;
+            const left = Math.max(
+              12,
+              Math.min(vw - popW - 12, preferLeft ? px - popW - 14 : px + 14)
+            );
+            const bottomGuard =
+              audioPlayer?.currentTrack && playerDockMode === "bottom" ? 76 : 16;
+            const top = Math.max(14, Math.min(vh - popH - bottomGuard, py - 24));
+            return (
+              <div
+                className="hm-cover-picker-confirm"
+                style={{ left: `${left}px`, top: `${top}px` }}
+                role="dialog"
+                aria-label="Confirm selected cover art"
+              >
+                <img
+                  src={getThumbnailUrl(coverPicker.pickedItem)}
+                  alt={coverPicker.pickedItem.filename}
+                  className="hm-cover-picker-confirm-thumb"
+                />
+                <div className="hm-cover-picker-confirm-info">
+                  <div className="hm-cover-picker-confirm-file" title={coverPicker.pickedItem.filename}>
+                    {coverPicker.pickedItem.filename}
+                  </div>
+                  <div className="hm-cover-picker-confirm-actions">
+                    <button
+                      type="button"
+                      className="hm-btn active"
+                      onClick={() => handleConfirmGalleryCover(coverPicker.pickedItem)}
+                    >
+                      <Check size={13} />
+                      <span>Use as Cover</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="hm-btn"
+                      onClick={() => setCoverPicker((prev) => (prev ? { ...prev, pickedItem: null } : null))}
+                      title="Dismiss popup and pick another image"
+                    >
+                      <X size={13} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()}
           {drawerOpen && (
             <div className="cb-preview-banner">
               <span>LIVE {formatAspectTag(fullStageAspect)} PREVIEW</span>
@@ -4603,8 +7004,92 @@ export default function App() {
             className={`cb-stage-frame ${drawerOpen ? "is-framed" : ""}`}
             style={previewFrameStyle}
           >
+            <div className="hm-vfx-aura-layer" aria-hidden="true">
+              <canvas className="hm-vfx-stage-canvas" />
+            </div>
             {renderMainStage()}
           </div>
+
+          {crossModePrompt && (() => {
+            const popW = 340;
+            const popH = 136;
+            const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
+            const vh = typeof window !== "undefined" ? window.innerHeight : 800;
+            const preferLeft = (crossModePrompt.x || 0) > vw - popW - 40;
+            const left = Math.max(
+              12,
+              Math.min(
+                vw - popW - 12,
+                preferLeft ? (crossModePrompt.x || 0) - popW - 14 : (crossModePrompt.x || 0) + 14
+              )
+            );
+            const top = Math.max(12, Math.min(vh - popH - 12, (crossModePrompt.y || 0) - 26));
+            const isMusicTarget = crossModePrompt.targetWorld === "music";
+            const targetName = isMusicTarget
+              ? "Music Mode"
+              : lastVisualModeRef.current === "conveyor"
+              ? "Conveyor Mode"
+              : lastVisualModeRef.current === "slideshow"
+              ? "Slideshow"
+              : "Classic Mode";
+            return (
+              <div
+                className="hm-cross-mode-popover"
+                role="dialog"
+                aria-label="Switch Library Mode"
+                style={{ left, top }}
+              >
+                <div className="hm-cross-mode-pop-head">
+                  <span className="hm-cross-mode-ico">
+                    {isMusicTarget ? <Music size={14} /> : <ImageIcon size={14} />}
+                  </span>
+                  <div className="hm-cross-mode-pop-titles">
+                    <div className="hm-cross-mode-pop-title">Switch to {targetName}?</div>
+                    <div className="hm-cross-mode-pop-sub">
+                      <strong>{crossModePrompt.rootLabel}</strong> is a{" "}
+                      {isMusicTarget ? "Music" : "Visual"} Library
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    className="hm-icon-btn sm"
+                    onClick={() => setCrossModePrompt(null)}
+                    aria-label="Dismiss"
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
+                {crossModePrompt.folderLabel &&
+                  crossModePrompt.folderLabel !== crossModePrompt.rootLabel && (
+                    <div className="hm-cross-mode-pop-path" title={crossModePrompt.folderLabel}>
+                      <Folder size={11} />
+                      <span>{crossModePrompt.folderLabel}</span>
+                    </div>
+                  )}
+                <div className="hm-cross-mode-pop-actions">
+                  <button
+                    type="button"
+                    className="hm-btn hm-cross-mode-stay"
+                    onClick={() => setCrossModePrompt(null)}
+                  >
+                    Stay
+                  </button>
+                  <button
+                    type="button"
+                    className="hm-btn active hm-cross-mode-go"
+                    onClick={() =>
+                      handleCrossModeSelect(crossModePrompt.spec, crossModePrompt.targetWorld, {
+                        immediate: true,
+                      })
+                    }
+                  >
+                    {isMusicTarget ? <Music size={12} /> : <ImageIcon size={12} />}
+                    <span>Switch & Open</span>
+                  </button>
+                </div>
+              </div>
+            );
+          })()}
 
           {(externalDragHover || importingFiles) && (
             <div className="hm-ext-drop-pill" role="status" aria-live="polite">
@@ -4617,98 +7102,139 @@ export default function App() {
             </div>
           )}
 
-          {!purgatoryOpen && !drawerOpen && appMode !== "slideshow" && selectedKeys.size > 0 && (
-            <div className="hm-select-dock" role="region" aria-label="Multi-selection actions">
-              <span className="hm-select-count">
-                {selectedKeys.size} selected
-              </span>
-              {folderSidebarMode === "static" && (
-                <span className="hm-select-hint">Hold card to drag</span>
-              )}
-              <button
-                type="button"
-                className="hm-btn hm-select-purg-btn"
-                onClick={() =>
-                  handleSendToPurgatory(
-                    rawItems.filter((it) => selectedKeys.has(itemKey(it)))
-                  )
-                }
-              >
-                <Flame size={13} /> Purgatory
-              </button>
-              <button
-                type="button"
-                className={`hm-btn hm-select-burn-btn ${dockBurnArmed ? "is-armed" : ""}`}
-                onClick={(e) => {
-                  const chosen = rawItems.filter((it) =>
-                    selectedKeys.has(itemKey(it))
-                  );
-                  if (!chosen.length) return;
-                  if (e.shiftKey || dockBurnArmed) {
-                    setDockBurnArmed(false);
-                    handlePermanentBurn(chosen);
-                  } else {
-                    setDockBurnArmed(true);
-                  }
-                }}
-                title="Permanently erase selected files from SSD (Shift = instant)"
-              >
-                <Trash2 size={13} />
-                {dockBurnArmed ? `Confirm Burn (${selectedKeys.size})` : "Burn SSD"}
-              </button>
-              <button
-                type="button"
-                className="hm-btn"
-                onClick={() => {
-                  const chosen = rawItems.filter(
-                    (it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it))
-                  );
-                  kbHandlersRef.current.toggleBatchFavorite?.(chosen);
-                }}
-              >
-                <FavMark favIcon={favIcon} filled size={12} /> Favorite
-              </button>
-              <button
-                type="button"
-                className="hm-btn"
-                onClick={() => setSelectedKeys(new Set())}
-                title="Clear selection (Esc)"
-              >
-                <RotateCcw size={12} /> Clear
-              </button>
-            </div>
-          )}
+          {!drawerOpen && appMode !== "slideshow" && selectedKeys.size > 0 && (() => {
+            const dockPool = purgatoryOpen
+              ? purgatoryTab === "music"
+                ? purgatoryAudioItems
+                : purgatoryVisualItems
+              : appMode === "music"
+              ? audioTracks
+              : [...rawItems, ...audioTracks];
+            const dockSelected = dockPool.filter((it) => {
+              const k = itemKey(it);
+              if (!selectedKeys.has(k)) return false;
+              return purgatoryOpen ? purgatorySet?.has?.(k) : !purgatorySet?.has?.(k);
+            });
+            return (
+              <div className="hm-select-dock" role="region" aria-label="Multi-selection actions">
+                <span className="hm-select-count">
+                  {selectedKeys.size} selected
+                </span>
+                {!purgatoryOpen && folderSidebarMode === "static" && (
+                  <span className="hm-select-hint">Hold card to drag</span>
+                )}
+                {purgatoryOpen ? (
+                  <button
+                    type="button"
+                    className="hm-btn hm-purg-rescue-btn"
+                    onClick={() => handleRescueFromPurgatory(dockSelected)}
+                  >
+                    <RotateCcw size={13} /> Rescue
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="hm-btn hm-select-purg-btn"
+                    onClick={() => handleSendToPurgatory(dockSelected)}
+                  >
+                    <Flame size={13} /> Purgatory
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`hm-btn hm-select-burn-btn ${dockBurnArmed ? "is-armed" : ""}`}
+                  onClick={(e) => {
+                    if (!dockSelected.length) return;
+                    if (e.shiftKey || dockBurnArmed) {
+                      setDockBurnArmed(false);
+                      handlePermanentBurn(dockSelected);
+                    } else {
+                      setDockBurnArmed(true);
+                    }
+                  }}
+                  title="Permanently erase selected files from SSD (Shift = instant)"
+                >
+                  <Trash2 size={13} />
+                  {dockBurnArmed ? `Confirm Burn (${dockSelected.length})` : "Burn SSD"}
+                </button>
+                {!purgatoryOpen && (
+                  <button
+                    type="button"
+                    className="hm-btn"
+                    onClick={() => kbHandlersRef.current.toggleBatchFavorite?.(dockSelected)}
+                  >
+                    <FavMark favIcon={favIcon} filled size={12} /> Favorite
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="hm-btn"
+                  onClick={() => setSelectedKeys(new Set())}
+                  title="Clear selection (Esc)"
+                >
+                  <RotateCcw size={12} /> Clear
+                </button>
+              </div>
+            );
+          })()}
         </section>
 
         <FolderSidebar
           mode={folderSidebarMode}
           side={dockSide === "left" ? "right" : "left"}
-          hidden={screensaverActive || isNativeFs}
-          appMode={appMode}
-          purgatoryOpen={purgatoryOpen}
+          hidden={screensaverActive || isNativeFs || desktopFsActive}
+          appMode={coverPicker ? "classic" : appMode}
+          purgatoryOpen={coverPicker ? false : purgatoryOpen}
+          purgatoryTab={purgatoryTab}
+          duplicatesOpen={coverPicker ? false : duplicatesOpen}
+          duplicatesTab={duplicatesTab}
+          duplicateCount={dupScanData.scanned ? liveDuplicateInfo.totalCount : null}
           rawItems={rawItems}
+          audioTracks={audioTracks}
           roots={roots}
           extraFoldersByRoot={extraFoldersByRoot}
-          singleFolderSpec={folderFilter}
+          audioFoldersByRoot={audioFoldersByRoot}
+          singleFolderSpec={
+            coverPicker ? folderFilter : appMode === "music" ? musicFolderFilter : folderFilter
+          }
           zones={zones}
           activeZoneId={activeZone.id}
           folderCombos={folderCombos}
           purgatoryCount={livePurgatoryCount}
           isDraggingFiles={Boolean(activeDrag) || Boolean(externalDragHover)}
+          dragMediaFamily={activeDrag?.mediaFamily || "visual"}
           dragHoverTarget={
             activeDrag?.hoverTarget ||
             (externalDragHover?.fromSidebar ? externalDragHover.targetScoped : null)
           }
+          hoverOwnerTargets={hoverFolderGlow ? hoverOwnerTargets : []}
           onSelectSpec={(nextSpec) => {
-            if (!purgatoryOpen && appMode === "wall" && activeZone) {
-              if (nextSpec === "__PURGATORY__") {
-                setPurgatoryOpen(true);
-              } else {
-                handleSetZoneFolder(activeZone.id, nextSpec);
-              }
+            if (coverPicker) {
+              if (nextSpec === "__PURGATORY__" || nextSpec === "__DUPLICATES__") return;
+              setFolderFilter(nextSpec);
+              return;
+            }
+            if (nextSpec === "__PURGATORY__") {
+              openPurgatoryWithTab(true);
+            } else if (nextSpec === "__DUPLICATES__") {
+              openDuplicatesWithTab(true);
+            } else if (!purgatoryOpen && !duplicatesOpen && appMode === "wall" && activeZone) {
+              handleSetZoneFolder(activeZone.id, nextSpec);
             } else {
               handleSelectFolderFilter(nextSpec);
             }
+          }}
+          onCrossModeSelect={(specOrPayload, maybeTargetWorld, maybeMeta) => {
+            if (coverPicker) {
+              const targetWorld =
+                typeof specOrPayload === "object" ? specOrPayload?.targetWorld : maybeTargetWorld;
+              const spec = typeof specOrPayload === "object" ? specOrPayload?.spec : specOrPayload;
+              if (targetWorld === "visual" && spec) {
+                setFolderFilter(spec);
+              }
+              return;
+            }
+            handleCrossModeSelect(specOrPayload, maybeTargetWorld, maybeMeta);
           }}
           onToggleMode={setFolderSidebarMode}
           onSelectZone={(zId) => {
@@ -4721,13 +7247,40 @@ export default function App() {
           onRenameFolder={handleRenameFolder}
           onDeleteFolder={handleDeleteFolder}
           onOpenFolderExplorer={handleOpenFolderExplorer}
-          onRefresh={() => refreshLibrary({ silent: false })}
+          onWatermarkFolder={handleRequestFolderWatermark}
+          onRefresh={() => {
+            refreshLibrary({ silent: false });
+            if (audioLoadedOnceRef.current || musicCapableRoots.length > 0) {
+              refreshAudioLibrary({ silent: true });
+            }
+          }}
           refreshing={libraryRefreshing}
           activeRootPath={activeRootPath}
-          onOpenAddRootModal={() => setAddRootOpen(true)}
+          onOpenAddRootModal={() => {
+            setAddRootDefaultKind(appMode === "music" ? "music" : "visual");
+            setAddRootOpen(true);
+          }}
           onRequestRemoveRoot={(r) => setPendingRemoveRoot(r)}
+          onChangeRootKind={handleChangeRootKind}
         />
       </main>
+
+      <MiniAudioPlayerBar
+        appMode={appMode}
+        dockMode={playerDockMode}
+        onChangeDockMode={handleChangePlayerDockMode}
+        onExpandBigPlayer={handleOpenBigPlayer}
+        hidden={Boolean(
+          inspectPayload ||
+            screensaverActive ||
+            isNativeFs ||
+            desktopFsActive ||
+            Boolean(watermarkTarget) ||
+            (trackStudioState && !coverPicker) ||
+            (bigPlayerOpen && !trackStudioState && !coverPicker)
+        )}
+        onOpenMusicMode={() => handleSwitchAppMode("music")}
+      />
 
       <FolderTreeModal
         isOpen={Boolean(treeModalTarget)}
@@ -4742,18 +7295,30 @@ export default function App() {
                 1,
                 zones.findIndex((z) => z.id === treeModalTarget.zoneId) + 1
               )}`
+            : appMode === "music"
+            ? "Music Vault"
             : appMode === "conveyor"
             ? "Conveyor Mode"
             : appMode === "slideshow"
             ? "Slideshow"
             : "Classic Mode"
         }
-        rawItems={rawItems}
-        roots={roots}
-        extraFoldersByRoot={extraFoldersByRoot}
+        rawItems={appMode === "music" ? audioTracks : rawItems}
+        audioTracks={audioTracks}
+        roots={
+          treeModalTarget?.isWall
+            ? roots
+            : roots.filter((r) =>
+                rootSupportsWorld(r, appMode === "music" ? "music" : "visual")
+              )
+        }
+        extraFoldersByRoot={appMode === "music" ? audioFoldersByRoot : extraFoldersByRoot}
+        audioFoldersByRoot={audioFoldersByRoot}
         initialSpec={
           treeModalTarget?.isWall
             ? zones.find((z) => z.id === treeModalTarget.zoneId)?.folderFilter || "ALL"
+            : appMode === "music"
+            ? musicFolderFilter
             : folderFilter
         }
         folderCombos={folderCombos}
@@ -4776,6 +7341,7 @@ export default function App() {
         onSendToPurgatory={handleSendToPurgatory}
         onRescueFromPurgatory={handleRescueFromPurgatory}
         onBurnItem={handlePermanentBurn}
+        onOpenWatermarkStudio={handleOpenWatermarkStudio}
         onSearchTag={(tag) => {
           setSearch(tag);
           setLightboxExiting(false);
@@ -4787,7 +7353,16 @@ export default function App() {
         menuState={resolvedRadialMenu}
         onClose={() => setRadialMenu(null)}
         onRightClickSwitch={(e, under) => {
-          if (drawerOpen || (inspectPayload && !lightboxExiting) || treeModalTarget || noteTarget) {
+          if (
+            drawerOpen ||
+            (inspectPayload && !lightboxExiting) ||
+            treeModalTarget ||
+            noteTarget ||
+            coverPicker ||
+            trackStudioState ||
+            watermarkTarget ||
+            bigPlayerOpen
+          ) {
             setRadialMenu(null);
             return;
           }
@@ -4798,19 +7373,11 @@ export default function App() {
 
       {screensaverActive && (
         <div className="cb-screensaver-overlay" aria-label="Idle Gallery Screensaver">
+          <div className="hm-vfx-aura-layer" aria-hidden="true">
+            <canvas className="hm-vfx-stage-canvas" />
+          </div>
           <SlideshowEngine
-            items={(() => {
-              const livePool =
-                purgatorySet && purgatorySet.size > 0
-                  ? rawItems.filter((it) => !purgatorySet.has(itemKey(it)))
-                  : rawItems;
-              if (screensaverSource === "favorites") {
-                const favOnly = livePool.filter((it) => favSet?.has(itemKey(it)));
-                return favOnly.length > 0 ? favOnly : livePool;
-              }
-              if (screensaverSource === "all") return livePool;
-              return singleFilteredItems.length > 0 ? singleFilteredItems : livePool;
-            })()}
+            items={screensaverItems}
             cfg={singleCfgs.slideshow}
             isActiveZone={true}
             screensaverMode={true}
@@ -4827,18 +7394,37 @@ export default function App() {
           aria-hidden="true"
         >
           <div className="hm-drag-stack-thumbs">
-            {activeDrag.items.slice(0, 3).map((it, idx) => (
-              <img
-                key={itemKey(it)}
-                src={getThumbnailUrl(it)}
-                alt=""
-                className="hm-drag-stack-thumb"
-                style={{
-                  transform: `translate(${idx * 5}px, ${idx * -3}px) rotate(${(idx - 1) * 5}deg)`,
-                  zIndex: 3 - idx,
-                }}
-              />
-            ))}
+            {activeDrag.items.slice(0, 3).map((it, idx) => {
+              const isAud =
+                activeDrag.mediaFamily === "audio" ||
+                it.media_family === "audio" ||
+                /\.(mp3|wav|flac|ogg|m4a|aac|opus|wma)$/i.test(String(it.filename || ""));
+              const thumbSrc = isAud ? getAudioCoverUrl(it) : getThumbnailUrl(it);
+              const xform = {
+                transform: `translate(${idx * 5}px, ${idx * -3}px) rotate(${(idx - 1) * 5}deg)`,
+                zIndex: 3 - idx,
+              };
+              if (!thumbSrc) {
+                return (
+                  <div
+                    key={itemKey(it)}
+                    className="hm-drag-stack-thumb hm-drag-stack-audio-tile"
+                    style={xform}
+                  >
+                    <Disc3 size={26} />
+                  </div>
+                );
+              }
+              return (
+                <img
+                  key={itemKey(it)}
+                  src={thumbSrc}
+                  alt=""
+                  className="hm-drag-stack-thumb"
+                  style={xform}
+                />
+              );
+            })}
           </div>
           <div className="hm-drag-stack-pill">
             {activeDrag.hoverTarget === "__PURGATORY__" ? (
@@ -4926,6 +7512,7 @@ export default function App() {
       <FilterOverlayModal
         isOpen={filterModalOpen}
         onClose={() => setFilterModalOpen(false)}
+        world={activeFilterWorld}
         activeFilter={advancedFilter}
         onApplyFilter={(nextAdv, nextScope) => {
           setAdvancedFilter(nextAdv);
@@ -4936,8 +7523,14 @@ export default function App() {
           }
         }}
         onClearFilter={clearAllTempFilters}
-        rawItems={rawItems}
-        folderFilter={purgatoryOpen ? "__PURGATORY__" : folderFilter}
+        rawItems={activeFilterWorld === "music" ? audioTracks : rawItems}
+        folderFilter={
+          purgatoryOpen
+            ? "__PURGATORY__"
+            : activeFilterWorld === "music"
+            ? musicFolderFilter
+            : folderFilter
+        }
         search={search}
         folderCombos={folderCombos}
         favSet={favSet}
@@ -4946,7 +7539,7 @@ export default function App() {
         notesMap={notesMap}
         searchFavOnly={searchFavOnly}
         searchAllFolders={searchAllFolders}
-        savedPresets={savedFilterPresets}
+        savedPresets={visibleSavedFilterPresets}
         onSavePreset={handleSaveFilterPreset}
         onDeletePreset={handleDeleteFilterPreset}
         favIcon={favIcon}
@@ -4955,7 +7548,11 @@ export default function App() {
             ? "Purgatory"
             : appMode === "wall"
             ? "Wall Zones"
-            : getFolderSpecLabel(folderFilter, folderCombos, roots)
+            : getFolderSpecLabel(
+                activeFilterWorld === "music" ? musicFolderFilter : folderFilter,
+                folderCombos,
+                roots
+              )
         }
       />
 
@@ -4997,13 +7594,20 @@ export default function App() {
 
       <AddRootModal
         isOpen={addRootOpen}
+        defaultKind={addRootDefaultKind}
         onClose={() => setAddRootOpen(false)}
         onRootAdded={async (data) => {
+          const addedKind = normalizeRootKind(data?.root?.kind || "visual");
           await refreshLibrary({ silent: true });
+          if (addedKind === "music" || addedKind === "hybrid" || audioLoadedOnceRef.current) {
+            await refreshAudioLibrary({ silent: true });
+          }
           if (data?.root) {
-            curation?.showToast?.(
-              `Mounted "${data.root.label}" · ${data.imageCount ?? 0} files`
-            );
+            const countTxt =
+              addedKind === "music"
+                ? `${data.trackCount ?? data.imageCount ?? 0} tracks`
+                : `${data.imageCount ?? 0} files`;
+            curation?.showToast?.(`Mounted "${data.root.label}" · ${countTxt}`);
           }
         }}
       />
@@ -5031,6 +7635,138 @@ export default function App() {
       />
 
       <ScanProgressOverlay scanStatus={addRootOpen ? null : scanOverlayStatus} />
+
+      <TrackStudioModal
+        isOpen={Boolean(trackStudioState)}
+        hidden={Boolean(coverPicker)}
+        track={trackStudioState?.trackId ? audioTrackMap.get(trackStudioState.trackId) || null : null}
+        tracksList={(trackStudioState?.listIds || [])
+          .map((id) => audioTrackMap.get(id))
+          .filter(Boolean)}
+        onSelectTrack={(nextTr) => {
+          if (!nextTr) return;
+          handleClearStagedCover();
+          setTrackStudioState((prev) => (prev ? { ...prev, trackId: nextTr.id } : null));
+        }}
+        onClose={() => {
+          handleClearStagedCover();
+          setCoverPicker(null);
+          setTrackStudioState(null);
+        }}
+        onTrackUpdated={handleTrackStudioUpdated}
+        stagedCover={stagedStudioCover}
+        onStageLocalCover={handleStageLocalCover}
+        onClearStagedCover={handleClearStagedCover}
+        onRequestGalleryCoverPicker={handleStartCoverPicker}
+        curation={curation}
+        onSendToPurgatory={handleSendToPurgatory}
+        onRescueFromPurgatory={handleRescueFromPurgatory}
+        onRevealTrack={handleRevealAudioTrack}
+        onPrioritizeTrack={handlePrioritizeWaveform}
+      />
+
+      <WatermarkStudioModal
+        isOpen={Boolean(watermarkTarget)}
+        item={watermarkTarget}
+        onClose={() => setWatermarkTarget(null)}
+        curation={curation}
+        onSavedImage={() => refreshLibrary({ silent: true })}
+      />
+
+      <WatermarkBatchConfirmModal
+        request={wmBatchConfirm}
+        onCancel={() => setWmBatchConfirm(null)}
+        onConfirm={handleConfirmWmBatch}
+      />
+
+      <WatermarkBatchProgressOverlay status={wmBatchStatus} />
+
+      <BigAudioPlayerModal
+        isOpen={Boolean(bigPlayerOpen && !trackStudioState && !coverPicker && !newPlaylistDraft)}
+        onClose={() => setBigPlayerOpen(false)}
+        onTransformSideplayer={handleTransformToSideplayer}
+        onOpenTrackStudio={(tr) => {
+          setBigPlayerOpen(false);
+          handleOpenTrackStudio(tr);
+        }}
+        onPrioritizeTrack={handlePrioritizeWaveform}
+        curation={curation}
+        allTracks={audioTracks}
+        playlists={audioPlaylists}
+        requestedQueueTab={requestedQueueTab}
+        trackRevision={bigPlayerTrackRevision}
+      />
+
+      {newPlaylistDraft && (
+        <div
+          className="hm-pl-modal-backdrop"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setNewPlaylistDraft(null);
+          }}
+          role="dialog"
+          aria-modal="true"
+          aria-label="Create Playlist"
+        >
+          <form className="hm-pl-modal" onSubmit={handleSubmitNewPlaylistDraft}>
+            <div className="hm-pl-modal-head">
+              <div className="hm-pl-modal-title">
+                <ListMusic size={15} />
+                <span>New Playlist</span>
+              </div>
+              <button
+                type="button"
+                className="hm-pl-modal-close"
+                onClick={() => setNewPlaylistDraft(null)}
+                aria-label="Close"
+              >
+                <X size={14} />
+              </button>
+            </div>
+
+            <div className="hm-pl-modal-sub">
+              Adding {newPlaylistDraft.tracks.length} selected track
+              {newPlaylistDraft.tracks.length === 1 ? "" : "s"}
+            </div>
+
+            <input
+              type="text"
+              data-testid="pl-modal-name-input"
+              className="hm-pl-modal-input"
+              placeholder="Playlist name..."
+              autoFocus
+              value={newPlaylistDraft.name}
+              onChange={(e) =>
+                setNewPlaylistDraft((prev) => (prev ? { ...prev, name: e.target.value } : prev))
+              }
+              onKeyDown={(e) => {
+                e.stopPropagation();
+                if (e.key === "Escape") {
+                  e.preventDefault();
+                  setNewPlaylistDraft(null);
+                }
+              }}
+            />
+
+            <div className="hm-pl-modal-actions">
+              <button
+                type="button"
+                className="hm-pq-mini-btn"
+                onClick={() => setNewPlaylistDraft(null)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                data-testid="pl-modal-submit-btn"
+                className="hm-pq-primary-btn"
+                disabled={!String(newPlaylistDraft.name || "").trim()}
+              >
+                Create Playlist
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
     </div>
   );
 }

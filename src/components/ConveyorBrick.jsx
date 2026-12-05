@@ -7,6 +7,7 @@ import HoldDragRing, {
   HOLD_DRAG_MAX_VEL,
 } from "./HoldDragRing";
 import { captureInspectPayload, itemKey } from "../utils/lightboxFlight";
+import { rhythmBrain } from "../utils/rhythmBrain";
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -484,7 +485,9 @@ export default function ConveyorBrick({
       }
 
       const keyVel = sim.keyDir * 460;
-      const autoCruise = isMotionPaused ? 0 : cfg.autoSpeed * sim.brakeFactor;
+      const autoCruise = isMotionPaused
+        ? 0
+        : cfg.autoSpeed * sim.brakeFactor * rhythmBrain.getConveyorMultiplier();
       const targetCruise = autoCruise + proxVel + keyVel;
 
       if (!sim.dragging) {
@@ -660,6 +663,7 @@ export default function ConveyorBrick({
         key={`${n.uid}_${slotKey}`}
         ref={(el) => setSlotRef(n.uid, slotKey, el)}
         className={`cb-tile ${isHovered ? "is-hovered" : ""}`}
+        data-item-key={itemKey(n.item)}
         style={{
           width: n.w,
           height: n.h,

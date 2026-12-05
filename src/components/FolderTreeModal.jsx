@@ -19,6 +19,7 @@ import {
   getBranchPaths,
   getFolderSpecLabel,
   matchesFolderSpec,
+  normalizeRootKind,
   resolveComboObject,
   toScopedPath,
 } from "../utils/folderTree";
@@ -91,10 +92,10 @@ function TreeBranchNode({
             disabled={!canCheckDirect}
             onClick={() => canCheckDirect && onTogglePath(nodeKey)}
             title={
-              canCheckDirect
-                ? `Toggle images directly inside "${node.isVirtualRoot ? rootLabel || "Root" : node.path}"`
-                : "Parent container folder (0 direct images — use ✓ Branch or expand subfolders)"
-            }
+            canCheckDirect
+              ? `Toggle items directly inside "${node.isVirtualRoot ? rootLabel || "Root" : node.path}"`
+              : "Parent container folder (0 direct items — use ✓ Branch or expand subfolders)"
+          }
           >
             {isChecked ? (
               <CheckSquare size={14} className="hm-ft-check-icon on" />
@@ -183,8 +184,10 @@ export default function FolderTreeModal({
   onSelectWallZone,
   targetTitle,
   rawItems,
+  audioTracks = [],
   roots = [],
   extraFoldersByRoot = {},
+  audioFoldersByRoot = {},
   initialSpec,
   folderCombos,
   onApplySpec,
@@ -193,17 +196,7 @@ export default function FolderTreeModal({
   onUpdateCombo,
   onDeleteCombo,
 }) {
-  const rootSections = useMemo(
-    () => buildMultiRootTrees(rawItems, roots, extraFoldersByRoot),
-    [rawItems, roots, extraFoldersByRoot]
-  );
-
-  const allPaths = useMemo(
-    () => rootSections.flatMap((sec) => sec.allScopedPaths),
-    [rootSections]
-  );
-
-  const defaultRootId = roots[0]?.id || rootSections[0]?.root?.id || "root_1";
+  const defaultRootId = roots[0]?.id || "root_1";
 
   const curation = useCuration();
   const favSet = curation?.favSet || null;
@@ -217,8 +210,87 @@ export default function FolderTreeModal({
   const [filterText, setFilterText] = useState("");
   const [linkedComboId, setLinkedComboId] = useState(null);
 
-  const loadSpecIntoEditor = (spec) => {
-    const init = extractSelectedPathsFromSpec(spec, allPaths, folderCombos, defaultRootId);
+  const rootKindMap = useMemo(() => {
+    const m = new Map();
+    for (const r of roots) {
+      if (r?.id) m.set(r.id, normalizeRootKind(r.kind));
+    }
+    return m;
+  }, [roots]);
+
+  const activeEditingZone = isWallMode
+    ? zones.find((z) => z.id === (modalZoneId || initialZoneId)) || zones[0]
+    : null;
+
+  const selectionIsMusic = useMemo(() => {
+    if (!isWallMode) return false;
+    let hasMusOnly = false;
+    let hasVisOnly = false;
+    for (const p of selectedPaths) {
+      const idx = String(p).indexOf("::");
+      const rid = idx >= 0 ? String(p).slice(0, idx) : defaultRootId;
+      const rk = rootKindMap.get(rid) || "visual";
+      if (rk === "music") hasMusOnly = true;
+      else if (rk === "visual") hasVisOnly = true;
+    }
+    if (hasMusOnly && !hasVisOnly) return true;
+    if (hasVisOnly && !hasMusOnly) return false;
+    return activeEditingZone?.engineMode === "music";
+  }, [isWallMode, selectedPaths, defaultRootId, rootKindMap, activeEditingZone]);
+
+  const rootSections = useMemo(() => {
+    if (!isWallMode) {
+      return buildMultiRootTrees(rawItems, roots, extraFoldersByRoot);
+    }
+    const world = selectionIsMusic ? "music" : "visual";
+    const out = [];
+    for (const r of roots) {
+      const kind = normalizeRootKind(r?.kind);
+      const useAudio = kind === "music" || (kind === "hybrid" && world === "music");
+      const pool = useAudio ? audioTracks : rawItems;
+      const baseItems = pool.filter((it) => (it?.root_id || defaultRootId) === r.id);
+      const extras = (useAudio ? audioFoldersByRoot?.[r.id] : extraFoldersByRoot?.[r.id]) || [];
+      const built = buildMultiRootTrees(baseItems, [{ ...r, kind }], { [r.id]: extras });
+      if (built[0]) out.push(built[0]);
+    }
+    return out;
+  }, [
+    isWallMode,
+    selectionIsMusic,
+    rawItems,
+    audioTracks,
+    roots,
+    extraFoldersByRoot,
+    audioFoldersByRoot,
+    defaultRootId,
+  ]);
+
+  const allPaths = useMemo(
+    () => rootSections.flatMap((sec) => sec.allScopedPaths),
+    [rootSections]
+  );
+
+  const worldPaths = useMemo(() => {
+    if (!isWallMode) return allPaths;
+    const targetWorld = selectionIsMusic ? "music" : "visual";
+    return rootSections
+      .filter((sec) => {
+        const rk = normalizeRootKind(sec.root?.kind);
+        return rk === "hybrid" || rk === targetWorld;
+      })
+      .flatMap((sec) => sec.allScopedPaths);
+  }, [isWallMode, selectionIsMusic, rootSections, allPaths]);
+
+  const loadSpecIntoEditor = (spec, zoneWorld = "visual") => {
+    const relevantPaths = isWallMode
+      ? rootSections
+          .filter((sec) => {
+            const rk = normalizeRootKind(sec.root?.kind);
+            return rk === "hybrid" || rk === zoneWorld;
+          })
+          .flatMap((sec) => sec.allScopedPaths)
+      : allPaths;
+    const init = extractSelectedPathsFromSpec(spec, relevantPaths, folderCombos, defaultRootId);
     setSelectedPaths(init);
     const comboObj = resolveComboObject(spec, folderCombos);
     setFavoritesOnly(
@@ -237,7 +309,10 @@ export default function FolderTreeModal({
       const startZone = zones.find((z) => z.id === initialZoneId) || zones[0];
       setModalZoneId(startZone.id);
       setDraftSpecsByZone({});
-      loadSpecIntoEditor(startZone.folderFilter || "ALL");
+      loadSpecIntoEditor(
+        startZone.folderFilter || "ALL",
+        startZone.engineMode === "music" ? "music" : "visual"
+      );
     } else {
       setModalZoneId(null);
       setDraftSpecsByZone({});
@@ -263,13 +338,14 @@ export default function FolderTreeModal({
 
   const selectedSet = useMemo(() => new Set(selectedPaths), [selectedPaths]);
 
+  const activeItemsPool = isWallMode && selectionIsMusic ? audioTracks : rawItems;
   const matchedCount = useMemo(() => {
     const tempSpec = { type: "custom", paths: selectedPaths, favoritesOnly };
-    return rawItems.filter((it) => {
+    return activeItemsPool.filter((it) => {
       const isFav = Boolean(favSet && favSet.has(itemKey(it)));
       return matchesFolderSpec(it.subfolder, tempSpec, folderCombos, isFav, false, it.root_id || defaultRootId);
     }).length;
-  }, [rawItems, selectedPaths, favoritesOnly, folderCombos, favSet, defaultRootId]);
+  }, [activeItemsPool, selectedPaths, favoritesOnly, folderCombos, favSet, defaultRootId]);
 
   const targetCombo = folderCombos.find((c) => c.id === linkedComboId) || null;
   const isComboDirty = Boolean(
@@ -301,15 +377,33 @@ export default function FolderTreeModal({
     setExpandedSet(new Set(rootSections.map((sec) => sec.tree.rootNode.scopedPath)));
   };
 
+  const filterOppositeWorldInWall = (paths, pickedPath) => {
+    if (!isWallMode || !pickedPath) return paths;
+    const idx = String(pickedPath).indexOf("::");
+    const rid = idx >= 0 ? String(pickedPath).slice(0, idx) : defaultRootId;
+    const rk = rootKindMap.get(rid) || "visual";
+    if (rk !== "music" && rk !== "visual") return paths;
+    const incompatible = rk === "music" ? "visual" : "music";
+    return paths.filter((p) => {
+      const pIdx = String(p).indexOf("::");
+      const pRid = pIdx >= 0 ? String(p).slice(0, pIdx) : defaultRootId;
+      return (rootKindMap.get(pRid) || "visual") !== incompatible;
+    });
+  };
+
   const togglePath = (path) => {
-    setSelectedPaths((prev) =>
-      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
-    );
+    setSelectedPaths((prev) => {
+      if (prev.includes(path)) return prev.filter((p) => p !== path);
+      return [...filterOppositeWorldInWall(prev, path), path];
+    });
   };
 
   const selectBranch = (node) => {
     const add = getBranchPaths(node, false, true);
-    setSelectedPaths((prev) => Array.from(new Set([...prev, ...add])));
+    const seed = node?.scopedPath || node?.path || add[0];
+    setSelectedPaths((prev) =>
+      Array.from(new Set([...filterOppositeWorldInWall(prev, seed), ...add]))
+    );
   };
 
   const clearBranch = (node) => {
@@ -333,7 +427,18 @@ export default function FolderTreeModal({
   };
 
   const buildCurrentSpec = () => {
-    if (arePathListsEqual(selectedPaths, allPaths, defaultRootId)) {
+    const cmpPaths = isWallMode ? worldPaths : allPaths;
+    if (arePathListsEqual(selectedPaths, cmpPaths, defaultRootId) && !isWallMode) {
+      return favoritesOnly ? "__FAVORITES__" : "ALL";
+    }
+    if (!isWallMode && targetCombo && !isComboDirty) {
+      return { type: "combo", comboId: targetCombo.id };
+    }
+    if (
+      isWallMode &&
+      arePathListsEqual(selectedPaths, cmpPaths, defaultRootId) &&
+      selectionIsMusic === (activeEditingZone?.engineMode === "music")
+    ) {
       return favoritesOnly ? "__FAVORITES__" : "ALL";
     }
     if (targetCombo && !isComboDirty) return { type: "combo", comboId: targetCombo.id };
@@ -356,7 +461,7 @@ export default function FolderTreeModal({
       updatedDrafts[nextZoneId] !== undefined
         ? updatedDrafts[nextZoneId]
         : nextZone?.folderFilter || "ALL";
-    loadSpecIntoEditor(nextSpec);
+    loadSpecIntoEditor(nextSpec, nextZone?.engineMode === "music" ? "music" : "visual");
   };
 
   const handleConfirmApply = () => {
@@ -524,7 +629,7 @@ export default function FolderTreeModal({
               <button
                 type="button"
                 className="hm-btn"
-                onClick={() => setSelectedPaths([...allPaths])}
+                onClick={() => setSelectedPaths([...(isWallMode ? worldPaths : allPaths)])}
               >
                 Select All
               </button>
@@ -563,7 +668,8 @@ export default function FolderTreeModal({
             <div className="hm-ft-foot">
               <div className="hm-ft-foot-left">
                 <span className="hm-ft-match-pill">
-                  <strong>{matchedCount}</strong> / {rawItems.length} renders • {selectedPaths.length}{" "}
+                  <strong>{matchedCount}</strong> / {activeItemsPool.length}{" "}
+                  {isWallMode && selectionIsMusic ? "tracks" : "renders"} • {selectedPaths.length}{" "}
                   folders
                 </span>
                 <button

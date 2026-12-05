@@ -12,9 +12,33 @@ export function useStageFullscreen(stageRef, { escapeDisabled = false } = {}) {
 
   const isFullscreen = nativeFs || desktopFs;
 
+  const getFsTarget = useCallback(() => {
+    const stageEl = stageRef.current;
+    if (!stageEl) return null;
+    return stageEl.parentElement?.classList?.contains("cb-stage-frame")
+      ? stageEl.parentElement
+      : stageEl;
+  }, [stageRef]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    const stageEl = stageRef.current;
+    const frameEl =
+      stageEl?.parentElement?.classList?.contains("cb-stage-frame")
+        ? stageEl.parentElement
+        : null;
+    if (frameEl) frameEl.classList.toggle("is-true-fs-host", isFullscreen);
+    document.documentElement.classList.toggle("hm-stage-true-fs", isFullscreen);
+    return () => {
+      frameEl?.classList?.remove("is-true-fs-host");
+      document.documentElement.classList.remove("hm-stage-true-fs");
+    };
+  }, [stageRef, isFullscreen]);
+
   useEffect(() => {
     const onFsChange = () => {
-      setNativeFs(Boolean(stageRef.current && document.fullscreenElement === stageRef.current));
+      const fsTarget = getFsTarget();
+      setNativeFs(Boolean(fsTarget && document.fullscreenElement === fsTarget));
     };
     document.addEventListener("fullscreenchange", onFsChange);
     return () => {
@@ -28,11 +52,12 @@ export function useStageFullscreen(stageRef, { escapeDisabled = false } = {}) {
         }).catch(() => {});
       }
     };
-  }, [stageRef]);
+  }, [getFsTarget]);
 
   const exitFullscreen = useCallback(async () => {
     setDesktopFs(false);
-    if (stageRef.current && document.fullscreenElement === stageRef.current) {
+    const fsTarget = getFsTarget();
+    if (fsTarget && document.fullscreenElement === fsTarget) {
       try {
         await document.exitFullscreen?.();
       } catch {}
@@ -50,11 +75,12 @@ export function useStageFullscreen(stageRef, { escapeDisabled = false } = {}) {
         })
         .catch(() => {});
     }
-  }, [stageRef]);
+  }, [getFsTarget]);
 
   const enterFullscreen = useCallback(async () => {
     const el = stageRef.current;
-    if (!el) return;
+    const fsTarget = getFsTarget();
+    if (!el || !fsTarget) return;
 
     if (typeof window !== "undefined" && window.pywebview) {
       setDesktopFs(true);
@@ -87,11 +113,11 @@ export function useStageFullscreen(stageRef, { escapeDisabled = false } = {}) {
     }
 
     try {
-      await el.requestFullscreen?.();
+      await fsTarget.requestFullscreen?.();
     } catch {
       setDesktopFs(true);
     }
-  }, [stageRef]);
+  }, [stageRef, getFsTarget]);
 
   const toggleFullscreen = useCallback(async () => {
     if (isFullscreen) {

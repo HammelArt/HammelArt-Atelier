@@ -5,7 +5,8 @@ import { ChevronRight } from "lucide-react";
 import { HAMMELART_CREST_PATH } from "../theme";
 
 const RING_RADIUS = 108;
-const SUB_RADIUS = 174;
+const SUB_RADIUS = 178;
+const MIN_SUB_SPREAD = 0.415;
 const ARC_RADIUS = 182;
 const ARC_SPAN = Math.PI * 0.56;
 
@@ -64,7 +65,7 @@ const BUBBLE_EXIT_TRANSITION = {
 
 function clampCenter(x, y, hasSubmenus) {
   if (typeof window === "undefined") return { cx: x, cy: y };
-  const margin = hasSubmenus ? 228 : 154;
+  const margin = hasSubmenus ? 234 : 154;
   const maxX = Math.max(margin, window.innerWidth - margin);
   const maxY = Math.max(margin, window.innerHeight - margin);
   return {
@@ -102,6 +103,8 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
   const [hoveredId, setHoveredId] = useState(null);
   const [hoverArmed, setHoverArmed] = useState(false);
   const [openSubParentId, setOpenSubParentId] = useState(null);
+  const [drilledSubId, setDrilledSubId] = useState(null);
+  const [carouselStart, setCarouselStart] = useState(0);
   const [confirmId, setConfirmId] = useState(null);
   const [shiftHeld, setShiftHeld] = useState(false);
   const [arcDraftVal, setArcDraftVal] = useState(null);
@@ -114,6 +117,28 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
   const holdActiveRef = useRef(false);
   const arcDragRef = useRef(null);
   const justFinishedArcDragRef = useRef(0);
+  const drilledSubRef = useRef(null);
+  const justExitedDrillAtRef = useRef(0);
+  const edgeDelayTimerRef = useRef(null);
+  const edgeIntervalRef = useRef(null);
+
+  const clearEdgeAutoScroll = useCallback(() => {
+    if (edgeDelayTimerRef.current) {
+      clearTimeout(edgeDelayTimerRef.current);
+      edgeDelayTimerRef.current = null;
+    }
+    if (edgeIntervalRef.current) {
+      clearInterval(edgeIntervalRef.current);
+      edgeIntervalRef.current = null;
+    }
+  }, []);
+
+  const exitDrilledView = useCallback(() => {
+    clearEdgeAutoScroll();
+    setDrilledSubId(null);
+    setCarouselStart(0);
+    setHoveredId(null);
+  }, [clearEdgeAutoScroll]);
 
   useEffect(() => {
     if (typeof document === "undefined") return;
@@ -125,22 +150,32 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
     return () => document.removeEventListener("fullscreenchange", syncPortal);
   }, []);
 
+  useEffect(() => {
+    if (typeof document === "undefined") return undefined;
+    document.documentElement.classList.toggle("hm-radial-open", Boolean(menuState));
+    return () => document.documentElement.classList.remove("hm-radial-open");
+  }, [Boolean(menuState)]);
+
   const items = menuState?.items || [];
   const hasSubmenus = items.some(
     (b) => (Array.isArray(b.children) && b.children.length > 0) || Boolean(b.arcSlider)
   );
+  const menuSessionId = menuState?.openedAt || 0;
   const { cx, cy } = useMemo(
     () => clampCenter(menuState?.x ?? 0, menuState?.y ?? 0, hasSubmenus),
     [menuState?.x, menuState?.y, hasSubmenus]
   );
 
-  // Reset arc slider local draft whenever menu reopens or target parent changes
+  // Reset arc slider local draft and drilled wheel ONLY when menu session or target parent changes
   useEffect(() => {
     setArcDraftVal(null);
     setArcDragging(false);
     setArcHovered(false);
     arcDragRef.current = null;
-  }, [menuState, openSubParentId]);
+    clearEdgeAutoScroll();
+    setDrilledSubId(null);
+    setCarouselStart(0);
+  }, [menuSessionId, openSubParentId, clearEdgeAutoScroll]);
 
   // Global drag tracking for the curved arc slider
   useEffect(() => {
@@ -183,8 +218,6 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
     };
   }, [arcDragging]);
 
-  const menuSessionId = menuState?.openedAt || 0;
-
   useEffect(() => {
     setHoveredId(null);
     setHoverArmed(false);
@@ -206,8 +239,9 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       clearTimeout(armTimer);
       window.removeEventListener("pointermove", onMoveArm);
       if (subCloseTimerRef.current) clearTimeout(subCloseTimerRef.current);
+      clearEdgeAutoScroll();
     };
-  }, [menuSessionId]);
+  }, [menuSessionId, clearEdgeAutoScroll]);
 
   const bubbleMap = useMemo(() => {
     const map = new Map();
@@ -216,6 +250,11 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       if (b.children) {
         for (const sub of b.children) {
           map.set(sub.id, sub);
+          if (sub.carouselChildren) {
+            for (const cItem of sub.carouselChildren) {
+              map.set(cItem.id, cItem);
+            }
+          }
         }
       }
     }
@@ -227,20 +266,35 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       if (!bubble || bubble.disabled) return;
       const effectiveShift = Boolean(event?.shiftKey || shiftHeld);
       if ((bubble.children && bubble.children.length > 0) || bubble.arcSlider) {
+        if (drilledSubRef.current && openSubParentId === bubble.id) {
+          exitDrilledView();
+          return;
+        }
         setOpenSubParentId((prev) => (prev === bubble.id ? null : bubble.id));
+        return;
+      }
+      if (Array.isArray(bubble.carouselChildren)) {
+        if (bubble.carouselChildren.length === 0) return;
+        clearEdgeAutoScroll();
+        setDrilledSubId(bubble.id);
+        setCarouselStart(0);
+        setHoveredId(null);
         return;
       }
       if (bubble.requiresConfirm && !effectiveShift && confirmId !== bubble.id) {
         setConfirmId(bubble.id);
         return;
       }
+      if (drilledSubRef.current) {
+        exitDrilledView();
+      }
       onClose?.();
       bubble.onSelect?.(effectiveShift && !event?.shiftKey ? { ...event, shiftKey: true } : event);
     },
-    [confirmId, onClose, shiftHeld]
+    [confirmId, onClose, shiftHeld, openSubParentId, exitDrilledView, clearEdgeAutoScroll]
   );
 
-  // Dismiss on Esc / outside left pointerdown + support Hold-Drag-Release on right mouseup
+  // Dismiss on Esc / outside left pointerdown + support Hold-Drag-Release & Right-Click back on drilled wheel
   useEffect(() => {
     if (!menuState) return;
 
@@ -251,6 +305,10 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
+        if (drilledSubRef.current) {
+          exitDrilledView();
+          return;
+        }
         onClose?.();
       }
     };
@@ -265,7 +323,15 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
 
     const onDown = (e) => {
       if (arcDragRef.current || performance.now() - justFinishedArcDragRef.current < 160) return;
-      if (e.target?.closest?.('[data-radial-root="true"]')) return;
+      if (e.button === 2 && drilledSubRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        holdActiveRef.current = false;
+        justExitedDrillAtRef.current = performance.now();
+        exitDrilledView();
+        return;
+      }
+      if (e.target?.closest?.('[data-radial-root="true"], .hm-sb-glow-edge')) return;
       if (e.button === 2) {
         if (onRightClickSwitch) {
           e.preventDefault();
@@ -282,6 +348,13 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       onClose?.();
     };
 
+    const onContextMenuCapture = (e) => {
+      if (drilledSubRef.current || performance.now() - justExitedDrillAtRef.current < 350) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+
     const onUp = (e) => {
       if (e.button !== 2 || !holdActiveRef.current) return;
       holdActiveRef.current = false;
@@ -296,7 +369,13 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       const hitId = hitEl?.getAttribute?.("data-radial-id");
       const hitBubble = hitId ? bubbleMap.get(hitId) : null;
       const effectiveShift = Boolean(e?.shiftKey || shiftHeld);
-      if (hitBubble && !hitBubble.disabled && !hitBubble.children?.length && !hitBubble.arcSlider) {
+      if (
+        hitBubble &&
+        !hitBubble.disabled &&
+        !hitBubble.children?.length &&
+        !hitBubble.carouselChildren?.length &&
+        !hitBubble.arcSlider
+      ) {
         if (hitBubble.requiresConfirm && !effectiveShift) {
           // Arm safety confirmation and keep menu open instead of accidentally trashing on drag-release
           setConfirmId(hitBubble.id);
@@ -309,28 +388,43 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
       }
     };
 
+    const onWheelCapture = (e) => {
+      if (!drilledSubRef.current) return;
+      const count = drilledSubRef.current.carouselChildren?.length || 0;
+      if (count <= 3) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const maxSt = Math.max(0, count - 3);
+      const dir = e.deltaY > 0 ? 1 : -1;
+      setCarouselStart((prev) => Math.max(0, Math.min(maxSt, prev + dir)));
+    };
+
     window.addEventListener("keydown", onKey, true);
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     window.addEventListener("pointerdown", onDown, true);
+    window.addEventListener("contextmenu", onContextMenuCapture, true);
+    window.addEventListener("wheel", onWheelCapture, { passive: false, capture: true });
     window.addEventListener("pointerup", onUp, true);
     return () => {
       window.removeEventListener("keydown", onKey, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("pointerdown", onDown, true);
+      window.removeEventListener("contextmenu", onContextMenuCapture, true);
+      window.removeEventListener("wheel", onWheelCapture, true);
       window.removeEventListener("pointerup", onUp, true);
     };
-  }, [menuState, bubbleMap, onClose]);
+  }, [menuState, bubbleMap, onClose, exitDrilledView, onRightClickSwitch]);
 
   const scheduleCloseSub = () => {
-    if (arcDragRef.current) return;
+    if (arcDragRef.current || drilledSubRef.current) return;
     if (subCloseTimerRef.current) clearTimeout(subCloseTimerRef.current);
     subCloseTimerRef.current = setTimeout(() => {
-      if (!arcDragRef.current) {
+      if (!arcDragRef.current && !drilledSubRef.current) {
         setOpenSubParentId(null);
       }
-    }, 260);
+    }, 420);
   };
 
   const keepSubOpen = (parentId) => {
@@ -345,12 +439,78 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
     return distFromCenter >= 50;
   };
 
+  const getBubbleAngle = (bubble, idx, total) =>
+    Number.isFinite(bubble?.slot)
+      ? -Math.PI / 2 + (bubble.slot * Math.PI) / 4
+      : -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, total);
+
   const activeParentIdx = items.findIndex((b) => b.id === openSubParentId);
   const activeParent = activeParentIdx >= 0 ? items[activeParentIdx] : null;
   const activeParentAngle =
-    activeParentIdx >= 0
-      ? -Math.PI / 2 + (activeParentIdx * 2 * Math.PI) / Math.max(1, items.length)
-      : 0;
+    activeParentIdx >= 0 ? getBubbleAngle(activeParent, activeParentIdx, items.length) : 0;
+
+  const drilledSub = useMemo(() => {
+    if (!activeParent?.children || !drilledSubId) return null;
+    const hit = activeParent.children.find(
+      (s) => s.id === drilledSubId && Array.isArray(s.carouselChildren) && s.carouselChildren.length > 0
+    );
+    return hit || null;
+  }, [activeParent, drilledSubId]);
+  drilledSubRef.current = drilledSub;
+
+  const drilledList = drilledSub?.carouselChildren || [];
+  const drilledTotal = drilledList.length;
+  const drilledMaxStart = Math.max(0, drilledTotal - 3);
+  const clampedStart = Math.min(carouselStart, drilledMaxStart);
+
+  const stepCarousel = useCallback(
+    (delta) => {
+      setCarouselStart((prev) => {
+        const cur = Math.min(prev, drilledMaxStart);
+        return Math.max(0, Math.min(drilledMaxStart, cur + delta));
+      });
+    },
+    [drilledMaxStart]
+  );
+
+  const startEdgeAutoScroll = useCallback(
+    (dir) => {
+      clearEdgeAutoScroll();
+      if (!dir) return;
+      edgeDelayTimerRef.current = setTimeout(() => {
+        stepCarousel(dir);
+        edgeIntervalRef.current = setInterval(() => {
+          stepCarousel(dir);
+        }, 420);
+      }, 360);
+    },
+    [clearEdgeAutoScroll, stepCarousel]
+  );
+
+  const visibleWheelSlots = useMemo(() => {
+    if (!drilledSub || drilledTotal === 0) return [];
+    if (drilledTotal <= 3) {
+      return drilledList.map((item, idx) => ({
+        item,
+        slotOffset: idx - (drilledTotal - 1) / 2,
+        edgeDir: 0,
+      }));
+    }
+    const slots = [];
+    if (clampedStart > 0) {
+      slots.push({ item: drilledList[clampedStart - 1], slotOffset: -2, edgeDir: -1 });
+    }
+    for (let i = 0; i < 3; i += 1) {
+      const idx = clampedStart + i;
+      if (idx < drilledTotal) {
+        slots.push({ item: drilledList[idx], slotOffset: i - 1, edgeDir: 0 });
+      }
+    }
+    if (clampedStart + 3 < drilledTotal) {
+      slots.push({ item: drilledList[clampedStart + 3], slotOffset: 2, edgeDir: 1 });
+    }
+    return slots;
+  }, [drilledSub, drilledList, drilledTotal, clampedStart]);
 
   const activeArcVal =
     activeParent?.arcSlider
@@ -373,7 +533,16 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
     ? hoveredBubble.disabled
       ? `${hoveredView.label} (Unavailable)`
       : hoveredView.hint || hoveredView.label
+    : drilledSub
+    ? `← ${drilledSub.carouselTitle || activeParent?.label || "Back"}`
     : menuState?.title || "";
+
+  const centerSubCaption =
+    !armedBubble && !hoveredBubble && drilledSub
+      ? drilledTotal > 3
+        ? `${clampedStart + 1}–${Math.min(drilledTotal, clampedStart + 3)} / ${drilledTotal} · Scroll`
+        : "Right-Click = Back"
+      : "";
 
   const content = (
     <AnimatePresence>
@@ -387,7 +556,10 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
           animate={{ opacity: 1 }}
           exit={{ opacity: 0, transition: { duration: 0.1 } }}
           transition={{ duration: 0.12 }}
-          onContextMenu={(e) => e.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
         >
             {/* Ambient Soft Ring Halo */}
             <motion.div
@@ -397,11 +569,21 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
               exit={{ scale: 0.35, opacity: 0, transition: BUBBLE_EXIT_TRANSITION }}
             />
 
-            {/* Center Pivot & Subtle Hammelart Crest + Live Label Readout */}
+            {/* Center Pivot & Subtle Hammelart Crest + Live Label Readout / Drilled Back Control */}
             <motion.div
               className={`hm-radial-center ${centerIsDanger ? "is-danger" : ""} ${
                 hoveredId ? "has-hover" : ""
-              }`}
+              } ${drilledSub ? "is-back-btn" : ""}`}
+              data-radial-back={drilledSub ? "true" : undefined}
+              title={drilledSub ? "Click or Right-Click to go back" : undefined}
+              onClick={
+                drilledSub
+                  ? (e) => {
+                      e.stopPropagation();
+                      exitDrilledView();
+                    }
+                  : undefined
+              }
               initial={{ scale: 0.4, opacity: 0 }}
               animate={{ scale: 1, opacity: 1, transition: BUBBLE_SPRING }}
               exit={{ scale: 0.45, opacity: 0, transition: BUBBLE_EXIT_TRANSITION }}
@@ -415,11 +597,12 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
                 <path d={HAMMELART_CREST_PATH} />
               </svg>
               <span className="hm-radial-center-text">{centerCaption}</span>
+              {centerSubCaption && <span className="hm-radial-center-sub">{centerSubCaption}</span>}
             </motion.div>
 
             {/* Primary Bubble Ring */}
             {items.map((bubble, idx) => {
-              const angle = -Math.PI / 2 + (idx * 2 * Math.PI) / Math.max(1, items.length);
+              const angle = getBubbleAngle(bubble, idx, items.length);
               const dx = Math.cos(angle) * RING_RADIUS;
               const dy = Math.sin(angle) * RING_RADIUS;
               const isConfirm = confirmId === bubble.id;
@@ -456,12 +639,20 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
                   }}
                   onPointerEnter={(e) => {
                     if (!shouldAcceptHover(e)) return;
+                    if (drilledSubRef.current) {
+                      if (bubble.id === activeParent?.id) setHoveredId(bubble.id);
+                      return;
+                    }
                     setHoveredId(bubble.id);
                     if (hasChildren) keepSubOpen(bubble.id);
                     else scheduleCloseSub();
                   }}
                   onPointerMove={(e) => {
                     if (hoveredId === bubble.id || !shouldAcceptHover(e)) return;
+                    if (drilledSubRef.current) {
+                      if (bubble.id === activeParent?.id) setHoveredId(bubble.id);
+                      return;
+                    }
                     setHoveredId(bubble.id);
                     if (hasChildren) keepSubOpen(bubble.id);
                     else scheduleCloseSub();
@@ -639,17 +830,23 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
                 })()}
             </AnimatePresence>
 
-            {/* Outer Arc Sub-Bubbles (e.g. Open ▸, Mode ▸, Sort ▸, Copy ▸) */}
+            {/* Outer Arc Sub-Bubbles (Standard Layer 2 OR Style B Scrollable Rotary Wheel) */}
             <AnimatePresence>
-              {activeParent &&
+              {activeParent && !drilledSub &&
                 activeParent.children?.map((sub, sIdx) => {
                   const count = activeParent.children.length;
-                  const spread = Math.min(0.42, 1.55 / Math.max(1, count));
+                  const spread =
+                    count <= 1
+                      ? 0
+                      : count <= 14
+                      ? MIN_SUB_SPREAD
+                      : (Math.PI * 1.85) / count;
                   const offsetIdx = sIdx - (count - 1) / 2;
                   const sAngle = activeParentAngle + offsetIdx * spread;
                   const sx = Math.cos(sAngle) * SUB_RADIUS;
                   const sy = Math.sin(sAngle) * SUB_RADIUS;
                   const subView = resolveBubbleView(sub, shiftHeld);
+                  const hasRotaryWheel = Boolean(sub.carouselChildren?.length);
 
                   return (
                     <motion.button
@@ -695,7 +892,87 @@ export default function RadialMenu({ menuState, onClose, onRightClickSwitch }) {
                       }}
                     >
                       <span className="hm-radial-bubble-icon">{subView.icon}</span>
-                      <span className="hm-radial-bubble-lbl">{subView.label}</span>
+                      <span className="hm-radial-bubble-lbl">
+                        {subView.label}
+                        {hasRotaryWheel && (
+                          <ChevronRight size={8} style={{ marginLeft: 1, opacity: 0.75 }} />
+                        )}
+                      </span>
+                    </motion.button>
+                  );
+                })}
+
+              {activeParent &&
+                drilledSub &&
+                visibleWheelSlots.map(({ item: wItem, slotOffset, edgeDir }) => {
+                  const sAngle = activeParentAngle + slotOffset * MIN_SUB_SPREAD;
+                  const sx = Math.cos(sAngle) * SUB_RADIUS;
+                  const sy = Math.sin(sAngle) * SUB_RADIUS;
+                  const wView = resolveBubbleView(wItem, shiftHeld);
+                  const isEdge = edgeDir !== 0;
+
+                  return (
+                    <motion.button
+                      key={`wheel-${wItem.id}`}
+                      type="button"
+                      data-radial-id={isEdge ? undefined : wItem.id}
+                      data-radial-edge={isEdge ? (edgeDir < 0 ? "prev" : "next") : undefined}
+                      disabled={wItem.disabled}
+                      className={`hm-radial-bubble is-sub ${isEdge ? "is-edge" : ""} ${
+                        wView.active && !isEdge ? "active" : ""
+                      } ${wView.danger ? "danger" : ""} ${
+                        hoveredId === wItem.id && !isEdge ? "is-hovered" : ""
+                      } ${wItem.disabled ? "disabled" : ""}`}
+                      initial={{
+                        x: sx * 0.86,
+                        y: sy * 0.86,
+                        scale: isEdge ? 0.65 : 0.78,
+                        opacity: 0,
+                      }}
+                      animate={{
+                        x: sx,
+                        y: sy,
+                        scale: isEdge ? 0.8 : 1,
+                        opacity: isEdge ? 0.4 : 1,
+                        transition: BUBBLE_SPRING,
+                      }}
+                      exit={{
+                        x: sx * 0.86,
+                        y: sy * 0.86,
+                        scale: 0.6,
+                        opacity: 0,
+                        pointerEvents: "none",
+                        transition: BUBBLE_EXIT_TRANSITION,
+                      }}
+                      onPointerEnter={() => {
+                        keepSubOpen(activeParent.id);
+                        if (isEdge) {
+                          setHoveredId(null);
+                          startEdgeAutoScroll(edgeDir);
+                        } else {
+                          clearEdgeAutoScroll();
+                          setHoveredId(wItem.id);
+                        }
+                      }}
+                      onPointerLeave={() => {
+                        if (isEdge) {
+                          clearEdgeAutoScroll();
+                        } else {
+                          setHoveredId((prev) => (prev === wItem.id ? null : prev));
+                        }
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (isEdge) {
+                          clearEdgeAutoScroll();
+                          stepCarousel(edgeDir);
+                          return;
+                        }
+                        triggerBubble(wItem, e);
+                      }}
+                    >
+                      <span className="hm-radial-bubble-icon">{wView.icon}</span>
+                      <span className="hm-radial-bubble-lbl">{wView.label}</span>
                     </motion.button>
                   );
                 })}

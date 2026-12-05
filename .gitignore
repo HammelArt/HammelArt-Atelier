@@ -10,6 +10,9 @@ __pycache__/
 # Portable Local Python Runtime (bootstrapped by Setup_HammelArt.bat)
 python_runtime/
 .venv/
+venv/
+.env*
+*.bak
 
 # Personal User Data, Settings, Caches & Browser Profile (NEVER commit!)
 userdata/

@@ -29,9 +29,9 @@ $ReqHash = (Get-FileHash -Path $ReqFile -Algorithm SHA256).Hash
 
 $IsReady = $false
 if ((Test-Path $PyExe) -and (Test-Path $PywExe) -and (Test-Path $HashStamp)) {
-    $SavedHash = (Get-Content -Path $HashStamp -Raw).Trim()
-    if ($SavedHash -eq $ReqHash) {
-        if (Invoke-QuietPyCheck @("-c", "import aiohttp, PIL, webview, cv2")) {
+    $SavedHash = Get-Content -Path $HashStamp -Raw -ErrorAction SilentlyContinue
+    if ($SavedHash -and $SavedHash.Trim() -eq $ReqHash) {
+        if (Invoke-QuietPyCheck @("-c", "import aiohttp, PIL, webview, cv2, mutagen")) {
             $IsReady = $true
         }
     }
@@ -70,22 +70,34 @@ if (-not (Invoke-QuietPyCheck @("-m", "pip", "--version"))) {
     Write-Host "[HammelArt Setup] Installing pip into portable runtime..." -ForegroundColor Cyan
     $GetPip = Join-Path $env:TEMP "hm_get_pip.py"
     Invoke-WebRequest -Uri "https://bootstrap.pypa.io/get-pip.py" -OutFile $GetPip -UseBasicParsing
-    & $PyExe $GetPip --no-warn-script-location
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to bootstrap pip in portable runtime."
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $PyExe $GetPip --no-warn-script-location
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to bootstrap pip in portable runtime."
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
     }
     Remove-Item $GetPip -Force -ErrorAction SilentlyContinue
 }
 
 Write-Host "[HammelArt Setup] Installing HammelArt Atelier dependencies (first-time setup)..." -ForegroundColor Cyan
-& $PyExe -m pip install --upgrade --prefer-binary --no-warn-script-location -r $ReqFile
-if ($LASTEXITCODE -ne 0) {
-    throw "pip install failed."
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $PyExe -m pip install --upgrade --prefer-binary --no-warn-script-location -r $ReqFile
+    if ($LASTEXITCODE -ne 0) {
+        throw "pip install failed."
+    }
+} finally {
+    $ErrorActionPreference = $prevEap
 }
 
 $prevEap = $ErrorActionPreference
 $ErrorActionPreference = "Continue"
-& $PyExe -c "import aiohttp, PIL, webview, cv2"
+& $PyExe -c "import aiohttp, PIL, webview, cv2, mutagen"
 $verifyExit = $LASTEXITCODE
 $ErrorActionPreference = $prevEap
 if ($verifyExit -ne 0) {

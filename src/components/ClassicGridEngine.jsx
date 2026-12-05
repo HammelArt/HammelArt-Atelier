@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowUp, Check, Flame, Folder, Play, StickyNote, X } from "lucide-react";
 import TileInner from "./TileInner";
 import HoldDragRing, {
   HOLD_DRAG_DELAY_MS,
@@ -7,7 +7,23 @@ import HoldDragRing, {
   HOLD_DRAG_MOVE_PX,
   HOLD_DRAG_MAX_VEL,
 } from "./HoldDragRing";
-import { captureInspectPayload, itemKey } from "../utils/lightboxFlight";
+import { captureInspectPayload, getThumbnailUrl, itemKey } from "../utils/lightboxFlight";
+import { FavMark, useCuration } from "../utils/curation";
+
+const persistedClassicScroll = new Map();
+
+function saveClassicScroll(scopeKey, y) {
+  if (!scopeKey) return;
+  const val = Math.max(0, Number(y) || 0);
+  if (persistedClassicScroll.has(scopeKey)) {
+    persistedClassicScroll.delete(scopeKey);
+  }
+  persistedClassicScroll.set(scopeKey, val);
+  if (persistedClassicScroll.size > 32) {
+    const oldest = persistedClassicScroll.keys().next().value;
+    if (oldest !== undefined) persistedClassicScroll.delete(oldest);
+  }
+}
 
 function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
@@ -15,6 +31,79 @@ function clamp(v, lo, hi) {
 
 function posMod(a, n) {
   return ((a % n) + n) % n;
+}
+
+function DetailListTileRow({ item, cornerRadius = 10, isSelected = false, isPurgatoryView = false }) {
+  const curation = useCuration();
+  const isFav = curation?.isFavorited?.(item) || false;
+  const isPurg = isPurgatoryView || curation?.isInPurgatory?.(item) || false;
+  const noteText = curation?.getNote?.(item) || "";
+  const favIcon = curation?.favIcon || "star";
+  const thumbUrl = getThumbnailUrl(item, { maxEdge: 360 });
+  const sub = item.subfolder && item.subfolder !== "(Root)" ? item.subfolder : "Root";
+  const sizeText = item.file_size_mb ? `${item.file_size_mb} MB` : "";
+  const modelOrPrompt = item.raw_prompt || item.model_short || item.model || "";
+
+  return (
+    <div
+      className={`cb-detail-row ${isSelected ? "is-selected" : ""} ${isPurg ? "is-purg" : ""}`}
+      style={{ borderRadius: Math.min(12, Math.max(6, cornerRadius)) }}
+      data-item-key={itemKey(item)}
+    >
+      <div className="cb-detail-thumb">
+        <img src={thumbUrl} alt="" loading="lazy" decoding="async" />
+        {isSelected && (
+          <span className="cb-select-check is-detail" title="Selected">
+            <Check size={10} strokeWidth={3} />
+          </span>
+        )}
+        {item.media_type === "video" && (
+          <span className="cb-detail-vid-dot" title="Video">
+            <Play size={8} fill="currentColor" />
+          </span>
+        )}
+      </div>
+
+      <div className="cb-detail-main">
+        <div className="cb-detail-name" title={item.filename}>
+          {item.filename}
+        </div>
+        <div className="cb-detail-sub">
+          <span className="cb-detail-folder">
+            <Folder size={10} /> {sub}
+          </span>
+          {modelOrPrompt && <span className="cb-detail-prompt">{modelOrPrompt}</span>}
+        </div>
+      </div>
+
+      <div className="cb-detail-cols">
+        <span className="cb-detail-res">{item.resolution || (item.media_type === "video" ? "Video" : "—")}</span>
+        <span className="cb-detail-sz">{sizeText}</span>
+        {isPurg && (
+          <span className="cb-detail-purg" title="Staged in Purgatory">
+            <Flame size={11} />
+          </span>
+        )}
+        <span
+          className={`cb-tile-wf ${item.has_workflow ? "is-yes" : "is-no"}`}
+          title={item.has_workflow ? "Embedded workflow" : "No embedded workflow"}
+        >
+          <span>WF</span>
+          {item.has_workflow ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
+        </span>
+        {noteText && (
+          <span className="cb-detail-ico" title={noteText}>
+            <StickyNote size={11} />
+          </span>
+        )}
+        {isFav && (
+          <span className="cb-detail-fav">
+            <FavMark favIcon={favIcon} filled size={12} />
+          </span>
+        )}
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -26,7 +115,7 @@ function posMod(a, n) {
  */
 export default function ClassicGridEngine({
   items = [],
-  layoutStyle = "masonry", // grid | masonry
+  layoutStyle = "masonry", // grid | masonry | detail_list
   cols = 5,
   sizeFill = 100, // 20..100 % width of stage centered
   tileShape = "natural", // natural | cube (for grid mode)
@@ -70,7 +159,7 @@ export default function ClassicGridEngine({
   const holdDragRef = useRef(null);
   const lastTotalVelRef = useRef(0);
   const hasSelection = Boolean(selectedKeys && selectedKeys.size > 0);
-  const [size, setSize] = useState({ w: 1200, h: 560 });
+  const [size, setSize] = useState({ w: 1200, h: 560, measured: false });
   const [hoverItemId, setHoverItemId] = useState(null);
   const [steerPct, setSteerPct] = useState(0);
   const [dragRing, setDragRing] = useState(null);
@@ -82,6 +171,18 @@ export default function ClassicGridEngine({
   const windowDirRef = useRef(1);
   const visibleCardsRef = useRef([]);
   const showTopRef = useRef(false);
+  const prevScrollLayoutRef = useRef(null);
+  const scrollScopeKey = `${isPurgatoryView ? "purg" : "main"}|${layoutStyle}|${resetKey}`;
+  const scrollScopeKeyRef = useRef(scrollScopeKey);
+  scrollScopeKeyRef.current = scrollScopeKey;
+  const lastSavedScrollRef = useRef(0);
+  const pendingMountRestoreRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      saveClassicScroll(scrollScopeKeyRef.current, simRef.current.scrollY);
+    };
+  }, []);
 
   useEffect(() => {
     if (hasSelection || isDraggingFiles) setSteerPct(0);
@@ -133,13 +234,14 @@ export default function ClassicGridEngine({
     isDraggingFiles,
   };
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const el = hostRef.current;
     if (!el) return;
     const measure = () => {
       setSize({
         w: Math.max(110, el.clientWidth || 1200),
         h: Math.max(90, el.clientHeight || 560),
+        measured: true,
       });
     };
     measure();
@@ -169,6 +271,27 @@ export default function ClassicGridEngine({
     };
 
     const cards = [];
+
+    if (layoutStyle === "detail_list") {
+      const rowW = Math.max(240, Math.floor(gridW));
+      const rowX = (size.w - rowW) * 0.5;
+      const rowH = 54;
+      const rowGap = Math.max(4, Math.min(10, Math.round(gap * 0.45)));
+      let curY = padTop;
+      for (let i = 0; i < items.length; i++) {
+        cards.push({
+          uid: makeStableUid("CD", items[i]),
+          item: items[i],
+          x: rowX,
+          y: curY,
+          w: rowW,
+          h: rowH,
+          isDetailRow: true,
+        });
+        curY += rowH + rowGap;
+      }
+      return { cards, contentHeight: curY, maxCardH: rowH, colW: rowW };
+    }
 
     if (layoutStyle === "grid") {
       let curY = padTop;
@@ -297,18 +420,145 @@ export default function ClassicGridEngine({
     }
   }, [layoutData, cols, layoutStyle, size.w, resetKey]);
 
-  // Reset scroll cleanly near top ONLY when folder/search/layout changes
-  useEffect(() => {
-    simRef.current.scrollY = 0;
+  // Reset scroll to top ONLY when folder/search/sort (`resetKey`) changes.
+  // When adjusting columns (`Ctrl+Wheel`), layout style, or gap/size, keep the viewport anchored to the same item!
+  useLayoutEffect(() => {
+    const prev = prevScrollLayoutRef.current;
+    if (!prev) {
+      pendingMountRestoreRef.current = persistedClassicScroll.get(scrollScopeKey) || 0;
+    }
+    const snap = {
+      resetKey,
+      cols,
+      layoutStyle,
+      measured: Boolean(size.measured),
+      cards: layoutData.cards,
+      contentHeight: layoutData.contentHeight,
+      maxCardH: layoutData.maxCardH,
+      stageH: size.h,
+    };
+    if (size.measured && (layoutData.cards.length > 0 || !prev || prev.resetKey !== resetKey)) {
+      prevScrollLayoutRef.current = snap;
+    } else if (!prev) {
+      prevScrollLayoutRef.current = snap;
+    }
+
+    if (prev && prev.resetKey !== resetKey) {
+      pendingMountRestoreRef.current = null;
+      saveClassicScroll(scrollScopeKey, 0);
+      simRef.current.scrollY = 0;
+      simRef.current.velY = 0;
+      simRef.current.glideTargetY = null;
+      windowScrollRef.current = 0;
+      lastSavedScrollRef.current = 0;
+      if (showTopRef.current) {
+        showTopRef.current = false;
+        setShowTopBtn(false);
+      }
+      setWindowSeed((s) => s + 1);
+      return;
+    }
+
+    if (!size.measured) return;
+
+    if (pendingMountRestoreRef.current !== null) {
+      if (!layoutData.cards.length) {
+        pendingMountRestoreRef.current = null;
+        return;
+      }
+      const savedRaw = pendingMountRestoreRef.current;
+      pendingMountRestoreRef.current = null;
+      const newCanWrap = loopWrap && layoutData.contentHeight > size.h + 20;
+      const newWrapPeriod = Math.max(layoutData.contentHeight, size.h + (layoutData.maxCardH || 0) + 28);
+      const maxBounded = Math.max(0, layoutData.contentHeight - size.h);
+      const nextY =
+        savedRaw > 0
+          ? newCanWrap
+            ? posMod(savedRaw, newWrapPeriod)
+            : clamp(savedRaw, 0, maxBounded)
+          : 0;
+      simRef.current.scrollY = nextY;
+      simRef.current.velY = 0;
+      simRef.current.glideTargetY = null;
+      windowScrollRef.current = nextY;
+      lastSavedScrollRef.current = nextY;
+      const awayFromTop = nextY > 360 && (!newCanWrap || nextY < newWrapPeriod - 120);
+      if (awayFromTop !== showTopRef.current) {
+        showTopRef.current = awayFromTop;
+        setShowTopBtn(awayFromTop);
+      }
+      setWindowSeed((s) => s + 1);
+      return;
+    }
+
+    if (!prev || !prev.measured) return;
+
+    const layoutShifted =
+      prev.cols !== cols ||
+      prev.layoutStyle !== layoutStyle ||
+      Math.abs((prev.contentHeight || 0) - (layoutData.contentHeight || 0)) > 8;
+    if (!layoutShifted || !layoutData.cards.length) return;
+
+    const curY = simRef.current.scrollY;
+    const newCanWrap = loopWrap && layoutData.contentHeight > size.h + 20;
+    const newWrapPeriod = Math.max(layoutData.contentHeight, size.h + (layoutData.maxCardH || 0) + 28);
+    const maxBounded = Math.max(0, layoutData.contentHeight - size.h);
+
+    let nextY = 0;
+    if (curY > 12 && prev.cards.length > 0) {
+      const prevCanWrap = loopWrap && prev.contentHeight > prev.stageH + 20;
+      const prevWrapPeriod = Math.max(prev.contentHeight, prev.stageH + (prev.maxCardH || 0) + 28);
+      const targetVy = Math.min(180, prev.stageH * 0.22);
+      let bestCard = null;
+      let bestVy = 0;
+      let bestDist = Infinity;
+
+      for (let i = 0; i < prev.cards.length; i++) {
+        const c = prev.cards[i];
+        let vy = c.y - curY;
+        if (prevCanWrap) {
+          if (vy + c.h < -14) vy += prevWrapPeriod;
+          else if (vy > prev.stageH + 14) vy -= prevWrapPeriod;
+        }
+        if (vy + c.h <= 0 || vy >= prev.stageH) continue;
+        const d = Math.abs(vy - targetVy);
+        if (d < bestDist) {
+          bestDist = d;
+          bestCard = c;
+          bestVy = vy;
+        }
+      }
+
+      if (bestCard) {
+        const anchorKey = itemKey(bestCard.item);
+        const match =
+          layoutData.cards.find((c) => c.uid === bestCard.uid) ||
+          layoutData.cards.find((c) => itemKey(c.item) === anchorKey);
+        if (match) {
+          nextY = match.y - bestVy;
+        } else if (prev.contentHeight > 0) {
+          nextY = (curY / prev.contentHeight) * layoutData.contentHeight;
+        }
+      } else if (prev.contentHeight > 0) {
+        nextY = (curY / prev.contentHeight) * layoutData.contentHeight;
+      }
+
+      nextY = newCanWrap ? posMod(nextY, newWrapPeriod) : clamp(nextY, 0, maxBounded);
+    }
+
+    simRef.current.scrollY = nextY;
     simRef.current.velY = 0;
     simRef.current.glideTargetY = null;
-    windowScrollRef.current = 0;
-    if (showTopRef.current) {
-      showTopRef.current = false;
-      setShowTopBtn(false);
+    windowScrollRef.current = nextY;
+    lastSavedScrollRef.current = nextY;
+    saveClassicScroll(scrollScopeKey, nextY);
+    const awayFromTop = nextY > 360 && (!newCanWrap || nextY < newWrapPeriod - 120);
+    if (awayFromTop !== showTopRef.current) {
+      showTopRef.current = awayFromTop;
+      setShowTopBtn(awayFromTop);
     }
     setWindowSeed((s) => s + 1);
-  }, [resetKey, cols, layoutStyle]);
+  }, [resetKey, cols, layoutStyle, layoutData, size.h, size.measured, loopWrap, scrollScopeKey]);
 
   // Windowed Virtualization Slice with Directional Lookahead:
   // Keeps ahead-buffer generously mounted (~1.9x screens) so thumbnails preload
@@ -486,6 +736,10 @@ export default function ClassicGridEngine({
       } else {
         sim.scrollY = posMod(sim.scrollY, wrapPeriod);
       }
+      if (Math.abs(sim.scrollY - lastSavedScrollRef.current) > 2) {
+        lastSavedScrollRef.current = sim.scrollY;
+        saveClassicScroll(scrollScopeKeyRef.current, sim.scrollY);
+      }
 
       // Update Back-to-Top pill visibility cleanly only when crossing threshold
       const awayFromTop = sim.scrollY > 360 && (!canWrap || sim.scrollY < wrapPeriod - 120);
@@ -616,6 +870,15 @@ export default function ClassicGridEngine({
     return () => cancelAnimationFrame(rafId);
   }, [layoutData, size.w, size.h]);
 
+  const scrollbarCleanupRef = useRef(null);
+  const scrollbarLayoutRef = useRef({ layoutData, height: size.h, loopWrap });
+  scrollbarLayoutRef.current = { layoutData, height: size.h, loopWrap };
+
+  useEffect(() => () => {
+    scrollbarCleanupRef.current?.();
+    scrollbarCleanupRef.current = null;
+  }, []);
+
   const scrollToTrackClientY = (clientY) => {
     const trackEl = scrollTrackRef.current;
     const thumbEl = scrollThumbRef.current;
@@ -625,16 +888,17 @@ export default function ClassicGridEngine({
     const availH = Math.max(1, rect.height - thumbH);
     const ratio = clamp((clientY - rect.top - thumbH * 0.5) / availH, 0, 1);
 
-    const { contentHeight, maxCardH } = layoutData;
-    const canWrap = loopWrap && contentHeight > size.h + 20;
-    const wrapPeriod = Math.max(contentHeight, size.h + maxCardH + 28);
-    const maxBounded = Math.max(0, contentHeight - size.h);
+    const { layoutData: curLayout, height: curH, loopWrap: curLoop } = scrollbarLayoutRef.current;
+    const { contentHeight, maxCardH } = curLayout;
+    const canWrap = curLoop && contentHeight > curH + 20;
+    const wrapPeriod = Math.max(contentHeight, curH + maxCardH + 28);
+    const maxBounded = Math.max(0, contentHeight - curH);
     const targetScroll = ratio * (canWrap ? wrapPeriod : maxBounded);
 
     simRef.current.glideTargetY = null;
     simRef.current.velY = 0;
     simRef.current.scrollY = targetScroll;
-    if (Math.abs(targetScroll - windowScrollRef.current) > Math.max(150, size.h * 0.25)) {
+    if (Math.abs(targetScroll - windowScrollRef.current) > Math.max(150, curH * 0.25)) {
       windowScrollRef.current = targetScroll;
       setWindowSeed((s) => s + 1);
     }
@@ -644,6 +908,7 @@ export default function ClassicGridEngine({
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    scrollbarCleanupRef.current?.();
     simRef.current.draggingScrollbar = true;
     setScrubberActive(true);
     scrollToTrackClientY(e.clientY);
@@ -659,10 +924,14 @@ export default function ClassicGridEngine({
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      if (scrollbarCleanupRef.current === onUp) scrollbarCleanupRef.current = null;
     };
+    scrollbarCleanupRef.current = onUp;
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
   };
 
   const hasScrollbar = layoutData.contentHeight > size.h + 16;
@@ -794,6 +1063,7 @@ export default function ClassicGridEngine({
               else slotRefs.current.delete(c.uid);
             }}
             className={`cb-tile ${isHovered ? "is-hovered" : ""}`}
+            data-item-key={itemKey(c.item)}
             style={{ width: c.w, height: c.h }}
             onPointerDown={(e) => {
               if (
@@ -833,18 +1103,27 @@ export default function ClassicGridEngine({
               }
             }}
           >
-            <TileInner
-              item={c.item}
-              hoverFX={hoverFX}
-              showMetadata={showMetadata}
-              cornerRadius={cornerRadius}
-              uncropHover={uncropHover}
-              slotW={c.w}
-              slotH={c.h}
-              compactThumb={compactThumb}
-              isSelected={Boolean(selectedKeys?.has(itemKey(c.item)))}
-              isPurgatoryView={isPurgatoryView}
-            />
+            {c.isDetailRow ? (
+              <DetailListTileRow
+                item={c.item}
+                cornerRadius={cornerRadius}
+                isSelected={Boolean(selectedKeys?.has(itemKey(c.item)))}
+                isPurgatoryView={isPurgatoryView}
+              />
+            ) : (
+              <TileInner
+                item={c.item}
+                hoverFX={hoverFX}
+                showMetadata={showMetadata}
+                cornerRadius={cornerRadius}
+                uncropHover={uncropHover}
+                slotW={c.w}
+                slotH={c.h}
+                compactThumb={compactThumb}
+                isSelected={Boolean(selectedKeys?.has(itemKey(c.item)))}
+                isPurgatoryView={isPurgatoryView}
+              />
+            )}
           </div>
         );
       })}

@@ -37,10 +37,53 @@ import {
   Flame,
   CopyPlus,
   Workflow,
+  Music2,
+  Disc3,
+  ListMusic,
+  ListPlus,
+  Plus,
+  Check,
+  List,
+  Info,
+  ShieldCheck,
+  RefreshCw,
+  ArrowLeft,
+  ZoomIn,
 } from "lucide-react";
 import { FavMark } from "./curation";
 import { getMediaUrl, itemKey } from "./lightboxFlight";
 import { loadComfyCfg, openWorkflowInComfyRequest } from "./comfyBridge";
+
+const SUNO_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+
+export function resolveSunoBrowserUrl(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return "";
+  const m = s.match(SUNO_UUID_RE);
+  if (m) return `https://suno.com/song/${m[1].toLowerCase()}`;
+  if (/^https?:\/\/(?:[\w.-]+\.)?suno\.(?:com|ai)\//i.test(s)) return s;
+  return "";
+}
+
+export async function openExternalUrlRequest(url) {
+  const clean = String(url || "").trim();
+  if (!/^https?:\/\//i.test(clean)) return false;
+  try {
+    const res = await fetch("/api/open-external-url", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: clean }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data?.ok) return true;
+  } catch {}
+  try {
+    window.open(clean, "_blank", "noopener,noreferrer");
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export async function openInExplorerRequest(item) {
   if (!item) return { ok: false, error: "No item" };
@@ -333,7 +376,7 @@ function resolveComfyInfo(comfyStateOrBool) {
   };
 }
 
-function makeOpenSubmenu(item, comfyStateOrBool, curation) {
+function makeOpenSubmenu(item, comfyStateOrBool, curation, onOpenWatermarkStudio) {
   const mediaUrl = getMediaUrl(item);
   const comfy = resolveComfyInfo(comfyStateOrBool);
   const hasWf = Boolean(item?.has_workflow);
@@ -394,11 +437,307 @@ function makeOpenSubmenu(item, comfyStateOrBool, curation) {
     });
   }
 
+  if (item?.media_type !== "video" && typeof onOpenWatermarkStudio === "function") {
+    subs.push({
+      id: "open-wm-studio",
+      label: "WM Studio",
+      hint: "Open Watermark Studio with this image",
+      icon: <Sparkles size={15} />,
+      onSelect: () => onOpenWatermarkStudio(item),
+    });
+  }
+
+  return subs;
+}
+
+function makeMusicOpenSubmenu(item, comfyStateOrBool, curation, onOpenTrackStudio) {
+  const comfy = resolveComfyInfo(comfyStateOrBool);
+  const hasWf = Boolean(item?.has_workflow);
+  const sunoUrl = resolveSunoBrowserUrl(item?.source_url);
+  const isSuno = item?.audio_origin === "suno" || Boolean(sunoUrl);
+
+  const subs = [
+    {
+      id: "music-open-studio",
+      label: "Track Info",
+      hint: "Open Track Studio viewer, tags & cover editor",
+      icon: <Info size={15} />,
+      onSelect: () => onOpenTrackStudio?.(item),
+    },
+    {
+      id: "open-explorer",
+      label: "Explorer",
+      hint: "Reveal & select audio file in Windows Explorer",
+      icon: <FolderOpen size={15} />,
+      onSelect: async () => {
+        const res = await openInExplorerRequest(item);
+        if (res.ok) curation?.showToast?.("Opened in Windows Explorer");
+        else curation?.showToast?.(res.error || "Could not open Windows Explorer");
+      },
+    },
+  ];
+
+  if (isSuno) {
+    subs.push({
+      id: "open-suno",
+      label: "Suno",
+      hint: sunoUrl
+        ? "Open song page on suno.com in external browser"
+        : "No Suno song URL stored on this track",
+      disabled: !sunoUrl,
+      icon: <Globe size={15} />,
+      onSelect: async () => {
+        if (!sunoUrl) return;
+        const ok = await openExternalUrlRequest(sunoUrl);
+        curation?.showToast?.(
+          ok ? "Opened Suno song in external browser" : "Could not open external browser"
+        );
+      },
+    });
+  }
+
+  if (hasWf && comfy.enabled) {
+    const canSend = comfy.ready;
+    let hint = "Open audio workflow in ComfyUI";
+    if (comfy.uiState === "sleeping") {
+      hint = "ComfyUI is currently sleeping (not running)";
+    } else if (comfy.uiState === "needs_bridge") {
+      hint = "Install ComfyUI-Atelier-Bridge in ? → 05 ComfyUI";
+    }
+    subs.push({
+      id: "open-comfyui",
+      label: "ComfyUI",
+      hint,
+      disabled: !canSend,
+      icon: <Workflow size={15} />,
+      onSelect: async () => {
+        if (!canSend) return;
+        const res = await openWorkflowInComfyRequest(item, comfy.cfg);
+        if (res?.ok) {
+          curation?.showToast?.(
+            res.queued_for_open
+              ? "Opening ComfyUI & loading workflow…"
+              : "Opened workflow in a new ComfyUI tab"
+          );
+        } else {
+          curation?.showToast?.(res?.error || "Could not open workflow in ComfyUI");
+        }
+      },
+    });
+  }
+
   return subs;
 }
 
 /**
- * Menu 1 — Thumbnail Right-Click (6 primary bubbles + Open▸ sub-bubbles)
+ * Menu 1B — Music Track Right-Click (8-slot compass: Fav, Play, Playlist▸, Open▸, Purgatory/Rescue/Del, Pin Top, Note)
+ */
+export function buildMusicTileRadialItems({
+  item,
+  curation,
+  comfyOnline,
+  comfyState,
+  inPurgatoryView = false,
+  batchCount = 1,
+  isTrackPlaying = false,
+  onToggleTrackPlay,
+  onOpenNote,
+  playlists = [],
+  onPlayNext,
+  onAddToQueue,
+  onToggleTrackInPlaylist,
+  onCreatePlaylistWithTracks,
+  onOpenPlaylistStudio,
+  onOpenTrackStudio,
+  onSendToPurgatory,
+  onRescueFromPurgatory,
+  onBurnItem,
+}) {
+  const isFav = curation?.isFavorited?.(item);
+  const isPin = curation?.isPinned?.(item);
+  const isPurg = inPurgatoryView || curation?.isInPurgatory?.(item);
+  const hasNote = Boolean(curation?.getNote?.(item));
+  const favIcon = curation?.favIcon || "star";
+
+  const hasSunoLink = item?.audio_origin === "suno" || Boolean(resolveSunoBrowserUrl(item?.source_url));
+  const openOpts = ["Track Info", "Explorer"];
+  if (hasSunoLink) openOpts.push("Suno");
+  if (item?.has_workflow) openOpts.push("ComfyUI");
+
+  return [
+    {
+      id: "tile-fav",
+      slot: 0,
+      label: isFav ? "Unfav" : "Favorite",
+      hint: isFav ? "Remove track from Music Favorites" : "Add track to Music Favorites",
+      active: isFav,
+      icon: <FavMark favIcon={favIcon} filled={isFav} size={17} />,
+      onSelect: () => curation?.toggleFavorite?.(item),
+    },
+    {
+      id: "music-tile-play",
+      slot: 1,
+      label: isTrackPlaying ? "Pause" : "Play",
+      hint: isTrackPlaying ? "Pause this track" : "Play this track now",
+      active: isTrackPlaying,
+      icon: isTrackPlaying ? <Pause size={16} /> : <Play size={16} />,
+      onSelect: () => onToggleTrackPlay?.(item),
+    },
+    {
+      id: "music-tile-playlist",
+      slot: 2,
+      label: "Playlist",
+      hint: batchCount > 1 ? `Queue or add ${batchCount} tracks to playlist` : "Queue & Playlists",
+      icon: <ListMusic size={16} />,
+      children: [
+        {
+          id: "playlist-play-next",
+          label: "Play Next",
+          hint: batchCount > 1 ? `Move ${batchCount} tracks next in queue` : "Play right after current track",
+          icon: <SkipForward size={15} />,
+          onSelect: () => onPlayNext?.(item),
+        },
+        {
+          id: "playlist-add-queue",
+          label: "Add Queue",
+          hint: batchCount > 1 ? `Append ${batchCount} tracks to queue` : "Append track to end of queue",
+          icon: <ListPlus size={15} />,
+          onSelect: () => onAddToQueue?.(item),
+        },
+        {
+          id: "playlist-create-new",
+          label: "+ Playlist",
+          hint: batchCount > 1 ? `Create new playlist with ${batchCount} tracks` : "Create new playlist with this track",
+          icon: <Plus size={15} />,
+          onSelect: () => onCreatePlaylistWithTracks?.(item),
+        },
+        {
+          id: "playlist-browse-lists",
+          label: "My Lists",
+          disabled: !Array.isArray(playlists) || playlists.length === 0,
+          hint:
+            !Array.isArray(playlists) || playlists.length === 0
+              ? "No playlists yet — click + Playlist"
+              : `Browse ${playlists.length} playlist${playlists.length === 1 ? "" : "s"} (scroll wheel to spin)`,
+          carouselTitle: "Playlist",
+          icon: <ListMusic size={15} />,
+          carouselChildren: (Array.isArray(playlists) ? playlists : []).map((pl) => {
+            const inPl =
+              batchCount === 1 && Array.isArray(pl.track_ids) && pl.track_ids.includes(item.id);
+            const shortLabel = pl.name.length > 13 ? `${pl.name.slice(0, 12)}…` : pl.name;
+            return {
+              id: `playlist-target-${pl.id}`,
+              label: shortLabel,
+              hint: inPl
+                ? `Remove from "${pl.name}" • Shift = Play now`
+                : `Add to "${pl.name}" • Shift = Add & Play`,
+              active: inPl,
+              icon: inPl ? <Check size={14} /> : <ListMusic size={14} />,
+              shiftLabel: `▶ ${shortLabel}`,
+              shiftHint: inPl
+                ? `Shift: Play "${pl.name}" now!`
+                : `Shift: Add to "${pl.name}" & Play now!`,
+              shiftIcon: <Play size={14} />,
+              shiftActive: true,
+              onSelect: (ev) => onToggleTrackInPlaylist?.(pl, Boolean(ev?.shiftKey)),
+            };
+          }),
+        },
+        {
+          id: "playlist-open-studio",
+          label: "Open Lists",
+          hint: "Open Studio Player on Playlists tab",
+          icon: <Disc3 size={15} />,
+          onSelect: () => onOpenPlaylistStudio?.(),
+        },
+      ],
+    },
+    {
+      id: "tile-open",
+      slot: 3,
+      label: "Open",
+      hint: openOpts.join(", "),
+      icon: <ExternalLink size={16} />,
+      children: makeMusicOpenSubmenu(item, comfyState ?? comfyOnline, curation, onOpenTrackStudio),
+    },
+    ...(isPurg
+      ? [
+          {
+            id: "tile-burn",
+            slot: 4,
+            label: batchCount > 1 ? `Del ×${batchCount}` : "Delete",
+            hint:
+              batchCount > 1
+                ? `Permanently delete ${batchCount} selected tracks from disk (Hold Shift = instant)`
+                : "Permanently delete track from disk (Hold Shift = instant)",
+            shiftLabel: batchCount > 1 ? `Del ×${batchCount}!` : "Del Now!",
+            shiftDanger: true,
+            danger: true,
+            requiresConfirm: true,
+            confirmCaption:
+              batchCount > 1
+                ? `Click again to Delete ${batchCount} tracks • Shift = instant`
+                : "Click again to Delete track • Shift = instant",
+            icon: <Trash2 size={16} />,
+            onSelect: () => onBurnItem?.(item),
+          },
+          {
+            id: "tile-rescue",
+            slot: 5,
+            label: batchCount > 1 ? `Rescue ×${batchCount}` : "Rescue",
+            hint:
+              batchCount > 1
+                ? `Return ${batchCount} selected tracks to Music Vault`
+                : "Return track to Music Vault",
+            icon: <RotateCcw size={16} />,
+            onSelect: () => onRescueFromPurgatory?.(item),
+          },
+        ]
+      : [
+          {
+            id: "tile-purgatory",
+            slot: 4,
+            label: batchCount > 1 ? `Purg ×${batchCount}` : "Purgatory",
+            hint:
+              batchCount > 1
+                ? `Move ${batchCount} selected tracks to Purgatory (Hold Shift = Delete)`
+                : "Move track to Purgatory (Hold Shift = Delete)",
+            shiftLabel: batchCount > 1 ? `Del ×${batchCount}!` : "Del Now!",
+            shiftHint:
+              batchCount > 1
+                ? `Release to permanently Delete ${batchCount} tracks from disk!`
+                : "Release to permanently Delete track from disk!",
+            shiftIcon: <Trash2 size={16} />,
+            shiftDanger: true,
+            icon: <Flame size={16} />,
+            onSelect: (ev) => (ev?.shiftKey ? onBurnItem?.(item) : onSendToPurgatory?.(item)),
+          },
+        ]),
+    {
+      id: "tile-pin",
+      slot: 6,
+      label: isPin ? "Unpin" : "Pin Top",
+      hint: isPin
+        ? "Unpin track from top of folder"
+        : "Pin track to top of folders containing it regardless of sort",
+      active: isPin,
+      icon: isPin ? <PinOff size={16} /> : <Pin size={16} />,
+      onSelect: () => curation?.togglePin?.(item),
+    },
+    {
+      id: "tile-note",
+      slot: 7,
+      label: hasNote ? "Edit Note" : "Add Note",
+      hint: "Jot personal note on this track",
+      active: hasNote,
+      icon: <StickyNote size={16} />,
+      onSelect: () => onOpenNote?.(item),
+    },
+  ];
+}
+
+/**
+ * Menu 1 — Thumbnail Right-Click (8-slot compass + Open▸ sub-bubbles)
  */
 export function buildTileRadialItems({
   item,
@@ -414,6 +753,8 @@ export function buildTileRadialItems({
   onSendToPurgatory,
   onRescueFromPurgatory,
   onBurnItem,
+  onOpenWatermarkStudio,
+  onBatchWatermark,
 }) {
   const isFav = curation?.isFavorited?.(item);
   const isPin = curation?.isPinned?.(item);
@@ -422,9 +763,15 @@ export function buildTileRadialItems({
   const favIcon = curation?.favIcon || "star";
   const isVideo = item.media_type === "video";
 
+  const hasSunoLink = item?.audio_origin === "suno" || Boolean(resolveSunoBrowserUrl(item?.source_url));
+  const openOpts = ["Track Info", "Explorer"];
+  if (hasSunoLink) openOpts.push("Suno");
+  if (item?.has_workflow) openOpts.push("ComfyUI");
+
   return [
     {
       id: "tile-fav",
+      slot: 0,
       label: isFav ? "Unfav" : "Favorite",
       hint: isFav ? "Remove from Favorites (F)" : "Add to Favorites (F)",
       active: isFav,
@@ -433,16 +780,33 @@ export function buildTileRadialItems({
     },
     {
       id: "tile-copy-png",
+      slot: 1,
       label: "Clean PNG",
-      hint: isVideo ? "Images only" : "Copy 1:1 original PNG without metadata",
+      hint: isVideo
+        ? "Images only"
+        : "Copy 1:1 original PNG (no metadata) • Hold Shift = Mark PNG",
+      shiftLabel: batchCount > 1 && onBatchWatermark ? "Batch Mark" : "Mark PNG",
+      shiftHint: isVideo
+        ? "Images only"
+        : batchCount > 1 && onBatchWatermark
+        ? `Release to batch watermark ${batchCount} selected images into a 'watermark' subfolder`
+        : "Release to copy PNG stamped with active Watermark preset",
+      shiftIcon: <Sparkles size={16} />,
+      shiftActive: true,
       disabled: isVideo,
       icon: <Copy size={16} />,
-      onSelect: () => curation?.copyCleanImage?.(item),
+      onSelect: (ev) =>
+        ev?.shiftKey
+          ? batchCount > 1 && onBatchWatermark
+            ? onBatchWatermark()
+            : curation?.copyWatermarkedImage?.(item)
+          : curation?.copyCleanImage?.(item),
     },
     ...(onDuplicateItem
       ? [
           {
             id: "tile-duplicate",
+            slot: 2,
             label: batchCount > 1 ? `Dup ×${batchCount}` : "Duplicate",
             hint:
               batchCount > 1
@@ -455,28 +819,20 @@ export function buildTileRadialItems({
       : []),
     {
       id: "tile-open",
+      slot: 3,
       label: "Open",
       hint:
         resolveComfyInfo(comfyState ?? comfyOnline).enabled
           ? "Open in Explorer, Browser or ComfyUI"
           : "Open in Explorer or Browser",
       icon: <ExternalLink size={16} />,
-      children: makeOpenSubmenu(item, comfyState ?? comfyOnline, curation),
+      children: makeOpenSubmenu(item, comfyState ?? comfyOnline, curation, onOpenWatermarkStudio),
     },
     ...(isPurg
       ? [
           {
-            id: "tile-rescue",
-            label: batchCount > 1 ? `Rescue ×${batchCount}` : "Rescue",
-            hint:
-              batchCount > 1
-                ? `Return ${batchCount} selected prints safely to gallery`
-                : "Return print safely to gallery",
-            icon: <RotateCcw size={16} />,
-            onSelect: () => onRescueFromPurgatory?.(item),
-          },
-          {
             id: "tile-burn",
+            slot: 4,
             label: batchCount > 1 ? `Del ×${batchCount}` : "Delete",
             hint:
               batchCount > 1
@@ -496,10 +852,22 @@ export function buildTileRadialItems({
             icon: <Trash2 size={16} />,
             onSelect: () => onBurnItem?.(item),
           },
+          {
+            id: "tile-rescue",
+            slot: 5,
+            label: batchCount > 1 ? `Rescue ×${batchCount}` : "Rescue",
+            hint:
+              batchCount > 1
+                ? `Return ${batchCount} selected prints safely to gallery`
+                : "Return print safely to gallery",
+            icon: <RotateCcw size={16} />,
+            onSelect: () => onRescueFromPurgatory?.(item),
+          },
         ]
       : [
           {
             id: "tile-purgatory",
+            slot: 4,
             label: batchCount > 1 ? `Purg ×${batchCount}` : "Purgatory",
             hint:
               batchCount > 1
@@ -521,6 +889,7 @@ export function buildTileRadialItems({
       ? [
           {
             id: "tile-table-pile",
+            slot: 5,
             label: batchCount > 1 ? `Pile ×${batchCount}` : "Pile & Go",
             hint:
               queuedTableCount > 0
@@ -544,6 +913,7 @@ export function buildTileRadialItems({
       : []),
     {
       id: "tile-pin",
+      slot: 6,
       label: isPin ? "Unpin" : "Pin Top",
       hint: isPin ? "Unpin from top of list" : "Pin to top regardless of sort",
       active: isPin,
@@ -552,6 +922,7 @@ export function buildTileRadialItems({
     },
     {
       id: "tile-note",
+      slot: 7,
       label: hasNote ? "Edit Note" : "Add Note",
       hint: "Jot personal note on this render",
       active: hasNote,
@@ -562,12 +933,202 @@ export function buildTileRadialItems({
 }
 
 /**
- * Menu 2 — Empty Stage / Background Right-Click
+ * Menu 1C — Duplicate Finder Copy Card Right-Click (8-slot compass; 3:00 & 9:00 open)
+ */
+export function buildDuplicatesTileRadialItems({
+  item,
+  copyCount = 2,
+  isMusic = false,
+  isTrackPlaying = false,
+  curation,
+  comfyOnline,
+  comfyState,
+  onInspect,
+  onToggleTrackPlay,
+  onKeepOnlyThis,
+  onSendToPurgatory,
+  onBurnItem,
+  onOpenNote,
+  onOpenTrackStudio,
+}) {
+  const isFav = curation?.isFavorited?.(item);
+  const hasNote = Boolean(curation?.getNote?.(item));
+  const favIcon = curation?.favIcon || "star";
+  const othersCount = Math.max(1, copyCount - 1);
+
+  const hasSunoLink = item?.audio_origin === "suno" || Boolean(resolveSunoBrowserUrl(item?.source_url));
+  const openOpts = ["Track Info", "Explorer"];
+  if (hasSunoLink) openOpts.push("Suno");
+  if (item?.has_workflow) openOpts.push("ComfyUI");
+
+  return [
+    {
+      id: "tile-fav",
+      slot: 0,
+      label: isFav ? "Unfav" : "Favorite",
+      hint: isFav ? "Remove from Favorites (F)" : "Add to Favorites (F)",
+      active: isFav,
+      icon: <FavMark favIcon={favIcon} filled={isFav} size={17} />,
+      onSelect: () => curation?.toggleFavorite?.(item),
+    },
+    isMusic
+      ? {
+          id: "dup-play",
+          slot: 1,
+          label: isTrackPlaying ? "Pause" : "Play",
+          hint: isTrackPlaying ? "Pause this copy" : "Play this copy now",
+          active: isTrackPlaying,
+          icon: isTrackPlaying ? <Pause size={16} /> : <Play size={16} />,
+          onSelect: () => onToggleTrackPlay?.(item),
+        }
+      : {
+          id: "dup-inspect",
+          slot: 1,
+          label: "Inspect",
+          hint: "Open full-resolution Lightbox for this duplicate group",
+          icon: <ZoomIn size={16} />,
+          onSelect: () => onInspect?.(item),
+        },
+    {
+      id: "tile-open",
+      slot: 3,
+      label: "Open",
+      hint: isMusic
+        ? "Track Info, Explorer" + (item?.has_workflow ? " or ComfyUI" : "")
+        : resolveComfyInfo(comfyState ?? comfyOnline).enabled
+        ? "Open in Explorer, Browser or ComfyUI"
+        : "Open in Explorer or Browser",
+      icon: <ExternalLink size={16} />,
+      children: isMusic
+        ? makeMusicOpenSubmenu(item, comfyState ?? comfyOnline, curation, onOpenTrackStudio)
+        : makeOpenSubmenu(item, comfyState ?? comfyOnline, curation),
+    },
+    {
+      id: "dup-purgatory",
+      slot: 4,
+      label: "Purgatory",
+      hint: "Move this copy to Purgatory (Hold Shift = Delete)",
+      shiftLabel: "Del Now!",
+      shiftHint: "Release to permanently delete this copy (2-step confirm)",
+      shiftIcon: <Trash2 size={16} />,
+      shiftDanger: true,
+      icon: <Flame size={16} />,
+      onSelect: (ev) =>
+        ev?.shiftKey ? onBurnItem?.(item) : onSendToPurgatory?.(item),
+    },
+    {
+      id: "dup-keep-only",
+      slot: 5,
+      label: "Keep Only",
+      hint: `Keep this file & send the other ${othersCount} duplicate(s) to Purgatory (Hold Shift = Burn)`,
+      shiftLabel: "Keep · Burn!",
+      shiftHint: `Release to PERMANENTLY ERASE the other ${othersCount} duplicate(s) (2-step confirm)`,
+      shiftIcon: <Trash2 size={16} />,
+      shiftDanger: true,
+      icon: <ShieldCheck size={16} />,
+      onSelect: (ev) => onKeepOnlyThis?.(item, Boolean(ev?.shiftKey)),
+    },
+    {
+      id: "tile-note",
+      slot: 7,
+      label: hasNote ? "Edit Note" : "Add Note",
+      hint: "Jot personal note on this file",
+      active: hasNote,
+      icon: <StickyNote size={16} />,
+      onSelect: () => onOpenNote?.(item),
+    },
+  ];
+}
+
+/**
+ * Menu 2B — Duplicate Finder Empty Stage Right-Click (8-slot compass, cardinals 12/3/6/9 + 10:30)
+ */
+export function buildDuplicatesStageRadialItems({
+  activeTab = "visual",
+  sortBy = "wasted",
+  onChangeTab,
+  onChangeSort,
+  onToggleCustomize,
+  onRescan,
+  onExit,
+}) {
+  const isMusic = activeTab === "music";
+  return [
+    {
+      id: "dup-stage-customize",
+      slot: 0,
+      label: "Customize",
+      hint: "Open Duplicate Finder display & filename settings",
+      icon: <SlidersHorizontal size={16} />,
+      onSelect: () => onToggleCustomize?.(),
+    },
+    {
+      id: "dup-stage-tab",
+      slot: 2,
+      label: isMusic ? "Visual" : "Music",
+      hint: isMusic ? "Switch to Visual duplicates tab" : "Switch to Music duplicates tab",
+      icon: isMusic ? <Image size={16} /> : <Music2 size={16} />,
+      onSelect: () => onChangeTab?.(isMusic ? "visual" : "music"),
+    },
+    {
+      id: "dup-stage-sort",
+      slot: 4,
+      label: "Sort",
+      hint: "Change duplicate group sort order",
+      icon: <ArrowUpDown size={16} />,
+      children: [
+        {
+          id: "dup-sort-wasted",
+          label: "Wasted",
+          active: sortBy === "wasted",
+          icon: <Layers size={15} />,
+          onSelect: () => onChangeSort?.("wasted"),
+        },
+        {
+          id: "dup-sort-size",
+          label: "File Size",
+          active: sortBy === "size",
+          icon: <ArrowUpDown size={15} />,
+          onSelect: () => onChangeSort?.("size"),
+        },
+        {
+          id: "dup-sort-copies",
+          label: "Copies ×N",
+          active: sortBy === "copies",
+          icon: <Copy size={15} />,
+          onSelect: () => onChangeSort?.("copies"),
+        },
+      ],
+    },
+    {
+      id: "dup-stage-rescan",
+      slot: 6,
+      label: "Rescan",
+      hint: "Force fresh SHA-256 scan across all roots",
+      icon: <RefreshCw size={16} />,
+      onSelect: () => onRescan?.(),
+    },
+    {
+      id: "dup-stage-exit",
+      slot: 7,
+      label: "Exit",
+      hint: "Exit Duplicate Finder back to gallery (Esc)",
+      icon: <ArrowLeft size={16} />,
+      onSelect: () => onExit?.(),
+    },
+  ];
+}
+
+/**
+ * Menu 2 — Empty Stage / Background Right-Click (8-slot compass: Cardinals 12/3/6/9 + 10:30)
  */
 export function buildStageRadialItems({
   appMode,
   isPaused,
   showMetadata,
+  musicCfg,
+  audioPlaying = false,
+  hasCurrentTrack = false,
   sortBy,
   searchFavOnly,
   curation,
@@ -575,6 +1136,15 @@ export function buildStageRadialItems({
   onSwitchMode,
   onTogglePause,
   onToggleLabels,
+  onToggleAudioPlayback,
+  onNextAudioTrack,
+  playlists = [],
+  hasAudioTracks = false,
+  hasResumeTrack = false,
+  onPlayPlaylist,
+  onOpenBigPlayer,
+  onToggleCoverArt,
+  onChangeMusicLayout,
   onChangeSort,
   onReshuffle,
   onToggleSearchFav,
@@ -582,74 +1152,85 @@ export function buildStageRadialItems({
 }) {
   const favIcon = curation?.favIcon || "star";
   const isClassic = appMode === "classic";
+  const isMusic = appMode === "music";
 
-  return [
+  const modeChildren = [
     {
-      id: "stage-customize",
-      label: "Customize",
-      hint: "Open settings & FX drawer",
-      icon: <SlidersHorizontal size={16} />,
-      onSelect: onToggleCustomize,
+      id: "mode-classic",
+      label: "Classic",
+      active: appMode === "classic",
+      icon: <LayoutGrid size={15} />,
+      onSelect: () => onSwitchMode("classic"),
     },
     {
-      id: "stage-mode",
-      label: "Mode",
-      hint: "Switch gallery engine",
-      icon: <Layers size={16} />,
-      children: [
-        {
-          id: "mode-classic",
-          label: "Classic",
-          active: appMode === "classic",
-          icon: <LayoutGrid size={15} />,
-          onSelect: () => onSwitchMode("classic"),
-        },
-        {
-          id: "mode-conveyor",
-          label: "Conveyor",
-          active: appMode === "conveyor",
-          icon: <GitCommitHorizontal size={15} />,
-          onSelect: () => onSwitchMode("conveyor"),
-        },
-        {
-          id: "mode-slideshow",
-          label: "Slideshow",
-          active: appMode === "slideshow",
-          icon: <Presentation size={15} />,
-          onSelect: () => onSwitchMode("slideshow"),
-        },
-        {
-          id: "mode-wall",
-          label: "Wall",
-          active: appMode === "wall",
-          icon: <Layers size={15} />,
-          onSelect: () => onSwitchMode("wall"),
-        },
-      ],
+      id: "mode-conveyor",
+      label: "Conveyor",
+      active: appMode === "conveyor",
+      icon: <GitCommitHorizontal size={15} />,
+      onSelect: () => onSwitchMode("conveyor"),
     },
-    isClassic
-      ? {
-          id: "stage-labels",
-          label: "Labels",
-          hint: showMetadata ? "Hide card badges & metadata" : "Show card badges & metadata",
-          active: showMetadata,
-          icon: <Tag size={16} />,
-          onSelect: onToggleLabels,
-        }
-      : {
-          id: "stage-pause",
-          label: isPaused ? "Play" : "Pause",
-          hint: isPaused ? "Resume motion" : "Pause motion",
-          active: isPaused,
-          icon: isPaused ? <Play size={16} /> : <Pause size={16} />,
-          onSelect: onTogglePause,
-        },
     {
-      id: "stage-sort",
-      label: "Sort",
-      hint: "Shuffle or change sort order",
-      icon: <ArrowUpDown size={16} />,
-      children: [
+      id: "mode-slideshow",
+      label: "Slideshow",
+      active: appMode === "slideshow",
+      icon: <Presentation size={15} />,
+      onSelect: () => onSwitchMode("slideshow"),
+    },
+    {
+      id: "mode-wall",
+      label: "Wall",
+      active: appMode === "wall",
+      icon: <Layers size={15} />,
+      onSelect: () => onSwitchMode("wall"),
+    },
+    {
+      id: "mode-music",
+      label: "Music",
+      active: appMode === "music",
+      icon: <Music2 size={15} />,
+      onSelect: () => onSwitchMode("music"),
+    },
+  ];
+
+  const sortChildren = isMusic
+    ? [
+        {
+          id: "sort-newest",
+          label: "Newest",
+          active: sortBy === "newest" || !sortBy,
+          icon: <Clock size={15} />,
+          onSelect: () => onChangeSort("newest"),
+        },
+        {
+          id: "sort-oldest",
+          label: "Oldest",
+          active: sortBy === "oldest",
+          icon: <Clock size={15} />,
+          onSelect: () => onChangeSort("oldest"),
+        },
+        {
+          id: "sort-az",
+          label: "Title A–Z",
+          active: sortBy === "az" || sortBy === "name",
+          icon: <FileText size={15} />,
+          onSelect: () => onChangeSort("az"),
+        },
+        {
+          id: "sort-za",
+          label: "Title Z–A",
+          active: sortBy === "za",
+          icon: <FileText size={15} />,
+          onSelect: () => onChangeSort("za"),
+        },
+        {
+          id: "sort-duration",
+          label: "Longest",
+          active: sortBy === "duration",
+          icon: <Music2 size={15} />,
+          onSelect: () => onChangeSort("duration"),
+        },
+      ]
+    : [
         {
           id: "sort-shuffle",
           label: "Shuffle",
@@ -681,10 +1262,239 @@ export function buildStageRadialItems({
           icon: <FileText size={15} />,
           onSelect: () => onChangeSort("name"),
         },
-      ],
+      ];
+
+  const playerSubmenuChildren = [
+    {
+      id: "stage-player-toggle",
+      label: audioPlaying ? "Pause" : "Play",
+      hint: audioPlaying
+        ? "Pause current track"
+        : hasCurrentTrack
+        ? "Resume active track"
+        : hasResumeTrack
+        ? "Resume where you stopped last session"
+        : "Start playing Music Vault",
+      active: audioPlaying,
+      icon: audioPlaying ? <Pause size={15} /> : <Play size={15} />,
+      onSelect: () => onToggleAudioPlayback?.(),
+    },
+    {
+      id: "stage-player-next",
+      label: "Next",
+      hint: "Skip to next track in queue",
+      disabled: !hasCurrentTrack,
+      icon: <SkipForward size={15} />,
+      onSelect: () => onNextAudioTrack?.(),
+    },
+    {
+      id: "stage-player-playlists",
+      label: "Playlists",
+      disabled: !Array.isArray(playlists) || playlists.length === 0,
+      hint:
+        !Array.isArray(playlists) || playlists.length === 0
+          ? "No playlists yet — create one in Music Vault"
+          : `Spin ${playlists.length} playlist${playlists.length === 1 ? "" : "s"} (Click: Play · Shift: +Queue)`,
+      carouselTitle: "Player",
+      icon: <ListMusic size={15} />,
+      carouselChildren: (Array.isArray(playlists) ? playlists : []).map((pl) => {
+        const shortLabel = pl.name.length > 13 ? `${pl.name.slice(0, 12)}…` : pl.name;
+        const count = Array.isArray(pl.track_ids) ? pl.track_ids.length : 0;
+        return {
+          id: `stage-pl-${pl.id}`,
+          label: shortLabel,
+          hint: `Play "${pl.name}" (${count} track${count === 1 ? "" : "s"}) • Shift = +Queue`,
+          icon: <Play size={14} />,
+          shiftLabel: `+ ${shortLabel}`,
+          shiftHint: `Shift: Append "${pl.name}" to Queue`,
+          shiftIcon: <ListPlus size={14} />,
+          shiftActive: true,
+          onSelect: (ev) => onPlayPlaylist?.(pl, Boolean(ev?.shiftKey)),
+        };
+      }),
+    },
+    {
+      id: "stage-player-deck",
+      label: "Deck",
+      hint: "Open Studio Player • Hold Shift = Playlists tab",
+      icon: <Disc3 size={15} />,
+      shiftLabel: "Open Lists",
+      shiftHint: "Open Studio Player directly on Playlists tab",
+      shiftIcon: <ListMusic size={15} />,
+      shiftActive: true,
+      onSelect: (ev) => onOpenBigPlayer?.(Boolean(ev?.shiftKey)),
+    },
+  ];
+
+  if (isMusic) {
+    const showCovers = musicCfg?.showCoverArt !== false;
+    const cardStyle = musicCfg?.cardStyle || "record_2_3";
+    return [
+      {
+        id: "stage-customize",
+        slot: 0,
+        label: "Customize",
+        hint: "Open Music layout & card settings",
+        icon: <SlidersHorizontal size={16} />,
+        onSelect: onToggleCustomize,
+      },
+      {
+        id: "stage-mode",
+        slot: 1,
+        label: "Mode",
+        hint: "Switch gallery or Music mode",
+        icon: <Layers size={16} />,
+        children: modeChildren,
+      },
+      {
+        id: "stage-player",
+        slot: 2,
+        label: "Player",
+        hint: audioPlaying
+          ? "Music Player (Playing) · Play/Pause, Next, Playlists, Deck"
+          : "Music Player · Resume, Playlists & Studio Deck",
+        active: audioPlaying,
+        icon: audioPlaying ? <Pause size={16} /> : <Play size={16} />,
+        children: playerSubmenuChildren,
+      },
+      {
+        id: "stage-covers",
+        slot: 3,
+        label: showCovers ? "Covers" : "Vinyl",
+        hint: showCovers
+          ? "Show HammelArt Vinyl discs instead of cover art"
+          : "Show embedded song cover art",
+        active: showCovers,
+        icon: <Disc3 size={16} />,
+        onSelect: onToggleCoverArt,
+      },
+      {
+        id: "stage-sort",
+        slot: 4,
+        label: "Sort",
+        hint: "Change track sort order",
+        icon: <ArrowUpDown size={16} />,
+        children: sortChildren,
+      },
+      {
+        id: "stage-music-layout",
+        slot: 5,
+        label: "Layout",
+        hint: "Switch 2:3 Record, 1:1 Sleeve, Pure Cover or Detail List",
+        icon: <LayoutGrid size={16} />,
+        children: [
+          {
+            id: "ml-record",
+            label: "2:3 Card",
+            active: cardStyle === "record_2_3",
+            icon: <Square size={15} />,
+            onSelect: () => onChangeMusicLayout?.("record_2_3"),
+          },
+          {
+            id: "ml-sleeve",
+            label: "1:1 Sleeve",
+            active: cardStyle === "sleeve_1_1",
+            icon: <LayoutGrid size={15} />,
+            onSelect: () => onChangeMusicLayout?.("sleeve_1_1"),
+          },
+          {
+            id: "ml-pure",
+            label: "Pure Art",
+            active: cardStyle === "pure_cover",
+            icon: <Image size={15} />,
+            onSelect: () => onChangeMusicLayout?.("pure_cover"),
+          },
+          {
+            id: "ml-detail",
+            label: "Detail List",
+            active: cardStyle === "detail_list",
+            icon: <List size={15} />,
+            onSelect: () => onChangeMusicLayout?.("detail_list"),
+          },
+        ],
+      },
+      {
+        id: "stage-fav",
+        slot: 6,
+        label: "Favorites",
+        hint: searchFavOnly ? "Show all tracks" : "Filter view to Music Favorites",
+        active: searchFavOnly,
+        icon: <FavMark favIcon={favIcon} filled={searchFavOnly} size={17} />,
+        onSelect: onToggleSearchFav,
+      },
+      {
+        id: "stage-tree",
+        slot: 7,
+        label: "Folders",
+        hint: "Open Master Folder Tree & Combos",
+        icon: <FolderTree size={16} />,
+        onSelect: onOpenFolderTree,
+      },
+    ];
+  }
+
+  return [
+    {
+      id: "stage-customize",
+      slot: 0,
+      label: "Customize",
+      hint: "Open settings & FX drawer",
+      icon: <SlidersHorizontal size={16} />,
+      onSelect: onToggleCustomize,
+    },
+    {
+      id: "stage-mode",
+      slot: 1,
+      label: "Mode",
+      hint: "Switch gallery engine",
+      icon: <Layers size={16} />,
+      children: modeChildren,
+    },
+    ...(hasAudioTracks || hasCurrentTrack
+      ? [
+          {
+            id: "stage-player",
+            slot: 2,
+            label: "Player",
+            hint: audioPlaying
+              ? "Music Player (Playing) · Play/Pause, Next, Playlists, Deck"
+              : "Music Player · Resume, Playlists & Studio Deck",
+            active: audioPlaying,
+            icon: audioPlaying ? <Pause size={16} /> : <Music2 size={16} />,
+            children: playerSubmenuChildren,
+          },
+        ]
+      : []),
+    isClassic
+      ? {
+          id: "stage-labels",
+          slot: 3,
+          label: "Labels",
+          hint: showMetadata ? "Hide card badges & metadata" : "Show card badges & metadata",
+          active: showMetadata,
+          icon: <Tag size={16} />,
+          onSelect: onToggleLabels,
+        }
+      : {
+          id: "stage-pause",
+          slot: 3,
+          label: isPaused ? "Play" : "Pause",
+          hint: isPaused ? "Resume motion" : "Pause motion",
+          active: isPaused,
+          icon: isPaused ? <Play size={16} /> : <Pause size={16} />,
+          onSelect: onTogglePause,
+        },
+    {
+      id: "stage-sort",
+      slot: 4,
+      label: "Sort",
+      hint: "Shuffle or change sort order",
+      icon: <ArrowUpDown size={16} />,
+      children: sortChildren,
     },
     {
       id: "stage-fav",
+      slot: 6,
       label: "Favorites",
       hint: searchFavOnly ? "Show all renders" : "Filter active view to Favorites",
       active: searchFavOnly,
@@ -693,6 +1503,7 @@ export function buildStageRadialItems({
     },
     {
       id: "stage-tree",
+      slot: 7,
       label: "Folders",
       hint: "Open Master Folder Tree & Combos",
       icon: <FolderTree size={16} />,
@@ -702,7 +1513,7 @@ export function buildStageRadialItems({
 }
 
 /**
- * Menu 3 — Lightbox Right-Click (Detailed viewer + curation actions)
+ * Menu 3 — Lightbox Right-Click (8-slot compass: Detailed viewer + curation actions)
  */
 export function buildLightboxRadialItems({
   item,
@@ -711,6 +1522,7 @@ export function buildLightboxRadialItems({
   comfyState,
   isZoomed,
   pureView,
+  batchCount = 1,
   onResetFit,
   onZoom1to1,
   onToggleInspector,
@@ -718,6 +1530,8 @@ export function buildLightboxRadialItems({
   onSendToPurgatory,
   onRescueFromPurgatory,
   onBurnItem,
+  onOpenWatermarkStudio,
+  onBatchWatermark,
 }) {
   const isFav = curation?.isFavorited?.(item);
   const isPin = curation?.isPinned?.(item);
@@ -770,6 +1584,7 @@ export function buildLightboxRadialItems({
   return [
     {
       id: "lb-fav",
+      slot: 0,
       label: isFav ? "Unfav" : "Favorite",
       hint: "Toggle Favorite (F)",
       active: isFav,
@@ -778,14 +1593,29 @@ export function buildLightboxRadialItems({
     },
     {
       id: "lb-clean-png",
+      slot: 1,
       label: "Clean PNG",
-      hint: isVideo ? "Images only" : "Copy 1:1 PNG (no metadata)",
+      hint: isVideo ? "Images only" : "Copy 1:1 PNG (no metadata) • Hold Shift = Mark PNG",
+      shiftLabel: batchCount > 1 && onBatchWatermark ? "Batch Mark" : "Mark PNG",
+      shiftHint: isVideo
+        ? "Images only"
+        : batchCount > 1 && onBatchWatermark
+        ? `Release to batch watermark ${batchCount} selected images into a 'watermark' subfolder`
+        : "Release to copy PNG stamped with active Watermark preset",
+      shiftIcon: <Sparkles size={16} />,
+      shiftActive: true,
       disabled: isVideo,
       icon: <Copy size={16} />,
-      onSelect: () => curation?.copyCleanImage?.(item),
+      onSelect: (ev) =>
+        ev?.shiftKey
+          ? batchCount > 1 && onBatchWatermark
+            ? onBatchWatermark()
+            : curation?.copyWatermarkedImage?.(item)
+          : curation?.copyCleanImage?.(item),
     },
     {
       id: "lb-copy-meta",
+      slot: 2,
       label: "Copy Info",
       hint: copySubs.length ? "Prompt, Seed or Model" : "No metadata on file",
       disabled: copySubs.length === 0,
@@ -794,25 +1624,20 @@ export function buildLightboxRadialItems({
     },
     {
       id: "lb-open",
+      slot: 3,
       label: "Open",
       hint:
         resolveComfyInfo(comfyState ?? comfyOnline).enabled
           ? "Explorer, Browser or ComfyUI"
           : "Explorer or Browser",
       icon: <ExternalLink size={16} />,
-      children: makeOpenSubmenu(item, comfyState ?? comfyOnline, curation),
+      children: makeOpenSubmenu(item, comfyState ?? comfyOnline, curation, onOpenWatermarkStudio),
     },
     ...(isPurg
       ? [
           {
-            id: "lb-rescue",
-            label: "Rescue",
-            hint: "Return print safely to gallery",
-            icon: <RotateCcw size={16} />,
-            onSelect: () => onRescueFromPurgatory?.(item),
-          },
-          {
             id: "lb-burn",
+            slot: 4,
             label: "Delete",
             hint: "Permanently delete file from disk (Hold Shift = instant)",
             shiftLabel: "Del Now!",
@@ -823,10 +1648,19 @@ export function buildLightboxRadialItems({
             icon: <Trash2 size={16} />,
             onSelect: () => onBurnItem?.(item),
           },
+          {
+            id: "lb-rescue",
+            slot: 5,
+            label: "Rescue",
+            hint: "Return print safely to gallery",
+            icon: <RotateCcw size={16} />,
+            onSelect: () => onRescueFromPurgatory?.(item),
+          },
         ]
       : [
           {
             id: "lb-purgatory",
+            slot: 4,
             label: "Purgatory",
             hint: "Move to Purgatory (Hold Shift = Delete)",
             shiftLabel: "Del Now!",
@@ -840,6 +1674,7 @@ export function buildLightboxRadialItems({
         ]),
     {
       id: "lb-pin",
+      slot: 6,
       label: isPin ? "Unpin" : "Pin Top",
       hint: isPin ? "Unpin from top" : "Pin to top of gallery",
       active: isPin,
@@ -848,6 +1683,7 @@ export function buildLightboxRadialItems({
     },
     {
       id: "lb-view",
+      slot: 7,
       label: "View",
       hint: "Notes, 1:1 Zoom or Pure View",
       icon: <SlidersHorizontal size={16} />,

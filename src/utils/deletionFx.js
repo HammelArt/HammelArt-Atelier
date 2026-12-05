@@ -53,10 +53,11 @@ export function captureTileFxTarget(key, explicitEl = null) {
 
   let el = explicitEl;
   if (!el && key) {
-    const nodes = document.querySelectorAll(".cb-tile-fx[data-lb-key]");
+    const nodes = document.querySelectorAll(".cb-tile-fx[data-lb-key], [data-item-key]");
     for (let i = 0; i < nodes.length; i++) {
       const node = nodes[i];
-      if (node.getAttribute("data-lb-key") !== key) continue;
+      const nk = node.getAttribute("data-lb-key") ?? node.getAttribute("data-item-key");
+      if (nk !== key) continue;
       const r = node.getBoundingClientRect();
       if (r.width > 12 && r.height > 12 && r.right > 0 && r.left < vw && r.bottom > 0 && r.top < vh) {
         el = node;
@@ -76,6 +77,9 @@ export function captureTileFxTarget(key, explicitEl = null) {
   } catch {}
 
   const imgEl = findCardMediaElement(el);
+  const isAudio = Boolean(
+    el.classList?.contains("hm-music-card") || el.classList?.contains("hm-music-detail-row")
+  );
   return {
     key,
     x: rect.left,
@@ -86,6 +90,7 @@ export function captureTileFxTarget(key, explicitEl = null) {
     cy: rect.top + rect.height * 0.5,
     radius: Math.min(radius, Math.min(rect.width, rect.height) * 0.5),
     imgEl,
+    isAudio,
   };
 }
 

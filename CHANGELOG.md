@@ -2,6 +2,19 @@
 
 All notable changes to **HammelArt Atelier** are documented in this file.
 
+## [v0.9.7-beta] - 2026-12-05 — Music Vault, Big Player Studio, VisualFX & Watermark Studio
+### Added
+- **Unified Music Vault (`Music` Mode, `backend/audio_indexer.py`, `MusicEngine.jsx`):** Dedicated audio library for `music` and `hybrid` roots with ID3/Vorbis/MP4/RIFF tag, cover art, and waveform-peak indexing, 4 card styles (`Record 2:3`, `Sleeve 1:1`, `Pure Cover`, `Detail List`), `Ctrl + Wheel` density scaling, folder filtering, and audio-aware search & Detailed Filters.
+- **Atelier Big Player, Mini Bar & Floating Sideplayer (`BigAudioPlayerModal.jsx`, `MiniAudioPlayerBar.jsx`):** Multi-mode Monitor (`Cover`, `Vinyl`, synced `Lyrics` LRC/USLT auto-scroll, and 48-band live `Spectrum` + Kick/Bass/Mid/High meters), 72-bar interactive waveform scrubber, drag-reorderable **Queue & Playlist Studio** (`userdata/audio_playlists.json`), and docked/floating Sideplayer.
+- **Studio DSP Cockpit & Web Audio Graph (`StudioDspRack.jsx`, `audioPlayer.js`):** Real-time dual-deck crossfade (`0s–12s`), 5-band parametric EQ + presets, Stereo Balance, Mono fold-down, Soft Master Limiter, Speed (`0.5×–2.0×`) + Pitch Lock, and Sleep Timer (`End of Track` / `15m` / `30m` / `60m`).
+- **Rhythm Brain & 7-Slot VisualFX Engine (`rhythmBrain.js`, `VisualFxPatchPanel.jsx`, `vfxBackdropRenderer.js`):** Volume-independent Dual-Analyser AGC (`Kick`, `Bass`, `Mid`, `High`, `Energy`) with 4 Quick Presets (`Eco Crisp` default, `Stage Glow`, `Kinetic Club`, `Full Studio`), `Transient Feel` (`Raw | Velvet` + Smoothing slider), Global vs Per-Mode Custom overrides, OKLab Theme Color Rotation, Crest/Wave/Spectrum stage & drawer canvases (`crest_scatter`, `crest_stack`, etc.), and an optional live FPS monitor pill + `userdata/vfx_perf_log.json`.
+- **Track Studio Tag & Cover Editor (`TrackStudioModal.jsx`, `CoverCropStage.jsx`):** Edit Title, Artist, Album, BPM, Key, Genre, Style Prompt, Lyrics, and embedded Cover Art (`Use as Cover`, interactive 1:1 cropper, extract cover to folder), Suno song metadata/lyrics import (`Overwrite All` / `Fill Empty` / `Cover Only`), and `Keep File Date` enabled by default.
+- **Watermark Studio (`WatermarkStudioModal.jsx`, `backend/watermark.py`):** Nondestructive text, logo, and PNG-stamp watermarking with live preview and `Batch Apply`.
+- **Duplicate Finder (`DuplicatesView.jsx`) & Boolean Search (`presets.js`):** Scan exact/near duplicates with safe Purgatory cleanup, plus `AND` (space/comma), `OR` (`|` / `OR`), `"exact phrases"`, and `-exclusions` across Image & Music libraries.
+
+### Improved & Fixed
+- **240 Hz Compositing & Browser Fullscreen Parity:** Eliminated CSS `:has()` tree-recalc bottlenecks and isolated live meter updates with strict layout containment + in-place text node writes (`~220–240 FPS` in Big Player Spectrum + Studio Rack + full Queue); promoted `.cb-stage-frame` in Browser `useStageFullscreen` so stage crest/backdrop visuals stay visible in Chrome/Edge fullscreen; synced VisualFX, Audio DSP, Track Studio, and Sidebar/Duplicate preferences to `userdata/ui_session.json`.
+
 ## [v0.9.6-beta.1] - 2026-11-25 — Live ComfyUI Status Toast & Clearer Install Feedback
 ### Improved
 - **Fading ComfyUI Status Toast (`App.jsx`):** Added a clean, non-blocking fading HUD pill directly beneath the top-right `ComfyUI` pill whenever ComfyUI connects (`ComfyUI Connected`), closes (`ComfyUI Disconnected (Sleeping)`), or disconnects (`ComfyUI Disconnected`).

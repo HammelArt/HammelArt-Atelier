@@ -14,6 +14,7 @@ from ctypes import wintypes
 import json
 import os
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -28,7 +29,10 @@ if LAB_ROOT not in sys.path:
 
 from fx_server import create_app, SESSION_STATE_PATH, USERDATA_DIR  # noqa: E402
 
+APP_USER_MODEL_ID = "HammelArt.Atelier.Desktop"
 ICON_PATH = os.path.join(LAB_ROOT, "assets", "hammelart_gallery.ico")
+SOURCE_ICON_PNG = os.path.join(LAB_ROOT, "assets", "hammelart_icon.png")
+THEME_ICON_DIR = os.path.join(USERDATA_DIR, "cache", "icons")
 
 _LEGACY_PROFILE_DIR = os.path.join(LAB_ROOT, ".webview_profile")
 PROFILE_DIR = os.path.join(USERDATA_DIR, "webview_profile")
@@ -165,6 +169,8 @@ def _write_window_state(payload: dict) -> None:
 
 _ACCENT_RGB: dict[str, tuple[int, int, int]] = {
     "cyber_violet": (168, 85, 247),
+    "codex_pink": (236, 72, 153),
+    "crimson_red": (217, 22, 40),
     "darkroom_emerald": (16, 185, 129),
     "midnight_cyan": (56, 189, 248),
     "solar_amber": (245, 158, 11),
@@ -258,8 +264,30 @@ def _ensure_win32_prototypes() -> None:
         user32.ShowWindow.restype = wintypes.BOOL
         user32.IsIconic.argtypes = [wintypes.HWND]
         user32.IsIconic.restype = wintypes.BOOL
+        user32.IsWindow.argtypes = [wintypes.HWND]
+        user32.IsWindow.restype = wintypes.BOOL
+        user32.GetForegroundWindow.argtypes = []
+        user32.GetForegroundWindow.restype = wintypes.HWND
+        user32.BringWindowToTop.argtypes = [wintypes.HWND]
+        user32.BringWindowToTop.restype = wintypes.BOOL
         user32.SetForegroundWindow.argtypes = [wintypes.HWND]
         user32.SetForegroundWindow.restype = wintypes.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+        user32.AttachThreadInput.restype = wintypes.BOOL
+        user32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        user32.SetWindowPos.restype = wintypes.BOOL
+        ctypes.windll.kernel32.GetCurrentThreadId.argtypes = []
+        ctypes.windll.kernel32.GetCurrentThreadId.restype = wintypes.DWORD
         user32.MessageBoxW.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.UINT]
         user32.MessageBoxW.restype = ctypes.c_int
         dwmapi.DwmSetWindowAttribute.argtypes = [
@@ -320,6 +348,7 @@ def _apply_win32_chrome(
     apply_icon: bool = True,
     is_fullscreen: bool = False,
     hwnd: int = 0,
+    rgb_override: tuple[int, int, int] | None = None,
 ) -> None:
     """Applies accent-matched Windows 11 titlebar, border glow & crisp .ico icon."""
     if sys.platform != "win32":
@@ -337,12 +366,19 @@ def _apply_win32_chrome(
             stage_mode = stage_mode or saved_stage
             accent_id = accent_id or saved_accent
 
-        rgb = _ACCENT_RGB.get(accent_id or "cyber_violet", _ACCENT_RGB["cyber_violet"])
+        if (
+            isinstance(rgb_override, (tuple, list))
+            and len(rgb_override) == 3
+        ):
+            rgb = tuple(max(0, min(255, int(c))) for c in rgb_override)
+        else:
+            rgb = _ACCENT_RGB.get(accent_id or "cyber_violet", _ACCENT_RGB["cyber_violet"])
         is_light = stage_mode == "light"
 
-        dark = ctypes.c_int(1 if is_fullscreen else (0 if is_light else 1))
-        # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
-        dwmapi.DwmSetWindowAttribute(target_hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
+        if rgb_override is None:
+            dark = ctypes.c_int(1 if is_fullscreen else (0 if is_light else 1))
+            # DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+            dwmapi.DwmSetWindowAttribute(target_hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
 
         if is_fullscreen:
             # Strip Windows 11 border completely in fullscreen (DWMWA_COLOR_NONE = 0xFFFFFFFE)
@@ -363,19 +399,109 @@ def _apply_win32_chrome(
             dwmapi.DwmSetWindowAttribute(target_hwnd, 34, ctypes.byref(c_brd), ctypes.sizeof(c_brd))
             dwmapi.DwmSetWindowAttribute(target_hwnd, 36, ctypes.byref(c_txt), ctypes.sizeof(c_txt))
 
-        if apply_icon and os.path.isfile(ICON_PATH):
-            IMAGE_ICON = 1
-            LR_LOADFROMFILE = 0x0010
-            WM_SETICON = 0x0080
-            hicon_sm = user32.LoadImageW(None, ICON_PATH, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
-            hicon_lg = user32.LoadImageW(None, ICON_PATH, IMAGE_ICON, 256, 256, LR_LOADFROMFILE)
-            if hicon_sm:
-                user32.SendMessageW(target_hwnd, WM_SETICON, 0, int(hicon_sm))
-            if hicon_lg:
-                user32.SendMessageW(target_hwnd, WM_SETICON, 1, int(hicon_lg))
-            _apply_win32_taskbar_relaunch(target_hwnd)
+        if apply_icon and rgb_override is None:
+            resolved_accent = accent_id if accent_id in _ACCENT_RGB else "cyber_violet"
+            ico_path = _ensure_accent_ico(resolved_accent)
+            if os.path.isfile(ico_path):
+                IMAGE_ICON = 1
+                LR_LOADFROMFILE = 0x0010
+                WM_SETICON = 0x0080
+                cached = _HICON_CACHE.get(ico_path)
+                if not cached:
+                    hicon_sm = int(user32.LoadImageW(None, ico_path, IMAGE_ICON, 16, 16, LR_LOADFROMFILE) or 0)
+                    hicon_lg = int(user32.LoadImageW(None, ico_path, IMAGE_ICON, 256, 256, LR_LOADFROMFILE) or 0)
+                    if hicon_sm or hicon_lg:
+                        _HICON_CACHE[ico_path] = (hicon_sm, hicon_lg)
+                    cached = (hicon_sm, hicon_lg)
+                hicon_sm, hicon_lg = cached
+                if hicon_sm:
+                    user32.SendMessageW(target_hwnd, WM_SETICON, 0, int(hicon_sm))
+                if hicon_lg:
+                    user32.SendMessageW(target_hwnd, WM_SETICON, 1, int(hicon_lg))
+                _apply_win32_taskbar_relaunch(target_hwnd, ico_path)
+                _sync_shortcuts_async(ico_path)
     except Exception:
         pass
+
+
+_HICON_CACHE: dict[str, tuple[int, int]] = {}
+_SHORTCUT_SYNC_LOCK = threading.Lock()
+_LAST_SHORTCUT_ICO = ""
+
+
+def _ensure_accent_ico(accent_id: str) -> str:
+    """
+    Generates and caches a crisp theme-tinted multi-size .ico file matching the
+    chosen static base accent color (falls back to ICON_PATH if PIL is missing).
+    """
+    safe_id = accent_id if accent_id in _ACCENT_RGB else "cyber_violet"
+    if not os.path.isfile(SOURCE_ICON_PNG):
+        return ICON_PATH
+
+    out_path = os.path.join(THEME_ICON_DIR, f"hammelart_{safe_id}_v1.ico")
+    try:
+        src_mtime = os.path.getmtime(SOURCE_ICON_PNG)
+        if os.path.isfile(out_path) and os.path.getsize(out_path) > 1024 and os.path.getmtime(out_path) >= src_mtime:
+            return out_path
+    except OSError:
+        pass
+
+    try:
+        from PIL import Image  # type: ignore
+    except Exception:
+        return ICON_PATH
+
+    tr, tg, tb = _ACCENT_RGB[safe_id]
+    is_stealth = safe_id == "stealth_obsidian"
+    try:
+        os.makedirs(THEME_ICON_DIR, exist_ok=True)
+        with Image.open(SOURCE_ICON_PNG) as src:
+            rgba = src.convert("RGBA")
+            w, h = rgba.size
+            raw = bytearray(rgba.tobytes())
+            for i in range(0, len(raw), 4):
+                a = raw[i + 3]
+                if a == 0:
+                    continue
+                r, g, b = raw[i], raw[i + 1], raw[i + 2]
+                mx = r if r >= g and r >= b else (g if g >= b else b)
+                mn = r if r <= g and r <= b else (g if g <= b else b)
+                mx_f = mx / 255.0
+                if mx_f < 0.16:
+                    # Preserve deep obsidian dark badge while lending a subtle theme undertone
+                    t_dark = 0.06 if is_stealth else 0.11
+                    raw[i] = int(9 * (1.0 - t_dark) + tr * t_dark)
+                    raw[i + 1] = int(9 * (1.0 - t_dark) + tg * t_dark)
+                    raw[i + 2] = int(14 * (1.0 - t_dark) + tb * t_dark)
+                else:
+                    sat = (mx - mn) / float(mx) if mx > 0 else 0.0
+                    # Target accent tinted at proportional luminance; keep bright neutral glints crisp
+                    gain = min(1.18, 0.20 + 0.98 * mx_f)
+                    ar = min(255, int(round(tr * gain)))
+                    ag = min(255, int(round(tg * gain)))
+                    ab = min(255, int(round(tb * gain)))
+                    if sat < 0.16 and mx_f > 0.62:
+                        hl = min(255, int(round(mx * 0.98)))
+                        mix = 0.24 if is_stealth else 0.34
+                        raw[i] = int(round(hl * (1.0 - mix) + ar * mix))
+                        raw[i + 1] = int(round(hl * (1.0 - mix) + ag * mix))
+                        raw[i + 2] = int(round(hl * (1.0 - mix) + ab * mix))
+                    else:
+                        raw[i] = ar
+                        raw[i + 1] = ag
+                        raw[i + 2] = ab
+
+            tinted = Image.frombytes("RGBA", (w, h), bytes(raw))
+            tmp_path = f"{out_path}.{os.getpid()}_{threading.get_ident()}.tmp.ico"
+            tinted.save(
+                tmp_path,
+                format="ICO",
+                sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+            )
+            os.replace(tmp_path, out_path)
+            return out_path
+    except Exception:
+        return ICON_PATH
 
 
 class _COMGUID(ctypes.Structure):
@@ -411,7 +537,154 @@ class _PROPVARIANT(ctypes.Structure):
     ]
 
 
-def _apply_win32_taskbar_relaunch(hwnd: int) -> bool:
+def _update_shortcut_lnk(lnk_path: str, ico_path: str) -> bool:
+    """
+    Uses pure Win32 COM (IShellLinkW + IPersistFile + IPropertyStore) to set
+    IconLocation and unified AppUserModel.ID on a HammelArt Atelier .lnk shortcut.
+    """
+    if sys.platform != "win32" or not os.path.isfile(lnk_path) or not os.path.isfile(ico_path):
+        return False
+    ole32 = ctypes.windll.ole32
+    did_com = False
+    sl = ctypes.c_void_p()
+    pf = ctypes.c_void_p()
+    ps = ctypes.c_void_p()
+    try:
+        hr_com = ole32.CoInitializeEx(None, 2)  # COINIT_APARTMENTTHREADED
+        did_com = hr_com in (0, 1)
+
+        clsid_sl = _COMGUID.from_str("{00021401-0000-0000-C000-000000000046}")
+        iid_sl = _COMGUID.from_str("{000214F9-0000-0000-C000-000000000046}")
+        iid_pf = _COMGUID.from_str("{0000010b-0000-0000-C000-000000000046}")
+        iid_ps = _COMGUID.from_str("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")
+
+        CoCreateProto = ole32.CoCreateInstance
+        CoCreateProto.argtypes = [
+            ctypes.POINTER(_COMGUID),
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(_COMGUID),
+            ctypes.POINTER(ctypes.c_void_p),
+        ]
+        CoCreateProto.restype = ctypes.c_long
+        hr = CoCreateProto(ctypes.byref(clsid_sl), None, 1, ctypes.byref(iid_sl), ctypes.byref(sl))
+        if hr != 0 or not sl.value:
+            return False
+
+        def _vtbl(ptr):
+            return ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+
+        QIProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_COMGUID), ctypes.POINTER(ctypes.c_void_p))
+        ReleaseProto = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+
+        sl_v = _vtbl(sl)
+        if QIProto(sl_v[0])(sl, ctypes.byref(iid_pf), ctypes.byref(pf)) != 0 or not pf.value:
+            return False
+        pf_v = _vtbl(pf)
+
+        LoadProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.DWORD)
+        SaveProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR, wintypes.BOOL)
+        if LoadProto(pf_v[5])(pf, lnk_path, 2) != 0:  # STGM_READWRITE
+            return False
+
+        # Verify target/args/name belong to HammelArt Atelier before touching arbitrary pinned links
+        buf_t = ctypes.create_unicode_buffer(1024)
+        buf_a = ctypes.create_unicode_buffer(1024)
+        GetPathProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD)
+        GetArgsProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int)
+        GetPathProto(sl_v[3])(sl, buf_t, 1024, None, 0)
+        GetArgsProto(sl_v[10])(sl, buf_a, 1024)
+        joined = f"{os.path.basename(lnk_path)} {buf_t.value} {buf_a.value}".lower()
+        if "hammelart" not in joined and "app_desktop.py" not in joined:
+            return False
+
+        # SetIconLocation(ico_path, 0)
+        SetIconProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR, ctypes.c_int)
+        SetIconProto(sl_v[17])(sl, ico_path, 0)
+
+        # Unify PKEY_AppUserModel_ID on the .lnk so pinned taskbar button merges with running window
+        if QIProto(sl_v[0])(sl, ctypes.byref(iid_ps), ctypes.byref(ps)) == 0 and ps.value:
+            ps_v = _vtbl(ps)
+            SetValueProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(_PROPERTYKEY), ctypes.POINTER(_PROPVARIANT))
+            CommitProto = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)
+            fmtid = _COMGUID.from_str("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")
+            pk = _PROPERTYKEY(fmtid, 5)  # PKEY_AppUserModel_ID
+            pv = _PROPVARIANT(vt=31, pwszVal=APP_USER_MODEL_ID)
+            SetValueProto(ps_v[6])(ps, ctypes.byref(pk), ctypes.byref(pv))
+            CommitProto(ps_v[7])(ps)
+
+        return SaveProto(pf_v[6])(pf, lnk_path, True) == 0
+    except Exception:
+        return False
+    finally:
+        ReleaseProto = ctypes.WINFUNCTYPE(ctypes.c_ulong, ctypes.c_void_p)
+        for ptr in (ps, pf, sl):
+            if ptr.value:
+                try:
+                    v = ctypes.cast(ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0], ctypes.POINTER(ctypes.c_void_p))
+                    ReleaseProto(v[2])(ptr)
+                except Exception:
+                    pass
+        if did_com:
+            ole32.CoUninitialize()
+
+
+def _sync_shortcuts_worker(ico_path: str) -> None:
+    try:
+        candidates: list[str] = []
+        shell32 = ctypes.windll.shell32
+
+        # Desktop via KnownFolder / CSIDL_DESKTOPDIRECTORY (0x0010)
+        buf = ctypes.create_unicode_buffer(520)
+        if shell32.SHGetFolderPathW(None, 0x0010, None, 0, buf) == 0 and buf.value:
+            candidates.append(os.path.join(buf.value, "HammelArt Atelier.lnk"))
+        user_prof = os.environ.get("USERPROFILE", "")
+        if user_prof:
+            candidates.append(os.path.join(user_prof, "Desktop", "HammelArt Atelier.lnk"))
+            candidates.append(os.path.join(user_prof, "OneDrive", "Desktop", "HammelArt Atelier.lnk"))
+
+        # Pinned Taskbar shortcuts
+        appdata = os.environ.get("APPDATA", "")
+        if appdata:
+            tb_dir = os.path.join(appdata, "Microsoft", "Internet Explorer", "Quick Launch", "User Pinned", "TaskBar")
+            if os.path.isdir(tb_dir):
+                for entry in os.listdir(tb_dir):
+                    if entry.lower().endswith(".lnk"):
+                        candidates.append(os.path.join(tb_dir, entry))
+
+        seen: set[str] = set()
+        updated: list[str] = []
+        for raw_p in candidates:
+            norm = os.path.normcase(os.path.abspath(raw_p))
+            if norm in seen or not os.path.isfile(raw_p):
+                continue
+            seen.add(norm)
+            if _update_shortcut_lnk(raw_p, ico_path):
+                updated.append(raw_p)
+
+        if updated:
+            for p in updated:
+                # SHCNE_UPDATEITEM (0x00002000), SHCNF_PATHW (0x0005)
+                shell32.SHChangeNotify(0x00002000, 0x0005, ctypes.c_wchar_p(p), None)
+            # SHCNE_ASSOCCHANGED (0x08000000), SHCNF_IDLIST (0x0000)
+            shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
+    except Exception:
+        pass
+
+
+def _sync_shortcuts_async(ico_path: str) -> None:
+    global _LAST_SHORTCUT_ICO
+    if sys.platform != "win32" or not ico_path or not os.path.isfile(ico_path):
+        return
+    with _SHORTCUT_SYNC_LOCK:
+        if ico_path == _LAST_SHORTCUT_ICO:
+            return
+        _LAST_SHORTCUT_ICO = ico_path
+    t = threading.Thread(target=_sync_shortcuts_worker, args=(ico_path,), daemon=True)
+    t.start()
+
+
+def _apply_win32_taskbar_relaunch(hwnd: int, ico_path: str | None = None) -> bool:
     """
     Sets Windows 11 HWND AppUserModel Relaunch metadata so pinning HammelArt Atelier
     to the Taskbar saves our custom .ico logo, name, and app_desktop.py launch command
@@ -450,12 +723,13 @@ def _apply_win32_taskbar_relaunch(hwnd: int) -> bool:
         launcher = pythonw_exe if os.path.isfile(pythonw_exe) else sys.executable
         desktop_py = os.path.join(LAB_ROOT, "app_desktop.py")
         relaunch_cmd = f'"{launcher}" "{desktop_py}"'
+        active_ico = ico_path if (ico_path and os.path.isfile(ico_path)) else ICON_PATH
 
         fmtid = _COMGUID.from_str("{9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3}")
         props = [
-            (5, "HammelArt.Atelier.Desktop"),  # PKEY_AppUserModel_ID
+            (5, APP_USER_MODEL_ID),            # PKEY_AppUserModel_ID
             (2, relaunch_cmd),                 # PKEY_AppUserModel_RelaunchCommand
-            (3, f"{ICON_PATH},0"),             # PKEY_AppUserModel_RelaunchIconResource
+            (3, f"{active_ico},0"),            # PKEY_AppUserModel_RelaunchIconResource
             (4, "HammelArt Atelier"),          # PKEY_AppUserModel_RelaunchDisplayNameResource
         ]
         for pid, val in props:
@@ -538,18 +812,34 @@ def main() -> None:
     if sys.platform == "win32":
         _ensure_win32_prototypes()
         try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+        except Exception:
+            try:
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                try:
+                    ctypes.windll.user32.SetProcessDPIAware()
+                except Exception:
+                    pass
+        try:
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
                 "HammelArt.Atelier.Desktop"
             )
         except Exception:
             pass
-        # If an Atelier window already owns PROFILE_DIR, restore & focus it instead of colliding on 0x800700AA
+        # Single-instance check via named Win32 Mutex (never collides with File Explorer windows)
         try:
-            existing_hwnd = ctypes.windll.user32.FindWindowW(None, "HammelArt Atelier")
-            if existing_hwnd:
-                sw_cmd = 9 if ctypes.windll.user32.IsIconic(existing_hwnd) else 5  # SW_RESTORE / SW_SHOW
-                ctypes.windll.user32.ShowWindow(existing_hwnd, sw_cmd)
-                ctypes.windll.user32.SetForegroundWindow(existing_hwnd)
+            k32 = ctypes.windll.kernel32
+            k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            _instance_mutex = k32.CreateMutexW(None, False, "Local\\HammelArt_Atelier_Desktop_Instance")
+            ERROR_ALREADY_EXISTS = 183
+            if _instance_mutex and k32.GetLastError() == ERROR_ALREADY_EXISTS:
+                existing_hwnd = ctypes.windll.user32.FindWindowW(None, "HammelArt Atelier")
+                if existing_hwnd:
+                    sw_cmd = 9 if ctypes.windll.user32.IsIconic(existing_hwnd) else 5
+                    ctypes.windll.user32.ShowWindow(existing_hwnd, sw_cmd)
+                    ctypes.windll.user32.SetForegroundWindow(existing_hwnd)
                 return
         except Exception:
             pass
@@ -563,6 +853,7 @@ def main() -> None:
         "hwnd": 0,
         "lb_entered_fs": False,
         "saved": None,
+        "fs_transition": False,
         "os_fullscreen": saved_geo["mode"] == "fullscreen",
         "last_normal": {
             "x": saved_geo["x"],
@@ -574,6 +865,7 @@ def main() -> None:
         "ready_to_track": False,
         "save_timer": None,
         "save_lock": threading.Lock(),
+        "fg_restore_timer": None,
     }
 
     def _get_winforms_form(w):
@@ -587,10 +879,13 @@ def main() -> None:
     def _run_on_form_ui(wf, form, fn) -> None:
         if form is None or getattr(form, "IsDisposed", False) or not getattr(form, "IsHandleCreated", True):
             return
-        if form.InvokeRequired:
-            form.Invoke(wf.Func[wf.Type](fn))
-        else:
-            fn()
+        try:
+            if form.InvokeRequired:
+                form.Invoke(wf.Func[wf.Type](fn))
+            else:
+                fn()
+        except Exception:
+            pass
 
     def _capture_and_save_window_state() -> None:
         w = win_state.get("win")
@@ -604,16 +899,27 @@ def main() -> None:
 
         def _read_on_ui():
             try:
+                if win_state.get("fs_transition"):
+                    return
                 WinForms = wf.WinForms
                 normal = dict(win_state["last_normal"])
                 mode = win_state["last_mode"]
+                scr_b = WinForms.Screen.FromControl(form).Bounds
+
+                def _is_valid_normal_rect(x_val: int, y_val: int, w_val: int, h_val: int) -> bool:
+                    if x_val <= -30000 or w_val < _MIN_W or h_val < _MIN_H:
+                        return False
+                    # Guard against poisoned monitor-sized RestoreBounds saved during fullscreen entry
+                    if w_val >= int(scr_b.Width) - 4 and h_val >= int(scr_b.Height) - 4:
+                        return False
+                    return True
 
                 if win_state["lb_entered_fs"]:
                     saved = win_state.get("saved") or {}
                     saved_st = saved.get("state")
                     mode = "maximized" if saved_st == WinForms.FormWindowState.Maximized else "normal"
                     rb = saved.get("restore_bounds")
-                    if rb and rb[2] >= _MIN_W and rb[3] >= _MIN_H:
+                    if rb and _is_valid_normal_rect(int(rb[0]), int(rb[1]), int(rb[2]), int(rb[3])):
                         normal = {"x": int(rb[0]), "y": int(rb[1]), "width": int(rb[2]), "height": int(rb[3])}
                 else:
                     h_cur = int(form.Handle.ToInt64()) if form is not None else win_state.get("hwnd", 0)
@@ -624,11 +930,11 @@ def main() -> None:
                     elif form.WindowState == WinForms.FormWindowState.Maximized:
                         mode = "maximized"
                         rb = form.RestoreBounds
-                        if rb.X > -30000 and rb.Width >= _MIN_W and rb.Height >= _MIN_H:
+                        if _is_valid_normal_rect(int(rb.X), int(rb.Y), int(rb.Width), int(rb.Height)):
                             normal = {"x": int(rb.X), "y": int(rb.Y), "width": int(rb.Width), "height": int(rb.Height)}
                     elif form.WindowState == WinForms.FormWindowState.Minimized:
                         rb = form.RestoreBounds
-                        if rb.X > -30000 and rb.Width >= _MIN_W and rb.Height >= _MIN_H:
+                        if _is_valid_normal_rect(int(rb.X), int(rb.Y), int(rb.Width), int(rb.Height)):
                             normal = {"x": int(rb.X), "y": int(rb.Y), "width": int(rb.Width), "height": int(rb.Height)}
                     else:
                         mode = "normal"
@@ -658,7 +964,7 @@ def main() -> None:
             pass
 
     def _schedule_save_window_state() -> None:
-        if not win_state.get("ready_to_track"):
+        if win_state.get("fs_transition") or not win_state.get("ready_to_track"):
             return
         with win_state["save_lock"]:
             old = win_state.get("save_timer")
@@ -669,19 +975,139 @@ def main() -> None:
             win_state["save_timer"] = t
             t.start()
 
-    def _on_theme_change(stage: str, accent: str) -> None:
+    def _on_theme_change(
+        stage: str,
+        accent: str,
+        rgb: tuple[int, int, int] | None = None,
+    ) -> None:
         h_cur = win_state.get("hwnd", 0)
-        _hwnd, is_fs_now, _is_max = _get_win32_window_state("HammelArt Atelier", hwnd=h_cur)
+        is_fs = bool(win_state["os_fullscreen"])
+        if not is_fs:
+            _hwnd, is_fs_now, _is_max = _get_win32_window_state("HammelArt Atelier", hwnd=h_cur)
+            is_fs = is_fs_now
         _apply_win32_chrome(
             "HammelArt Atelier",
             stage_mode=stage,
             accent_id=accent,
-            apply_icon=False,
-            is_fullscreen=bool(win_state["os_fullscreen"] or is_fs_now),
+            apply_icon=(rgb is None),
+            is_fullscreen=is_fs,
             hwnd=h_cur,
+            rgb_override=rgb,
         )
 
-    def _on_fullscreen_toggle(want: bool | str | None) -> dict:
+    def _force_win32_topmost_and_foreground(target_hwnd: int, bounds_tuple: tuple[int, int, int, int] | None = None) -> None:
+        if sys.platform != "win32" or not target_hwnd:
+            return
+        _ensure_win32_prototypes()
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        HWND_TOPMOST = wintypes.HWND(-1)
+        SWP_SHOWWINDOW = 0x0040
+        SWP_FRAMECHANGED = 0x0020
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SW_RESTORE = 9
+        SW_SHOW = 5
+        try:
+            if user32.IsIconic(target_hwnd):
+                user32.ShowWindow(target_hwnd, SW_RESTORE)
+            else:
+                user32.ShowWindow(target_hwnd, SW_SHOW)
+
+            if bounds_tuple is not None:
+                bx, by, bw, bh = bounds_tuple
+                user32.SetWindowPos(target_hwnd, HWND_TOPMOST, int(bx), int(by), int(bw), int(bh), SWP_FRAMECHANGED | SWP_SHOWWINDOW)
+            else:
+                user32.SetWindowPos(target_hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
+
+            fg = int(user32.GetForegroundWindow() or 0)
+            if fg and fg != int(target_hwnd):
+                fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg), None)
+                cur_tid = kernel32.GetCurrentThreadId()
+                attached = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(fg_tid, cur_tid, True))
+                try:
+                    user32.SetForegroundWindow(wintypes.HWND(target_hwnd))
+                finally:
+                    if attached:
+                        user32.AttachThreadInput(fg_tid, cur_tid, False)
+            else:
+                user32.SetForegroundWindow(wintypes.HWND(target_hwnd))
+        except Exception:
+            pass
+
+    def _restore_prev_window_focus_and_z(target_hwnd: int, prev_fg: int) -> None:
+        if sys.platform != "win32" or not prev_fg or prev_fg == int(target_hwnd):
+            return
+        _ensure_win32_prototypes()
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        try:
+            prev_w = wintypes.HWND(prev_fg)
+            if not user32.IsWindow(prev_w):
+                return
+            if not user32.IsIconic(prev_w):
+                # Guarantee Z-order: place Atelier right behind the previously active window
+                user32.SetWindowPos(wintypes.HWND(target_hwnd), prev_w, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+
+            fg = int(user32.GetForegroundWindow() or 0)
+            fg_tid = user32.GetWindowThreadProcessId(wintypes.HWND(fg), None) if fg else 0
+            prev_tid = user32.GetWindowThreadProcessId(prev_w, None)
+            cur_tid = kernel32.GetCurrentThreadId()
+            att_fg = bool(fg_tid and fg_tid != cur_tid and user32.AttachThreadInput(fg_tid, cur_tid, True))
+            att_prev = bool(prev_tid and prev_tid != cur_tid and prev_tid != fg_tid and user32.AttachThreadInput(prev_tid, cur_tid, True))
+            try:
+                user32.BringWindowToTop(prev_w)
+                user32.SetForegroundWindow(prev_w)
+            finally:
+                if att_prev:
+                    user32.AttachThreadInput(prev_tid, cur_tid, False)
+                if att_fg:
+                    user32.AttachThreadInput(fg_tid, cur_tid, False)
+        except Exception:
+            pass
+
+    def _clear_win32_topmost(target_hwnd: int, prev_fg: int = 0) -> None:
+        if sys.platform != "win32" or not target_hwnd:
+            return
+        _ensure_win32_prototypes()
+        user32 = ctypes.windll.user32
+        HWND_NOTOPMOST = wintypes.HWND(-2)
+        SWP_NOMOVE = 0x0002
+        SWP_NOSIZE = 0x0001
+        SWP_NOACTIVATE = 0x0010
+        try:
+            user32.SetWindowPos(target_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+            if prev_fg:
+                _restore_prev_window_focus_and_z(target_hwnd, prev_fg)
+        except Exception:
+            pass
+
+    def _schedule_prev_fg_restore(target_hwnd: int, prev_fg: int) -> None:
+        if sys.platform != "win32" or not target_hwnd or not prev_fg:
+            return
+        old_t = win_state.get("fg_restore_timer")
+        if old_t is not None:
+            try:
+                old_t.cancel()
+            except Exception:
+                pass
+        def _delayed():
+            if win_state.get("screensaver_topmost"):
+                return
+            wf_d, form_d = _get_winforms_form(win_state.get("win"))
+            if wf_d is not None and form_d is not None:
+                _run_on_form_ui(wf_d, form_d, lambda: _restore_prev_window_focus_and_z(target_hwnd, prev_fg))
+            else:
+                _restore_prev_window_focus_and_z(target_hwnd, prev_fg)
+        t = threading.Timer(0.06, _delayed)
+        t.daemon = True
+        win_state["fg_restore_timer"] = t
+        t.start()
+
+    def _on_fullscreen_toggle(want: bool | str | None, topmost: bool | None = None) -> dict:
         w = win_state.get("win")
         if w is None:
             return {"ok": False, "fullscreen": False, "already_fullscreen": False}
@@ -699,12 +1125,43 @@ def main() -> None:
 
         is_app_toggle = want is None
         target = (not cur_fs) if is_app_toggle else bool(want)
+        want_topmost = bool(topmost) if topmost is not None else False
 
         if target:
+            if want_topmost and sys.platform == "win32":
+                old_t = win_state.get("fg_restore_timer")
+                if old_t is not None:
+                    try:
+                        old_t.cancel()
+                    except Exception:
+                        pass
+                    win_state["fg_restore_timer"] = None
+                _ensure_win32_prototypes()
+                try:
+                    fg = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                    my_h = int(hwnd or h_cur or 0)
+                    win_state["screensaver_prev_fg"] = fg if (fg and fg != my_h) else 0
+                except Exception:
+                    win_state["screensaver_prev_fg"] = 0
+                win_state["screensaver_topmost"] = True
+
             if cur_fs:
-                # Already fullscreen: keep existing temporary ownership intact so a nested
-                # Screensaver/Lightbox call never traps an active Stage/Lightbox owner in OS fullscreen.
+                # Already fullscreen: keep existing temporary ownership intact, and elevate topmost if requested
                 _apply_win32_chrome("HammelArt Atelier", apply_icon=False, is_fullscreen=True, hwnd=hwnd)
+                if want_topmost:
+                    if wf is not None and form is not None:
+                        def _elevate_existing():
+                            h = int(form.Handle.ToInt64())
+                            win_state["hwnd"] = h
+                            scr_bounds = wf.WinForms.Screen.FromControl(form).Bounds
+                            form.TopMost = True
+                            _force_win32_topmost_and_foreground(
+                                h,
+                                (int(scr_bounds.X), int(scr_bounds.Y), int(scr_bounds.Width), int(scr_bounds.Height)),
+                            )
+                        _run_on_form_ui(wf, form, _elevate_existing)
+                    else:
+                        _force_win32_topmost_and_foreground(int(hwnd or h_cur or 0))
                 return {"ok": True, "fullscreen": True, "already_fullscreen": True}
 
             win_state["lb_entered_fs"] = not is_app_toggle
@@ -712,39 +1169,109 @@ def main() -> None:
                 def _enter():
                     WinForms = wf.WinForms
                     dwmapi = ctypes.windll.dwmapi
-                    h = int(form.Handle.ToInt64())
-                    win_state["hwnd"] = h
-                    rb = form.RestoreBounds if form.WindowState != WinForms.FormWindowState.Normal else form.Bounds
-                    win_state["saved"] = {
-                        "state": form.WindowState,
-                        "style": form.FormBorderStyle,
-                        "location": form.Location,
-                        "size": form.Size,
-                        "restore_bounds": (int(rb.X), int(rb.Y), int(rb.Width), int(rb.Height)),
-                    }
-                    scr_bounds = WinForms.Screen.FromControl(form).Bounds
-                    if form.WindowState != WinForms.FormWindowState.Normal:
-                        form.WindowState = WinForms.FormWindowState.Normal
-                    form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
-                    form.Bounds = scr_bounds
-                    form.is_fullscreen = True
-                    c_round = ctypes.c_int(1)
-                    no_border = ctypes.c_uint(0xFFFFFFFE)
-                    black_cap = ctypes.c_uint(0x00000000)
-                    dwmapi.DwmSetWindowAttribute(h, 33, ctypes.byref(c_round), ctypes.sizeof(c_round))
-                    dwmapi.DwmSetWindowAttribute(h, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
-                    dwmapi.DwmSetWindowAttribute(h, 35, ctypes.byref(black_cap), ctypes.sizeof(black_cap))
+                    win_state["fs_transition"] = True
+                    try:
+                        h = int(form.Handle.ToInt64())
+                        win_state["hwnd"] = h
+                        was_minimized = form.WindowState == WinForms.FormWindowState.Minimized
+                        if was_minimized:
+                            ctypes.windll.user32.ShowWindow(h, 9)  # SW_RESTORE
+                        scr_bounds = WinForms.Screen.FromControl(form).Bounds
+                        rb = form.RestoreBounds if form.WindowState != WinForms.FormWindowState.Normal else form.Bounds
+                        ln = win_state.get("last_normal") or {}
+                        # Only trust RestoreBounds if valid and NOT already poisoned to monitor size
+                        if (
+                            rb.X > -30000
+                            and rb.Width >= _MIN_W
+                            and rb.Height >= _MIN_H
+                            and not (
+                                form.WindowState != WinForms.FormWindowState.Normal
+                                and rb.Width >= int(scr_bounds.Width) - 4
+                                and rb.Height >= int(scr_bounds.Height) - 4
+                            )
+                        ):
+                            rb_tuple = (int(rb.X), int(rb.Y), int(rb.Width), int(rb.Height))
+                        elif (
+                            ln.get("width", 0) >= _MIN_W
+                            and ln.get("height", 0) >= _MIN_H
+                            and not (
+                                int(ln.get("width", 0)) >= int(scr_bounds.Width) - 4
+                                and int(ln.get("height", 0)) >= int(scr_bounds.Height) - 4
+                            )
+                        ):
+                            rb_tuple = (
+                                int(ln["x"]) if ln.get("x") is not None else int(scr_bounds.X + max(0, (scr_bounds.Width - ln["width"]) // 2)),
+                                int(ln["y"]) if ln.get("y") is not None else int(scr_bounds.Y + max(0, (scr_bounds.Height - ln["height"]) // 2)),
+                                int(ln["width"]),
+                                int(ln["height"]),
+                            )
+                        else:
+                            dw = min(_DEFAULT_W, max(_MIN_W, int(scr_bounds.Width) - 80))
+                            dh = min(_DEFAULT_H, max(_MIN_H, int(scr_bounds.Height) - 80))
+                            rb_tuple = (
+                                int(scr_bounds.X + (scr_bounds.Width - dw) // 2),
+                                int(scr_bounds.Y + (scr_bounds.Height - dh) // 2),
+                                dw,
+                                dh,
+                            )
+                        win_state["saved"] = {
+                            "state": form.WindowState,
+                            "style": form.FormBorderStyle,
+                            "location": form.Location,
+                            "size": form.Size,
+                            "restore_bounds": rb_tuple,
+                            "was_minimized": was_minimized,
+                        }
+                        win_state["os_fullscreen"] = True
+                        form.is_fullscreen = True
+                        if form.WindowState != WinForms.FormWindowState.Normal:
+                            form.WindowState = WinForms.FormWindowState.Normal
+                        form.FormBorderStyle = getattr(WinForms.FormBorderStyle, "None")
+                        form.Bounds = scr_bounds
+                        if want_topmost:
+                            form.TopMost = True
+                            _force_win32_topmost_and_foreground(
+                                h,
+                                (int(scr_bounds.X), int(scr_bounds.Y), int(scr_bounds.Width), int(scr_bounds.Height)),
+                            )
+                        c_round = ctypes.c_int(1)
+                        no_border = ctypes.c_uint(0xFFFFFFFE)
+                        black_cap = ctypes.c_uint(0x00000000)
+                        dwmapi.DwmSetWindowAttribute(h, 33, ctypes.byref(c_round), ctypes.sizeof(c_round))
+                        dwmapi.DwmSetWindowAttribute(h, 34, ctypes.byref(no_border), ctypes.sizeof(no_border))
+                        dwmapi.DwmSetWindowAttribute(h, 35, ctypes.byref(black_cap), ctypes.sizeof(black_cap))
+                    finally:
+                        win_state["fs_transition"] = False
 
                 _run_on_form_ui(wf, form, _enter)
             else:
                 _apply_win32_chrome("HammelArt Atelier", apply_icon=False, is_fullscreen=True, hwnd=hwnd)
                 w.toggle_fullscreen()
+                if want_topmost:
+                    _force_win32_topmost_and_foreground(int(hwnd or h_cur or 0))
 
             win_state["os_fullscreen"] = True
             return {"ok": True, "fullscreen": True, "already_fullscreen": False}
 
+        # Clear Screensaver TopMost first even if user already owned fullscreen underneath
+        prev_fg_to_restore = 0
+        had_ss_topmost = bool(win_state.get("screensaver_topmost"))
+        if had_ss_topmost:
+            win_state["screensaver_topmost"] = False
+            prev_fg_to_restore = int(win_state.pop("screensaver_prev_fg", 0) or 0)
+            if wf is not None and form is not None:
+                def _drop_topmost():
+                    h = int(form.Handle.ToInt64())
+                    form.TopMost = False
+                    _clear_win32_topmost(h, prev_fg_to_restore if not is_app_toggle and not win_state["lb_entered_fs"] else 0)
+                _run_on_form_ui(wf, form, _drop_topmost)
+            else:
+                _clear_win32_topmost(int(hwnd or h_cur or 0), prev_fg_to_restore if not is_app_toggle and not win_state["lb_entered_fs"] else 0)
+
         # Exiting Lightbox/Stage/Screensaver fullscreen (ignore want=False if user/boot owned app fullscreen)
         if not is_app_toggle and not win_state["lb_entered_fs"]:
+            if had_ss_topmost and prev_fg_to_restore:
+                _schedule_prev_fg_restore(int(win_state.get("hwnd", 0) or hwnd or h_cur or 0), prev_fg_to_restore)
             return {"ok": True, "fullscreen": cur_fs, "already_fullscreen": cur_fs}
 
         saved = win_state.get("saved")
@@ -754,53 +1281,87 @@ def main() -> None:
             def _exit():
                 WinForms = wf.WinForms
                 dwmapi = ctypes.windll.dwmapi
-                h = int(form.Handle.ToInt64())
-                win_state["hwnd"] = h
-                form.WindowState = WinForms.FormWindowState.Normal
-                if saved is not None:
-                    form.FormBorderStyle = saved["style"]
+                win_state["fs_transition"] = True
+                try:
+                    h = int(form.Handle.ToInt64())
+                    win_state["hwnd"] = h
+                    scr_bounds = WinForms.Screen.FromControl(form).Bounds
+                    form.TopMost = False
                     form.is_fullscreen = False
-                    if saved["state"] == WinForms.FormWindowState.Maximized:
-                        form.WindowState = WinForms.FormWindowState.Maximized
+                    win_state["os_fullscreen"] = False
+                    form.WindowState = WinForms.FormWindowState.Normal
+                    if saved is not None:
+                        form.FormBorderStyle = saved["style"]
+                        rb = saved.get("restore_bounds")
+                        # Always restore normal bounds BEFORE re-maximizing so WinForms RestoreBounds isn't stuck at monitor size!
+                        if rb and rb[2] >= _MIN_W and rb[3] >= _MIN_H:
+                            form.SetBounds(int(rb[0]), int(rb[1]), int(rb[2]), int(rb[3]))
+                        else:
+                            form.Location = saved["location"]
+                            form.Size = saved["size"]
+                        if saved.get("was_minimized"):
+                            form.WindowState = WinForms.FormWindowState.Minimized
+                        elif saved["state"] == WinForms.FormWindowState.Maximized:
+                            form.WindowState = WinForms.FormWindowState.Maximized
                     else:
-                        form.Location = saved["location"]
-                        form.Size = saved["size"]
-                else:
-                    ln = win_state.get("last_normal") or {}
-                    nx = ln.get("x")
-                    ny = ln.get("y")
-                    nw = int(ln.get("width") or _DEFAULT_W)
-                    nh = int(ln.get("height") or _DEFAULT_H)
-                    form.FormBorderStyle = WinForms.FormBorderStyle.Sizable
-                    form.is_fullscreen = False
-                    if nx is not None and ny is not None:
-                        form.SetBounds(int(nx), int(ny), nw, nh)
-                    else:
-                        form.Width = nw
-                        form.Height = nh
-                c_round = ctypes.c_int(0)
-                dwmapi.DwmSetWindowAttribute(h, 33, ctypes.byref(c_round), ctypes.sizeof(c_round))
+                        ln = win_state.get("last_normal") or {}
+                        nx = ln.get("x")
+                        ny = ln.get("y")
+                        nw = int(ln.get("width") or _DEFAULT_W)
+                        nh = int(ln.get("height") or _DEFAULT_H)
+                        # If last_normal was previously poisoned to full monitor size, reset safely to studio default
+                        if nw >= int(scr_bounds.Width) - 4 and nh >= int(scr_bounds.Height) - 4:
+                            nw = min(_DEFAULT_W, max(_MIN_W, int(scr_bounds.Width) - 80))
+                            nh = min(_DEFAULT_H, max(_MIN_H, int(scr_bounds.Height) - 80))
+                            nx = int(scr_bounds.X + (scr_bounds.Width - nw) // 2)
+                            ny = int(scr_bounds.Y + (scr_bounds.Height - nh) // 2)
+                            win_state["last_normal"] = {"x": nx, "y": ny, "width": nw, "height": nh}
+                        form.FormBorderStyle = WinForms.FormBorderStyle.Sizable
+                        if nx is not None and ny is not None:
+                            form.SetBounds(int(nx), int(ny), nw, nh)
+                        else:
+                            form.Width = nw
+                            form.Height = nh
+                    c_round = ctypes.c_int(0)
+                    dwmapi.DwmSetWindowAttribute(h, 33, ctypes.byref(c_round), ctypes.sizeof(c_round))
+                    _clear_win32_topmost(h, prev_fg_to_restore if had_ss_topmost else 0)
+                finally:
+                    win_state["fs_transition"] = False
 
             _run_on_form_ui(wf, form, _exit)
             win_state["os_fullscreen"] = False
             win_state["lb_entered_fs"] = False
             _apply_win32_chrome("HammelArt Atelier", apply_icon=False, is_fullscreen=False, hwnd=win_state.get("hwnd", 0))
+            if had_ss_topmost and prev_fg_to_restore:
+                _schedule_prev_fg_restore(int(win_state.get("hwnd", 0) or hwnd or h_cur or 0), prev_fg_to_restore)
         else:
             if cur_fs:
                 w.toggle_fullscreen()
             win_state["os_fullscreen"] = False
             win_state["lb_entered_fs"] = False
+            _clear_win32_topmost(int(hwnd or h_cur or 0), prev_fg_to_restore if had_ss_topmost else 0)
             _apply_win32_chrome("HammelArt Atelier", apply_icon=False, is_fullscreen=False, hwnd=h_cur)
+            if had_ss_topmost and prev_fg_to_restore:
+                _schedule_prev_fg_restore(int(hwnd or h_cur or 0), prev_fg_to_restore)
 
         _schedule_save_window_state()
         return {"ok": True, "fullscreen": False, "already_fullscreen": False}
 
     def _on_restart() -> None:
-        # Wait briefly in a detached helper so old WebView2 unlocks webview_profile cleanly
+        # Wait in a detached helper for this PID to exit completely before relaunching
         vbs_path = os.path.join(LAB_ROOT, "Launch_HammelArt_Desktop.vbs")
+        cur_pid = os.getpid()
         helper = (
-            "import subprocess, time, sys\n"
-            "time.sleep(1.5)\n"
+            "import ctypes, subprocess, time, sys\n"
+            f"pid = {cur_pid}\n"
+            "if sys.platform == 'win32':\n"
+            "    h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)\n"
+            "    if h:\n"
+            "        ctypes.windll.kernel32.WaitForSingleObject(h, 10000)\n"
+            "        ctypes.windll.kernel32.CloseHandle(h)\n"
+            "    time.sleep(0.25)\n"
+            "else:\n"
+            "    time.sleep(2.5)\n"
         )
         if os.path.isfile(vbs_path):
             helper += f"subprocess.Popen(['wscript.exe', {vbs_path!r}], cwd={LAB_ROOT!r})\n"
@@ -830,6 +1391,12 @@ def main() -> None:
         srv.stop()
         srv.join(timeout=2.0)
         raise RuntimeError(f"Local server failed to start on port {port}: {srv.error or 'startup timed out'}")
+
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
 
     os.makedirs(PROFILE_DIR, exist_ok=True)
     url = f"http://127.0.0.1:{port}/"
@@ -922,6 +1489,7 @@ def main() -> None:
                 raise RuntimeError(
                     "Microsoft Edge WebView2 Runtime is required to run HammelArt Atelier Desktop."
                 )
+        webview.settings["ALLOW_DOWNLOADS"] = True
         webview.start(
             gui="edgechromium",
             private_mode=False,

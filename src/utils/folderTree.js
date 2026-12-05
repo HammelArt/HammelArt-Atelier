@@ -13,6 +13,18 @@ import { itemKey } from "./lightboxFlight";
 
 export const EMPTY_ZONE_FILTER = "__EMPTY_ZONE__";
 
+export function normalizeRootKind(raw) {
+  const k = String(raw || "visual").trim().toLowerCase();
+  return k === "music" || k === "hybrid" ? k : "visual";
+}
+
+export function rootSupportsWorld(rootOrKind, world = "visual") {
+  const kind = typeof rootOrKind === "string" ? normalizeRootKind(rootOrKind) : normalizeRootKind(rootOrKind?.kind);
+  if (kind === "hybrid") return true;
+  const w = String(world || "visual").toLowerCase();
+  return w === "music" || w === "audio" ? kind === "music" : kind === "visual";
+}
+
 export function formatCompactFolderSize(mb) {
   const val = Number(mb) || 0;
   if (val <= 0) return "0MB";
@@ -218,7 +230,8 @@ export function buildMultiRootTrees(rawItems = [], roots = [], extraFoldersByRoo
     itemsByRoot.get(rid).push(it);
   });
 
-  return effectiveRoots.map((root) => {
+  return effectiveRoots.map((rawRoot) => {
+    const root = { ...rawRoot, kind: normalizeRootKind(rawRoot?.kind) };
     const items = itemsByRoot.get(root.id) || [];
     const extras = extraFoldersByRoot?.[root.id] || [];
     const tree = buildDirectoryTree(items, root.id, extras);

@@ -1479,6 +1479,7 @@ export default function TablePileStage({
               } ${permaUids.has(entry.uid) ? "is-perma-pinned" : ""} ${
                 isTop ? "is-pile-top" : ""
               }`}
+              data-item-key={key}
               data-lb-key={key}
               data-pile-uid={entry.uid}
               onPointerEnter={() => {

@@ -34,7 +34,23 @@ export const SYNCED_STORAGE_KEYS = [
   "argon_cb_lightbox_cfg_v1",
   "argon_cb_saved_filters_v1",
   "argon_cb_comfy_cfg_v1",
+  "argon_cb_music_folder_v1",
+  "argon_cb_duplicates_cfg_v1",
+  "argon_cb_hover_glow_folder_v1",
+  "argon_cb_sb_collapsed_roots_v1",
+  "argon_cb_sb_expanded_folders_v1",
   "hm_curation_v1",
+  "hm_vfx_patch_v1",
+  "hm_audio_dsp_v1",
+  "hm_audio_vol_v1",
+  "hm_audio_dock_v1",
+  "hm_bp_monitor_mode_v1",
+  "hm_bp_rack_open_v1",
+  "hm_bp_rack_tab_v1",
+  "hm_bp_queue_open_v1",
+  "hm_bp_queue_tab_v1",
+  "hm_track_studio_keep_date_v1",
+  "hm_track_studio_advanced_v1",
 ];
 
 const SYNCED_SET = new Set(SYNCED_STORAGE_KEYS);

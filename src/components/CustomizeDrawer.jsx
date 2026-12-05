@@ -6,6 +6,7 @@ import {
   RotateCcw,
   Play,
   Pause,
+  Power,
   Layers,
   Scissors,
   ArrowLeftRight,
@@ -27,13 +28,22 @@ import {
   ArrowDown,
   ChevronDown,
   Workflow,
+  Disc3,
+  FolderPlus,
+  RefreshCw,
+  Image as ImageIcon,
+  Music2,
+  Copy,
 } from "lucide-react";
 import { ACCENT_SLOTS, BUTTON_THEMES } from "../theme";
 import { useComfyBridgeState, saveComfyCfg, requestComfyRefresh } from "../utils/comfyBridge";
 import { MAX_ZONES } from "../utils/zoneTree";
-import { getFolderSpecLabel } from "../utils/folderTree";
+import { DEFAULT_MUSIC } from "../utils/presets";
+import { getFolderSpecLabel, normalizeRootKind } from "../utils/folderTree";
 import { DEFAULT_CARD_LABELS, FavMark, useCuration } from "../utils/curation";
 import { DELETE_FX_OPTIONS } from "../utils/deletionFx";
+import { VisualFxPatchPanel } from "./VisualFxPatchPanel";
+import { rhythmBrain, useRhythmBrainConfig, VFX_STAGE_MODES } from "../utils/rhythmBrain";
 import {
   SLIDESHOW_STYLES,
   getSlideshowStyle,
@@ -56,7 +66,7 @@ function loadDrawerSecMap() {
   return {};
 }
 
-function DrawerSection({ id, title, badge, children }) {
+function DrawerSection({ id, title, badge, headerAction, children }) {
   const acc = useContext(DrawerAccordionContext);
   const isCollapsible = Boolean(acc && id);
   const isOpen = !isCollapsible || acc.activeId === id;
@@ -64,24 +74,30 @@ function DrawerSection({ id, title, badge, children }) {
   return (
     <section className={`hm-drawer-section ${isOpen ? "is-open" : "is-collapsed"}`}>
       {isCollapsible ? (
-        <button
-          type="button"
-          className="hm-drawer-sec-head"
-          aria-expanded={isOpen}
-          onClick={() => acc.onSelect(id)}
-        >
-          <div className="hm-drawer-sec-head-main">
-            <h4>{title}</h4>
-          </div>
-          <div className="hm-drawer-sec-head-right">
-            {badge && <span className="hm-drawer-sec-badge">{badge}</span>}
-            <ChevronDown size={14} className="hm-drawer-sec-chevron" />
-          </div>
-        </button>
+        <div className="hm-drawer-sec-header-row">
+          <button
+            type="button"
+            className="hm-drawer-sec-head"
+            aria-expanded={isOpen}
+            onClick={() => acc.onSelect(id)}
+          >
+            <div className="hm-drawer-sec-head-main">
+              <h4>{title}</h4>
+            </div>
+            <div className="hm-drawer-sec-head-right">
+              {badge && <span className="hm-drawer-sec-badge">{badge}</span>}
+              <ChevronDown size={14} className="hm-drawer-sec-chevron" />
+            </div>
+          </button>
+          {headerAction ? <div className="hm-drawer-sec-action">{headerAction}</div> : null}
+        </div>
       ) : (
         <div className="hm-drawer-sec-head">
           <h4>{title}</h4>
-          {badge && <span className="hm-drawer-sec-badge">{badge}</span>}
+          <div className="hm-drawer-sec-head-right">
+            {badge && <span className="hm-drawer-sec-badge">{badge}</span>}
+            {headerAction ? <div className="hm-drawer-sec-action">{headerAction}</div> : null}
+          </div>
         </div>
       )}
       {isOpen && <div className="hm-drawer-sec-body">{children}</div>}
@@ -175,7 +191,7 @@ function FolderScopeRow({
 }) {
   const curation = useCuration();
   const favIcon = curation?.favIcon || "star";
-  const selectValue =
+  const rawSelectValue =
     typeof spec === "string"
       ? spec
       : spec?.type === "combo"
@@ -183,20 +199,28 @@ function FolderScopeRow({
       : spec?.type === "custom"
       ? "__CUSTOM__"
       : "ALL";
+  const selectValue =
+    typeof rawSelectValue === "string" &&
+    rawSelectValue.endsWith("::*") &&
+    !folders.some((f) => f.value === rawSelectValue)
+      ? "ALL"
+      : rawSelectValue;
 
   const options = [
-    ...folders.map((f) => ({
-      value: f.value,
-      label: f.label,
-      menuLabel: f.menuLabel,
-      depth: f.depth,
-      meta: String(f.totalCount),
-      icon: f.isFavorites ? (
-        <FavMark favIcon={favIcon} filled size={12} style={{ color: "var(--hm-accent-bright)" }} />
-      ) : (
-        <Folder size={12} style={{ color: "var(--hm-accent-bright)" }} />
-      ),
-    })),
+    ...folders
+      .filter((f) => !f?.isPurgatory && f?.value !== "__PURGATORY__")
+      .map((f) => ({
+        value: f.value,
+        label: f.label,
+        menuLabel: f.menuLabel,
+        depth: f.depth,
+        meta: String(f.totalCount),
+        icon: f.isFavorites ? (
+          <FavMark favIcon={favIcon} filled size={12} style={{ color: "var(--hm-accent-bright)" }} />
+        ) : (
+          <Folder size={12} style={{ color: "var(--hm-accent-bright)" }} />
+        ),
+      })),
     ...folderCombos.map((c) => ({
       value: `__COMBO__:${c.id}`,
       label: c.label,
@@ -282,12 +306,23 @@ function StageThemeSection({
   onReorderRoots,
   dropActionMode = "ask",
   setDropActionMode,
+  hoverFolderGlow = true,
+  setHoverFolderGlow,
 }) {
   const curation = useCuration();
   const favIcon = curation?.favIcon || "star";
   const comfySnap = useComfyBridgeState();
   const comfyCfg = comfySnap?.cfg || { enabled: false, url: "auto", focusOnOpen: true };
   const comfyUiState = comfySnap?.uiState || "off";
+  const vfxSnap = useRhythmBrainConfig();
+  const vfxModeMeta =
+    VFX_STAGE_MODES.find((m) => m.id === vfxSnap?.activeStageMode) || VFX_STAGE_MODES[0];
+  const vfxMasterPower = vfxSnap?.masterPower !== false;
+  const vfxBadgeText = !vfxMasterPower
+    ? "Muted"
+    : vfxSnap?.isCustom
+    ? `Custom · ${vfxModeMeta.short}`
+    : "Global";
   const hasWorkspaceControls = Boolean(
     onSetFolderSidebarMode ||
       onSetDockSide ||
@@ -480,6 +515,17 @@ function StageThemeSection({
         </div>
       )}
 
+      {setHoverFolderGlow && (
+        <div style={{ marginTop: 6 }}>
+          <DrawerToggle
+            label="Highlight Card's Folder on Hover"
+            hint="Subtly glows the folder (or deepest visible parent) containing the hovered card"
+            checked={Boolean(hoverFolderGlow)}
+            onChange={setHoverFolderGlow}
+          />
+        </div>
+      )}
+
       {setDropActionMode && (
         <div className="hm-drawer-row-block" style={{ marginTop: 6 }}>
           <div className="hm-drawer-label-wrap">
@@ -516,11 +562,25 @@ function StageThemeSection({
             </span>
           </div>
           <div className="hm-drawer-roots-list">
-            {roots.map((r, idx) => (
+            {roots.map((r, idx) => {
+              const rKind = normalizeRootKind(r?.kind);
+              return (
               <div key={r.id} className="hm-drawer-root-item">
-                <HardDrive size={12} style={{ color: "var(--hm-accent-bright)", flexShrink: 0 }} />
+                {rKind === "music" ? (
+                  <Music2 size={12} style={{ color: "var(--hm-accent-bright)", flexShrink: 0 }} />
+                ) : rKind === "hybrid" ? (
+                  <span style={{ display: "inline-flex", gap: 2, color: "var(--hm-accent-bright)", flexShrink: 0 }}>
+                    <ImageIcon size={11} />
+                    <Music2 size={11} />
+                  </span>
+                ) : (
+                  <ImageIcon size={12} style={{ color: "var(--hm-accent-bright)", flexShrink: 0 }} />
+                )}
                 <div className="hm-drawer-root-meta">
-                  <strong>{r.label}</strong>
+                  <strong>
+                    {r.label}{" "}
+                    <span className="hm-root-kind-mini">{rKind.toUpperCase()}</span>
+                  </strong>
                   <span title={r.path}>{r.path}</span>
                 </div>
                 <div className="hm-drawer-root-btns">
@@ -566,7 +626,8 @@ function StageThemeSection({
                   )}
                 </div>
               </div>
-            ))}
+              );
+            })}
             <button
               type="button"
               className="hm-btn hm-drawer-add-root-btn"
@@ -680,6 +741,30 @@ function StageThemeSection({
         </div>
       </DrawerSection>
     )}
+
+    <DrawerSection
+      id="music_vfx"
+      title="Music-Reactive Visuals"
+      badge={vfxBadgeText}
+      headerAction={
+        <button
+          type="button"
+          className={`hm-drawer-power-btn ${vfxMasterPower ? "is-on" : "is-off"}`}
+          aria-pressed={vfxMasterPower}
+          aria-label="Master VisualFX Power"
+          onClick={() => rhythmBrain.setMasterPower(!vfxMasterPower)}
+          title={
+            vfxMasterPower
+              ? "Master Power: Turn OFF all Music-Reactive Visuals across every mode"
+              : "Master Power Off — Click to re-enable Music-Reactive Visuals everywhere"
+          }
+        >
+          <Power size={11} />
+        </button>
+      }
+    >
+      <VisualFxPatchPanel compact singleColumn />
+    </DrawerSection>
     </>
   );
 }
@@ -730,10 +815,23 @@ export default function CustomizeDrawer({
   conveyorCfg,
   classicCfg,
   slideshowCfg,
+  musicCfg,
   patchConveyor,
   patchClassic,
   patchSlideshow,
+  patchMusic,
   onResetEngineDefaults,
+
+  // Music Library state & controls
+  audioRoots = [],
+  audioFolders = [],
+  includeVisualAudio = false,
+  musicFolderFilter = "ALL",
+  setMusicFolderFilter,
+  onBrowseAndAddAudioRoot,
+  onRemoveAudioRoot,
+  onToggleIncludeVisualAudio,
+  onRefreshAudio,
 
   // Presets (Layer 1)
   allZonePresets,
@@ -748,6 +846,7 @@ export default function CustomizeDrawer({
 
   // Source filtering & saved Folder Combos
   folders,
+  musicFolders = [],
   folderFilter,
   setFolderFilter,
   folderCombos = [],
@@ -776,17 +875,35 @@ export default function CustomizeDrawer({
   onReorderRoots,
   dropActionMode = "ask",
   setDropActionMode,
+  hoverFolderGlow = true,
+  setHoverFolderGlow,
 
   // Exclusive Purgatory tuning
   purgatoryOpen = false,
-  purgatoryCfg = { layoutStyle: "masonry", cols: 10 },
+  purgatoryTab = "visual",
+  purgatoryCfg = { layoutStyle: "masonry", sortBy: "newest", cols: 7, hoverFX: "pop_tilt" },
   patchPurgatory,
   purgatoryCount = 0,
   onRescueAllPurgatory,
+
+  // Exclusive Duplicate Finder tuning
+  duplicatesOpen = false,
+  duplicatesTab = "visual",
+  duplicatesCfg = {
+    filenameMode: "middle",
+    cardSize: "normal",
+    sortBy: "wasted",
+    hoverFX: "pop_tilt",
+    freezeOrder: true,
+    showShiftHint: true,
+  },
+  patchDuplicates,
+  duplicatesCount = 0,
+  onRescanDuplicates,
 }) {
   const curation = useCuration();
   const [secMap, setSecMap] = useState(loadDrawerSecMap);
-  const isWallMode = !purgatoryOpen && appMode === "wall";
+  const isWallMode = !purgatoryOpen && !duplicatesOpen && appMode === "wall";
   const isWallOverviewTab = isWallMode && activeTab === "wall";
 
   useEffect(() => {
@@ -794,10 +911,16 @@ export default function CustomizeDrawer({
   }, [isOpen]);
 
   const { flowKey, validSectionIds } = useMemo(() => {
+    if (duplicatesOpen) {
+      return {
+        flowKey: "duplicates",
+        validSectionIds: ["duplicates_layout", "stage_theme", "workspace_library", "music_vfx"],
+      };
+    }
     if (purgatoryOpen) {
       return {
         flowKey: "purgatory",
-        validSectionIds: ["purgatory_layout", "stage_theme", "workspace_library"],
+        validSectionIds: ["purgatory_layout", "stage_theme", "workspace_library", "music_vfx"],
       };
     }
     if (isWallOverviewTab) {
@@ -810,6 +933,7 @@ export default function CustomizeDrawer({
           "wall_fallbacks",
           "stage_theme",
           "workspace_library",
+          "music_vfx",
         ],
       };
     }
@@ -817,17 +941,21 @@ export default function CustomizeDrawer({
       return {
         flowKey: "wall_zone",
         validSectionIds:
-          engineMode === "slideshow"
-            ? ["zone_identity", "presets", "content", "geometry", "motion"]
-            : ["zone_identity", "presets", "content", "geometry", "motion", "polish"],
+          engineMode === "music"
+            ? ["zone_identity", "content", "geometry", "polish", "music_vfx"]
+            : engineMode === "slideshow"
+            ? ["zone_identity", "presets", "content", "geometry", "motion", "music_vfx"]
+            : ["zone_identity", "presets", "content", "geometry", "motion", "polish", "music_vfx"],
       };
     }
     const singleFlow = engineMode || appMode || "classic";
     return {
       flowKey: singleFlow,
       validSectionIds:
-        engineMode === "slideshow"
-          ? ["presets", "content", "geometry", "motion", "stage_theme", "workspace_library"]
+        engineMode === "music"
+          ? ["content", "geometry", "polish", "stage_theme", "workspace_library", "music_vfx"]
+          : engineMode === "slideshow"
+          ? ["presets", "content", "geometry", "motion", "stage_theme", "workspace_library", "music_vfx"]
           : [
               "presets",
               "content",
@@ -836,9 +964,10 @@ export default function CustomizeDrawer({
               "polish",
               "stage_theme",
               "workspace_library",
+              "music_vfx",
             ],
     };
-  }, [purgatoryOpen, isWallOverviewTab, isWallMode, engineMode, appMode]);
+  }, [duplicatesOpen, purgatoryOpen, isWallOverviewTab, isWallMode, engineMode, appMode]);
 
   const savedSectionId = secMap[flowKey];
   const activeSectionId = validSectionIds.includes(savedSectionId)
@@ -866,7 +995,9 @@ export default function CustomizeDrawer({
 
   const canSplit = totalZones < MAX_ZONES;
 
-  const modeTitle = purgatoryOpen
+  const modeTitle = duplicatesOpen
+    ? "Duplicate Finder"
+    : purgatoryOpen
     ? "Purgatory Mode"
     : appMode === "classic"
     ? "Classic Mode"
@@ -874,22 +1005,35 @@ export default function CustomizeDrawer({
     ? "Conveyor Mode"
     : appMode === "slideshow"
     ? "Slideshow"
+    : appMode === "music"
+    ? "Music Vault"
     : isWallOverviewTab
     ? "Wall Architect"
     : `Zone ${activeZoneNumber} Tuning`;
 
   const enginePresets = allZonePresets.filter((p) => p.engineMode === engineMode);
   const activeCfg =
-    engineMode === "classic" ? classicCfg : engineMode === "slideshow" ? slideshowCfg : conveyorCfg;
+    engineMode === "classic"
+      ? classicCfg
+      : engineMode === "slideshow"
+      ? slideshowCfg
+      : engineMode === "music"
+      ? musicCfg || DEFAULT_MUSIC
+      : conveyorCfg;
   const patchActiveEngine =
     engineMode === "classic"
       ? patchClassic
       : engineMode === "slideshow"
       ? patchSlideshow
+      : engineMode === "music"
+      ? patchMusic
       : patchConveyor;
 
   return (
     <aside className={`hm-drawer dock-${dockSide}`} aria-label="Gallery Customization Drawer">
+      <div className="hm-vfx-drawer-bg" aria-hidden="true">
+        <canvas className="hm-vfx-drawer-canvas" />
+      </div>
       {/* Drawer Header */}
       <div className="hm-drawer-head">
         <div className="hm-drawer-title-group">
@@ -897,7 +1041,9 @@ export default function CustomizeDrawer({
           <div>
             <div className="hm-drawer-title">{modeTitle}</div>
             <div className="hm-drawer-sub">
-              {purgatoryOpen
+              {duplicatesOpen
+                ? "SHA-256 Clean-Up Tuning • Live preview"
+                : purgatoryOpen
                 ? "Staging Tray Tuning • Lightbox paused"
                 : isWallMode
                 ? "Live Edit Mode • Click any zone box or drag borders"
@@ -945,65 +1091,140 @@ export default function CustomizeDrawer({
       {/* Scrollable Categorized Body */}
       <DrawerAccordionContext.Provider value={accordionCtx}>
       <div className="hm-drawer-scroll">
-        {purgatoryOpen ? (
+        {duplicatesOpen ? (
           <>
             <DrawerSection
-              id="purgatory_layout"
-              title="Purgatory Staging Layout"
-              badge={`${purgatoryCount} Staged`}
+              id="duplicates_layout"
+              title="Duplicate Finder Display"
+              badge={`${duplicatesCount} Groups`}
             >
-              <div className="hm-drawer-row-block">
-                <div className="hm-drawer-label-wrap">
-                  <span className="hm-drawer-label">Grid Arrangement</span>
-                  <span className="hm-drawer-hint">Masonry waterfall or balanced rows</span>
-                </div>
-                <div className="hm-drawer-seg-row">
-                  <button
-                    type="button"
-                    className={`hm-drawer-seg-btn ${
-                      (purgatoryCfg.layoutStyle || "masonry") === "masonry" ? "active" : ""
-                    }`}
-                    onClick={() => patchPurgatory?.({ layoutStyle: "masonry" })}
-                  >
-                    <LayoutGrid size={12} /> Masonry
-                  </button>
-                  <button
-                    type="button"
-                    className={`hm-drawer-seg-btn ${
-                      purgatoryCfg.layoutStyle === "grid" ? "active" : ""
-                    }`}
-                    onClick={() => patchPurgatory?.({ layoutStyle: "grid" })}
-                  >
-                    <Rows3 size={12} /> Rows
-                  </button>
-                </div>
-              </div>
+              {(() => {
+                const fnMode = duplicatesCfg?.filenameMode || "middle";
+                const cardSz = duplicatesCfg?.cardSize || "normal";
+                return (
+                  <>
+                    <div className="hm-drawer-row-block">
+                      <div className="hm-drawer-label-wrap">
+                        <span className="hm-drawer-label">Filename Treatment</span>
+                        <span className="hm-drawer-hint">
+                          {fnMode === "middle"
+                            ? "Keeps start + suffix (_copy1.png) visible cleanly"
+                            : fnMode === "wrap"
+                            ? "Shows full filename across multiple lines"
+                            : "Reveals long filenames smoothly when hovered"}
+                        </span>
+                      </div>
+                      <div className="hm-drawer-seg-row">
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${fnMode === "middle" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ filenameMode: "middle" })}
+                        >
+                          Middle …
+                        </button>
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${fnMode === "wrap" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ filenameMode: "wrap" })}
+                        >
+                          Wrap Full
+                        </button>
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${fnMode === "scroll" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ filenameMode: "scroll" })}
+                        >
+                          Hover Reveal
+                        </button>
+                      </div>
+                    </div>
 
-              <DrawerSlider
-                label="Thumbnail Columns"
-                hint="Fewer columns = bigger preview prints"
-                value={purgatoryCfg.cols || 10}
-                min={2}
-                max={14}
-                step={1}
-                onChange={(v) => patchPurgatory?.({ cols: v })}
-              />
+                    <div className="hm-drawer-row-block">
+                      <div className="hm-drawer-label-wrap">
+                        <span className="hm-drawer-label">Card Size</span>
+                        <span className="hm-drawer-hint">
+                          Adjust duplicate card &amp; stack preview scale ({duplicatesTab})
+                        </span>
+                      </div>
+                      <div className="hm-drawer-seg-row">
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${cardSz === "compact" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ cardSize: "compact" })}
+                        >
+                          Compact
+                        </button>
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${cardSz === "normal" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ cardSize: "normal" })}
+                        >
+                          Normal
+                        </button>
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${cardSz === "large" ? "active" : ""}`}
+                          onClick={() => patchDuplicates?.({ cardSize: "large" })}
+                        >
+                          Large
+                        </button>
+                      </div>
+                    </div>
 
-              {onRescueAllPurgatory && (
-                <button
-                  type="button"
-                  className="hm-drawer-cta"
-                  disabled={purgatoryCount === 0}
-                  onClick={onRescueAllPurgatory}
-                  style={{ opacity: purgatoryCount === 0 ? 0.45 : 1 }}
-                >
-                  <RotateCcw size={14} />
-                  <div>
-                    <div>Rescue All Staged ({purgatoryCount})</div>
-                    <span>Restore every print safely back to the gallery</span>
-                  </div>
-                </button>
-              )}
+                    <DrawerSelect
+                      label="Group Sort Order"
+                      hint="Choose which duplicate groups appear first"
+                      value={duplicatesCfg?.sortBy || "wasted"}
+                      onChange={(v) => patchDuplicates?.({ sortBy: v })}
+                    >
+                      <option value="wasted">Most Wasted Space</option>
+                      <option value="size">Largest File First</option>
+                      <option value="copies">Most Copies First</option>
+                    </DrawerSelect>
+
+                    <DrawerSelect
+                      label="Hover FX"
+                      hint="Micro-animation on hovering duplicate cards"
+                      value={duplicatesCfg?.hoverFX || "pop_tilt"}
+                      onChange={(v) => patchDuplicates?.({ hoverFX: v })}
+                    >
+                      <option value="glow">Glow Only</option>
+                      <option value="pop">Lift Pop</option>
+                      <option value="tilt">3D Tilt</option>
+                      <option value="pop_tilt">Pop + 3D Tilt</option>
+                      <option value="bounce">Spring Bounce</option>
+                    </DrawerSelect>
+
+                    <DrawerToggle
+                      label="Anchor Rows While Cleaning"
+                      hint="Keep remaining ×N rows pinned in place while removing copies until Rescan or Sort change"
+                      checked={duplicatesCfg?.freezeOrder !== false}
+                      onChange={(v) => patchDuplicates?.({ freezeOrder: v })}
+                    />
+
+                    <DrawerToggle
+                      label="Show Permanent Delete Hint"
+                      hint='Show "Hold Shift for permanent deletion" caption under card buttons'
+                      checked={duplicatesCfg?.showShiftHint !== false}
+                      onChange={(v) => patchDuplicates?.({ showShiftHint: v })}
+                    />
+
+                    {onRescanDuplicates && (
+                      <button
+                        type="button"
+                        className="hm-drawer-cta"
+                        onClick={onRescanDuplicates}
+                      >
+                        <RefreshCw size={14} />
+                        <div>
+                          <div>Force Fresh SHA-256 Rescan</div>
+                          <span>Re-verify byte checksums across all mounted roots</span>
+                        </div>
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
             </DrawerSection>
 
             <StageThemeSection
@@ -1030,6 +1251,136 @@ export default function CustomizeDrawer({
               onReorderRoots={onReorderRoots}
               dropActionMode={dropActionMode}
               setDropActionMode={setDropActionMode}
+              hoverFolderGlow={hoverFolderGlow}
+              setHoverFolderGlow={setHoverFolderGlow}
+            />
+          </>
+        ) : purgatoryOpen ? (
+          <>
+            <DrawerSection
+              id="purgatory_layout"
+              title="Purgatory Staging Layout"
+              badge={`${purgatoryCount} Staged`}
+            >
+              {(() => {
+                const isPurgDetail = purgatoryCfg.layoutStyle === "detail_list";
+                const isMusicTab = purgatoryTab === "music";
+                return (
+                  <>
+                    <div className="hm-drawer-row-block">
+                      <div className="hm-drawer-label-wrap">
+                        <span className="hm-drawer-label">View Mode</span>
+                        <span className="hm-drawer-hint">
+                          {isMusicTab
+                            ? "2:3 Record Cards or Explorer Detail List"
+                            : "Masonry preview grid or Explorer Detail List"}
+                        </span>
+                      </div>
+                      <div className="hm-drawer-seg-row">
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${!isPurgDetail ? "active" : ""}`}
+                          onClick={() => patchPurgatory?.({ layoutStyle: "masonry" })}
+                        >
+                          <LayoutGrid size={12} /> {isMusicTab ? "Cards" : "Masonry"}
+                        </button>
+                        <button
+                          type="button"
+                          className={`hm-drawer-seg-btn ${isPurgDetail ? "active" : ""}`}
+                          onClick={() => patchPurgatory?.({ layoutStyle: "detail_list" })}
+                        >
+                          <Rows3 size={12} /> Detail List
+                        </button>
+                      </div>
+                    </div>
+
+                    <DrawerSelect
+                      label="Sort Staged Files"
+                      hint="Use Largest First to free disk space fast"
+                      value={purgatoryCfg.sortBy || "newest"}
+                      onChange={(v) => patchPurgatory?.({ sortBy: v })}
+                    >
+                      <option value="newest">Newest Staged</option>
+                      <option value="size">Largest Size First</option>
+                      <option value="oldest">Oldest First</option>
+                      <option value="name">Name A–Z</option>
+                      {isMusicTab && <option value="duration">Longest Duration</option>}
+                    </DrawerSelect>
+
+                    <DrawerSlider
+                      label="Thumbnail Columns"
+                      hint={
+                        isPurgDetail
+                          ? "Detail List uses single-column Explorer rows"
+                          : "Fewer columns = bigger preview prints & record cards"
+                      }
+                      value={purgatoryCfg.cols || 7}
+                      min={2}
+                      max={14}
+                      step={1}
+                      disabled={isPurgDetail}
+                      onChange={(v) => patchPurgatory?.({ cols: v })}
+                    />
+
+                    <DrawerSelect
+                      label="Hover FX"
+                      hint="Micro-animation on hovering staged cards"
+                      value={purgatoryCfg.hoverFX || "pop_tilt"}
+                      onChange={(v) => patchPurgatory?.({ hoverFX: v })}
+                    >
+                      <option value="glow">Glow Only</option>
+                      <option value="pop">Lift Pop</option>
+                      <option value="tilt">3D Tilt</option>
+                      <option value="pop_tilt">Pop + 3D Tilt</option>
+                      <option value="bounce">Spring Bounce</option>
+                    </DrawerSelect>
+
+                    {onRescueAllPurgatory && (
+                      <button
+                        type="button"
+                        className="hm-drawer-cta"
+                        disabled={purgatoryCount === 0}
+                        onClick={onRescueAllPurgatory}
+                        style={{ opacity: purgatoryCount === 0 ? 0.45 : 1 }}
+                      >
+                        <RotateCcw size={14} />
+                        <div>
+                          <div>Rescue All Staged ({purgatoryCount})</div>
+                          <span>Restore staged items safely back to library</span>
+                        </div>
+                      </button>
+                    )}
+                  </>
+                );
+              })()}
+            </DrawerSection>
+
+            <StageThemeSection
+              stageMode={stageMode}
+              setStageMode={setStageMode}
+              accentId={accentId}
+              setAccentId={setAccentId}
+              buttonTheme={buttonTheme}
+              setButtonTheme={setButtonTheme}
+              buttonCrispText={buttonCrispText}
+              setButtonCrispText={setButtonCrispText}
+              screensaverMin={screensaverMin}
+              setScreensaverMin={setScreensaverMin}
+              screensaverSource={screensaverSource}
+              setScreensaverSource={setScreensaverSource}
+              dockSide={dockSide}
+              onSetDockSide={onSetDockSide}
+              folderSidebarMode={folderSidebarMode}
+              onSetFolderSidebarMode={onSetFolderSidebarMode}
+              activeRootPath={activeRootPath}
+              roots={roots}
+              onOpenAddRootModal={onOpenAddRootModal}
+              onRequestRemoveRoot={onRequestRemoveRoot}
+              onReorderRoots={onReorderRoots}
+              dropActionMode={dropActionMode}
+              setDropActionMode={setDropActionMode}
+              hoverFolderGlow={hoverFolderGlow}
+              setHoverFolderGlow={setHoverFolderGlow}
             />
           </>
         ) : isWallOverviewTab ? (
@@ -1131,7 +1482,9 @@ export default function CustomizeDrawer({
                   const num = idx + 1;
                   const preset = allZonePresets.find((p) => p.id === z.activePresetId);
                   const engineLabel =
-                    z.engineMode === "slideshow"
+                    z.engineMode === "music"
+                      ? "Music"
+                      : z.engineMode === "slideshow"
                       ? "Slideshow"
                       : z.engineMode === "classic"
                       ? "Classic"
@@ -1249,6 +1602,8 @@ export default function CustomizeDrawer({
               onReorderRoots={onReorderRoots}
               dropActionMode={dropActionMode}
               setDropActionMode={setDropActionMode}
+              hoverFolderGlow={hoverFolderGlow}
+              setHoverFolderGlow={setHoverFolderGlow}
             />
           </>
         ) : (
@@ -1278,13 +1633,20 @@ export default function CustomizeDrawer({
                   >
                     Slideshow
                   </button>
+                  <button
+                    type="button"
+                    className={`hm-drawer-seg-btn ${engineMode === "music" ? "active" : ""}`}
+                    onClick={() => onChangeZoneEngineMode("music")}
+                  >
+                    Music
+                  </button>
                 </div>
 
                 <FolderScopeRow
-                  label="Zone Folder"
+                  label={engineMode === "music" ? "Zone Music Folder" : "Zone Folder"}
                   hint="Quick folder, Folder Combo, or custom tree"
                   spec={activeZone.folderFilter}
-                  folders={folders}
+                  folders={engineMode === "music" ? (musicFolders.length > 0 ? musicFolders : folders) : folders}
                   folderCombos={folderCombos}
                   onChangeSpec={(next) => onSetZoneFolder(activeZone.id, next)}
                   onOpenTree={onOpenTreeModal ? () => onOpenTreeModal(activeZone.id) : null}
@@ -1299,12 +1661,24 @@ export default function CustomizeDrawer({
                   }
                 >
                   <option value="__GLOBAL__">🌐 Follow Global ({sortBy})</option>
-                  <option value="newest">Newest First</option>
-                  <option value="oldest">Oldest First</option>
-                  <option value="size">File Size</option>
-                  <option value="aspect">Portrait → Wide</option>
-                  <option value="name">Filename A–Z</option>
-                  <option value="shuffle">Shuffle</option>
+                  {engineMode === "music" ? (
+                    <>
+                      <option value="newest">Newest Added</option>
+                      <option value="oldest">Oldest First</option>
+                      <option value="az">Title A–Z</option>
+                      <option value="za">Title Z–A</option>
+                      <option value="duration">Longest Duration</option>
+                    </>
+                  ) : (
+                    <>
+                      <option value="newest">Newest First</option>
+                      <option value="oldest">Oldest First</option>
+                      <option value="size">File Size</option>
+                      <option value="aspect">Portrait → Wide</option>
+                      <option value="name">Filename A–Z</option>
+                      <option value="shuffle">Shuffle</option>
+                    </>
+                  )}
                 </DrawerSelect>
 
                 {totalZones > 1 && (
@@ -1330,53 +1704,219 @@ export default function CustomizeDrawer({
             )}
 
             {/* 1. PRESETS & SNAPSHOTS */}
-            <DrawerSection id="presets" title="1. Presets & Snapshots" badge={engineMode}>
-              <div className="hm-drawer-preset-list">
-                {enginePresets.map((p) => {
-                  const isCustom = userPresets.some((u) => u.id === p.id);
-                  const isMatch = activePresetId === p.id;
-                  return (
-                    <div
-                      key={p.id}
-                      className={`hm-drawer-preset-pill ${isMatch ? "active" : ""}`}
-                      onClick={() => onApplyPreset(p)}
-                    >
-                      <span>{p.label}</span>
-                      {isCustom && (
-                        <button
-                          type="button"
-                          className="hm-preset-del"
-                          onClick={(e) => onDeleteUserPreset(e, p.id)}
-                          title="Delete saved Preset"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+            {engineMode !== "music" && (
+              <DrawerSection id="presets" title="1. Presets & Snapshots" badge={engineMode}>
+                <div className="hm-drawer-preset-list">
+                  {enginePresets.map((p) => {
+                    const isCustom = userPresets.some((u) => u.id === p.id);
+                    const isMatch = activePresetId === p.id;
+                    return (
+                      <div
+                        key={p.id}
+                        className={`hm-drawer-preset-pill ${isMatch ? "active" : ""}`}
+                        onClick={() => onApplyPreset(p)}
+                      >
+                        <span>{p.label}</span>
+                        {isCustom && (
+                          <button
+                            type="button"
+                            className="hm-preset-del"
+                            onClick={(e) => onDeleteUserPreset(e, p.id)}
+                            title="Delete saved Preset"
+                          >
+                            ×
+                          </button>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
 
-              <div className="hm-drawer-morph-wrap">
-                <MorphPresetSave
-                  targetPreset={targetUserPreset}
-                  isDirty={isPresetDirty}
-                  onUpdate={onUpdateUserPreset}
-                  onSaveNew={onSaveNewUserPreset}
-                />
-                <button
-                  type="button"
-                  className="hm-btn"
-                  onClick={onResetEngineDefaults}
-                  title="Reset current mode settings to clean defaults"
-                >
-                  <RotateCcw size={12} /> Reset
-                </button>
-              </div>
-            </DrawerSection>
+                <div className="hm-drawer-morph-wrap">
+                  <MorphPresetSave
+                    targetPreset={targetUserPreset}
+                    isDirty={isPresetDirty}
+                    onUpdate={onUpdateUserPreset}
+                    onSaveNew={onSaveNewUserPreset}
+                  />
+                  <button
+                    type="button"
+                    className="hm-btn"
+                    onClick={onResetEngineDefaults}
+                    title="Reset current mode settings to clean defaults"
+                  >
+                    <RotateCcw size={12} /> Reset
+                  </button>
+                </div>
+              </DrawerSection>
+            )}
 
             {/* 2. CONTENT & FILTERING */}
-            <DrawerSection id="content" title={engineMode === "slideshow" ? "2. Source" : "2. Content & Cards"}>
+            <DrawerSection
+              id="content"
+              title={
+                engineMode === "music"
+                  ? "1. Content & Cards"
+                  : engineMode === "slideshow"
+                  ? "2. Source"
+                  : "2. Content & Cards"
+              }
+            >
+              {engineMode === "music" ? (
+                <>
+                  {!isWallMode && (
+                    <>
+                      <FolderScopeRow
+                        label="Folder Scope"
+                        hint="Quick folder, saved Combo, or Master Tree"
+                        spec={musicFolderFilter}
+                        folders={musicFolders.length > 0 ? musicFolders : folders}
+                        folderCombos={folderCombos}
+                        onChangeSpec={(v) => (setFolderFilter || setMusicFolderFilter)?.(v)}
+                        onOpenTree={onOpenTreeModal ? () => onOpenTreeModal(null) : null}
+                        treeTitle="Open Master Folder Tree"
+                      />
+
+                      <DrawerSelect
+                        label="Sort Order"
+                        value={sortBy}
+                        onChange={(v) => setSortBy(v)}
+                      >
+                        <option value="newest">Newest Added</option>
+                        <option value="oldest">Oldest First</option>
+                        <option value="az">Title A–Z</option>
+                        <option value="za">Title Z–A</option>
+                        <option value="duration">Longest Duration</option>
+                      </DrawerSelect>
+                    </>
+                  )}
+
+                  <DrawerToggle
+                    label="Show Album Cover Art"
+                    hint="Turn off to display uniform HammelArt Vinyl discs across all songs"
+                    checked={activeCfg.showCoverArt !== false}
+                    onChange={(v) => patchMusic?.({ showCoverArt: v })}
+                  />
+
+                  {(() => {
+                    const deckOpts = [
+                      { k: "showTitle", label: "Title" },
+                      { k: "showArtist", label: "Artist" },
+                      { k: "showDuration", label: "Duration" },
+                      { k: "showFormatBadge", label: "Format" },
+                      { k: "showWaveform", label: "Waveform" },
+                    ];
+                    const activeDeckCount = deckOpts.filter(
+                      (o) => activeCfg[o.k] !== false
+                    ).length;
+                    return (
+                      <div className="hm-label-cfg-card">
+                        <div className="hm-label-cfg-head">
+                          <span>Record Deck &amp; Badges</span>
+                          <span className="hm-label-cap-pill">{activeDeckCount} / 5</span>
+                        </div>
+                        <div className="hm-label-chip-grid">
+                          {deckOpts.map((o) => {
+                            const isOn = activeCfg[o.k] !== false;
+                            return (
+                              <button
+                                key={o.k}
+                                type="button"
+                                className={`hm-label-chip ${isOn ? "active" : ""}`}
+                                onClick={() => patchMusic?.({ [o.k]: !isOn })}
+                              >
+                                {o.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="hm-label-cfg-head" style={{ marginTop: 6 }}>
+                          <span>Spinning Vinyl Peek</span>
+                          <span className="hm-label-cap-pill">Hover / Play</span>
+                        </div>
+                        <div className="hm-label-chip-grid">
+                          {[
+                            { val: true, label: "On" },
+                            { val: false, label: "Off" },
+                          ].map((opt) => {
+                            const isOn = (activeCfg.vinylPeek !== false) === opt.val;
+                            return (
+                              <button
+                                key={String(opt.val)}
+                                type="button"
+                                className={`hm-label-chip ${isOn ? "active" : ""}`}
+                                onClick={() => patchMusic?.({ vinylPeek: opt.val })}
+                                title="Slides a rotating vinyl record out from behind the sleeve on hover/play"
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="hm-label-cfg-head" style={{ marginTop: 6 }}>
+                          <span>Play / Pause Button</span>
+                          <span className="hm-label-cap-pill">Bottom-Right</span>
+                        </div>
+                        <div className="hm-label-chip-grid">
+                          {[
+                            { val: true, label: "On" },
+                            { val: false, label: "Off" },
+                          ].map((opt) => {
+                            const isOn = (activeCfg.showPlayBtn !== false) === opt.val;
+                            return (
+                              <button
+                                key={String(opt.val)}
+                                type="button"
+                                className={`hm-label-chip ${isOn ? "active" : ""}`}
+                                onClick={() => patchMusic?.({ showPlayBtn: opt.val })}
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+
+                        <div className="hm-label-cfg-head" style={{ marginTop: 6 }}>
+                          <span>Double-Click Card</span>
+                          <span className="hm-label-cap-pill">
+                            {activeCfg.doubleClickAction === "editor"
+                              ? "Corner = Player"
+                              : "Corner = Studio"}
+                          </span>
+                        </div>
+                        <div className="hm-label-chip-grid">
+                          {[
+                            { val: "player", label: "Studio Player" },
+                            { val: "editor", label: "Track Studio" },
+                          ].map((opt) => {
+                            const isOn =
+                              (activeCfg.doubleClickAction === "editor" ? "editor" : "player") ===
+                              opt.val;
+                            return (
+                              <button
+                                key={opt.val}
+                                type="button"
+                                className={`hm-label-chip ${isOn ? "active" : ""}`}
+                                onClick={() => patchMusic?.({ doubleClickAction: opt.val })}
+                                title={
+                                  opt.val === "player"
+                                    ? "Double-click plays & opens Studio Player; top-right corner button opens Track Studio"
+                                    : "Double-click opens Track Studio; top-right corner button opens Studio Player"
+                                }
+                              >
+                                {opt.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    );
+                  })()}
+                </>
+              ) : (
+                <>
               {!isWallMode && (
                 <>
                   <FolderScopeRow
@@ -1541,7 +2081,101 @@ export default function CustomizeDrawer({
                     </div>
                   );
                 })()}
+                </>
+              )}
             </DrawerSection>
+
+            {/* 3. GEOMETRY (MUSIC) */}
+            {engineMode === "music" && (
+              <>
+                <DrawerSection id="geometry" title="2. Layout & Card Geometry">
+                  <div className="hm-drawer-seg-row">
+                    {[
+                      { id: "record_2_3", label: "2:3 Record" },
+                      { id: "sleeve_1_1", label: "1:1 Sleeve" },
+                      { id: "pure_cover", label: "Pure Cover" },
+                      { id: "detail_list", label: "Detail List" },
+                    ].map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        className={`hm-drawer-seg-btn ${
+                          (activeCfg.cardStyle || "record_2_3") === opt.id ? "active" : ""
+                        }`}
+                        onClick={() => patchMusic?.({ cardStyle: opt.id })}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <DrawerSlider
+                    label="Columns"
+                    hint="Record cards per row (Ctrl + Wheel also adjusts live)"
+                    value={isWallMode ? activeCfg.cols ?? 2 : activeCfg.cols ?? 5}
+                    min={1}
+                    max={isWallMode ? 6 : 10}
+                    onChange={(v) => patchMusic?.({ cols: v })}
+                  />
+                  {!isWallMode && (
+                    <DrawerSlider
+                      label="Canvas Width"
+                      value={activeCfg.sizeFill ?? 92}
+                      min={30}
+                      max={100}
+                      step={2}
+                      unit="%"
+                      onChange={(v) => patchMusic?.({ sizeFill: v })}
+                    />
+                  )}
+                  <DrawerSlider
+                    label="Card Gap"
+                    value={activeCfg.gap ?? 16}
+                    min={4}
+                    max={36}
+                    unit="px"
+                    onChange={(v) => patchMusic?.({ gap: v })}
+                  />
+                  <DrawerSlider
+                    label="Corner Radius"
+                    value={activeCfg.cornerRadius ?? 14}
+                    min={0}
+                    max={28}
+                    unit="px"
+                    onChange={(v) => patchMusic?.({ cornerRadius: v })}
+                  />
+                </DrawerSection>
+
+                <DrawerSection id="polish" title="3. Polish & Hover Candy">
+                  <DrawerToggle
+                    label="Soft Edge Fade"
+                    hint="Subtle gradient vignette at scrolling edges"
+                    checked={activeCfg.edgeFade !== false}
+                    onChange={(v) => patchMusic?.({ edgeFade: v })}
+                  />
+                  <DrawerSelect
+                    label="Hover FX"
+                    hint="Micro-animation on mouse hover"
+                    value={activeCfg.hoverFX || "pop"}
+                    onChange={(v) => patchMusic?.({ hoverFX: v })}
+                  >
+                    <option value="glow">Glow Only</option>
+                    <option value="pop">Lift Pop</option>
+                    <option value="tilt">3D Tilt</option>
+                    <option value="pop_tilt">Pop + 3D Tilt</option>
+                    <option value="bounce">Spring Bounce</option>
+                  </DrawerSelect>
+                  <button
+                    type="button"
+                    className="hm-btn"
+                    style={{ width: "100%", justifyContent: "center", marginTop: 4 }}
+                    onClick={onResetEngineDefaults}
+                    title="Reset Music settings to clean defaults"
+                  >
+                    <RotateCcw size={12} /> Reset Defaults
+                  </button>
+                </DrawerSection>
+              </>
+            )}
 
             {/* 3. GEOMETRY */}
             {engineMode === "classic" && (
@@ -1562,7 +2196,9 @@ export default function CustomizeDrawer({
                   <button
                     type="button"
                     className={`hm-drawer-seg-btn ${
-                      classicCfg.tileShape === "cube" ? "active" : ""
+                      classicCfg.tileShape === "cube" && classicCfg.layoutStyle !== "detail_list"
+                        ? "active"
+                        : ""
                     }`}
                     onClick={() => patchClassic({ layoutStyle: "grid", tileShape: "cube" })}
                     title="Uniform 1:1 square cards"
@@ -1580,6 +2216,16 @@ export default function CustomizeDrawer({
                     title="Uncropped staggered Pinterest waterfall"
                   >
                     Masonry
+                  </button>
+                  <button
+                    type="button"
+                    className={`hm-drawer-seg-btn ${
+                      classicCfg.layoutStyle === "detail_list" ? "active" : ""
+                    }`}
+                    onClick={() => patchClassic({ layoutStyle: "detail_list", tileShape: "natural" })}
+                    title="Windows Explorer-style detail list showing dimensions, folder & prompt"
+                  >
+                    Detail List
                   </button>
                 </div>
 
@@ -1963,7 +2609,7 @@ export default function CustomizeDrawer({
               })()}
 
             {/* 4. MOTION & CRUISE (Classic & Conveyor) */}
-            {engineMode !== "slideshow" && (
+            {engineMode !== "slideshow" && engineMode !== "music" && (
               <DrawerSection id="motion" title="4. Motion & Cruise">
                 <DrawerSlider
                   label="Auto-Scroll Speed"
@@ -2017,7 +2663,7 @@ export default function CustomizeDrawer({
             )}
 
             {/* 5. TRANSITIONS & VISUAL POLISH (Classic & Conveyor) */}
-            {engineMode !== "slideshow" && (
+            {engineMode !== "slideshow" && engineMode !== "music" && (
               <DrawerSection id="polish" title="5. Polish & Hover Candy">
                 {engineMode === "classic" && (
                   <DrawerSelect
@@ -2112,6 +2758,8 @@ export default function CustomizeDrawer({
                 onReorderRoots={onReorderRoots}
                 dropActionMode={dropActionMode}
                 setDropActionMode={setDropActionMode}
+                hoverFolderGlow={hoverFolderGlow}
+                setHoverFolderGlow={setHoverFolderGlow}
               />
             )}
           </>

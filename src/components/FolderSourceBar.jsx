@@ -24,7 +24,8 @@ const CAPSULE_SPRING = {
 export default function FolderSourceBar({
   appMode,
   purgatoryOpen = false,
-  folders,
+  folders = [],
+  audioFolders = [],
   roots = [],
   singleFolderSpec,
   onSetSingleFolder,
@@ -93,6 +94,10 @@ export default function FolderSourceBar({
       : "";
   const selectedZoneNum = Math.max(1, zones.findIndex((z) => z.id === selectedZone?.id) + 1);
 
+  const activeQuickFolders =
+    isWall && selectedZone?.engineMode === "music" && audioFolders.length > 0
+      ? audioFolders
+      : folders;
   const quickFolderOptions = [
     ...(quickSelectVal === "__CUSTOM__"
       ? [
@@ -106,7 +111,7 @@ export default function FolderSourceBar({
           },
         ]
       : []),
-    ...folders.map((f) => ({
+    ...activeQuickFolders.map((f) => ({
       value: f.value,
       label: f.label,
       menuLabel: f.menuLabel,

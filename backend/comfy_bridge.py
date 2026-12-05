@@ -19,12 +19,19 @@ import shutil
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
 
 DEFAULT_PROBE_URLS = ("http://127.0.0.1:8188", "http://127.0.0.1:8000")
 BRIDGE_DIR_NAME = "ComfyUI-Atelier-Bridge"
-_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler)
 _VERSION_RE = re.compile(r'BRIDGE_VERSION\s*=\s*["\']([^"\']+)["\']')
+_MAX_COMFY_HTTP_BYTES = 2 * 1024 * 1024
 
 
 def sanitize_json_value(obj: Any) -> Any:
@@ -59,9 +66,37 @@ def normalize_comfy_url(raw_url: str) -> str:
     url = str(raw_url or "").strip().rstrip("/")
     if not url or url.lower() == "auto":
         return ""
-    if not (url.startswith("http://") or url.startswith("https://")):
+    if "://" not in url:
         url = f"http://{url}"
-    return url.rstrip("/")
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except Exception:
+        return ""
+    if parsed.scheme.lower() != "http" or parsed.username or parsed.password:
+        return ""
+    if (parsed.path not in ("", "/")) or parsed.params or parsed.query or parsed.fragment:
+        return ""
+    host = (parsed.hostname or "").lower()
+    if host not in ("127.0.0.1", "localhost", "::1"):
+        return ""
+    try:
+        port = parsed.port
+    except ValueError:
+        return ""
+    host_fmt = f"[{host}]" if ":" in host else host
+    return f"http://{host_fmt}:{port}" if port else f"http://{host_fmt}"
+
+
+def _is_safe_local_dir(path_str: str) -> str:
+    raw = str(path_str or "").strip()
+    if not raw or raw.startswith("\\\\") or raw.startswith("//"):
+        return ""
+    if not os.path.isabs(raw):
+        return ""
+    abs_p = os.path.abspath(raw)
+    if abs_p.startswith("\\\\") or os.path.islink(abs_p) or not os.path.isdir(abs_p):
+        return ""
+    return abs_p
 
 
 def _http_json(
@@ -79,7 +114,10 @@ def _http_json(
     req = urllib.request.Request(url, data=data, headers=headers, method=method.upper())
     try:
         with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
+            raw_bytes = resp.read(_MAX_COMFY_HTTP_BYTES + 1)
+            if len(raw_bytes) > _MAX_COMFY_HTTP_BYTES:
+                return False, 413, {"error": "Response too large"}
+            raw = raw_bytes.decode("utf-8", errors="replace")
             try:
                 parsed = json.loads(raw) if raw else {}
             except Exception:
@@ -87,7 +125,7 @@ def _http_json(
             return True, int(getattr(resp, "status", 200) or 200), parsed
     except urllib.error.HTTPError as err:
         try:
-            raw = err.read().decode("utf-8", errors="replace")
+            raw = err.read(262144).decode("utf-8", errors="replace")
             parsed = json.loads(raw) if raw else {}
         except Exception:
             parsed = {}
@@ -246,12 +284,8 @@ def probe_comfy_status(
             chosen["url"], chosen.get("system_stats")
         )
 
-    clean_rem_root = os.path.abspath(remembered_root) if remembered_root and os.path.isdir(remembered_root) else ""
-    clean_rem_cn = (
-        os.path.abspath(remembered_custom_nodes)
-        if remembered_custom_nodes and os.path.isdir(remembered_custom_nodes)
-        else ""
-    )
+    clean_rem_root = _is_safe_local_dir(remembered_root)
+    clean_rem_cn = _is_safe_local_dir(remembered_custom_nodes)
 
     root_path = detected_paths["rootPath"] or clean_rem_root
     custom_nodes_path = detected_paths["customNodesPath"] or clean_rem_cn
@@ -318,7 +352,7 @@ def install_bridge_to_comfy(
         elif os.path.basename(os.path.abspath(root_dir)).lower() == "custom_nodes":
             cn_dir = os.path.abspath(root_dir)
 
-    if not cn_dir or not os.path.isdir(cn_dir):
+    if not cn_dir or not os.path.isdir(cn_dir) or os.path.islink(cn_dir):
         return {
             "ok": False,
             "error": "Could not locate ComfyUI's custom_nodes folder yet. Start ComfyUI once or pick your ComfyUI folder manually.",
@@ -330,21 +364,31 @@ def install_bridge_to_comfy(
         if os.path.isdir(inner_cn):
             cn_dir = inner_cn
 
-    dest_dir = os.path.join(os.path.abspath(cn_dir), BRIDGE_DIR_NAME)
-    web_dest = os.path.join(dest_dir, "web")
-    os.makedirs(web_dest, exist_ok=True)
+    if os.path.islink(cn_dir):
+        return {"ok": False, "error": "Invalid custom_nodes directory"}
+    cn_real = os.path.realpath(cn_dir)
+    if os.path.basename(cn_real).lower() != "custom_nodes":
+        return {"ok": False, "error": "Target folder must be ComfyUI's custom_nodes directory"}
 
-    for rel in ("__init__.py", "README.md", os.path.join("web", "atelier_bridge.js")):
-        src_file = os.path.join(src_dir, rel)
-        dst_file = os.path.join(dest_dir, rel)
-        if os.path.isfile(src_file):
-            shutil.copy2(src_file, dst_file)
+    dest_dir = os.path.join(cn_real, BRIDGE_DIR_NAME)
+    if os.path.islink(dest_dir):
+        return {"ok": False, "error": "Invalid target directory"}
+    web_dest = os.path.join(dest_dir, "web")
+    try:
+        os.makedirs(web_dest, exist_ok=True)
+        for rel in ("__init__.py", "README.md", os.path.join("web", "atelier_bridge.js")):
+            src_file = os.path.join(src_dir, rel)
+            dst_file = os.path.join(dest_dir, rel)
+            if os.path.isfile(src_file):
+                shutil.copy2(src_file, dst_file)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
 
     ver = read_bridge_version(dest_dir)
     return {
         "ok": True,
         "installed_path": dest_dir,
-        "customNodesPath": os.path.abspath(cn_dir),
+        "customNodesPath": cn_real,
         "bridge_version": ver,
         "restart_recommended": True,
     }
@@ -391,23 +435,31 @@ def sync_installed_bridge_if_needed(
     }
 
 
-def uninstall_bridge_from_comfy(target_custom_nodes: str = "", target_root: str = "") -> Dict[str, Any]:
+def uninstall_bridge_from_comfy(target_custom_nodes: str = "", target_root: str = "", lab_root: str = "") -> Dict[str, Any]:
     cn_dir = str(target_custom_nodes or "").strip()
     if not cn_dir and target_root:
         cand_cn = os.path.join(os.path.abspath(target_root), "custom_nodes")
         if os.path.isdir(cand_cn):
             cn_dir = cand_cn
 
-    if not cn_dir or not os.path.isdir(cn_dir):
+    if not cn_dir or not os.path.isdir(cn_dir) or os.path.islink(cn_dir):
         return {"ok": False, "error": "ComfyUI custom_nodes folder not found"}
+    cn_real = os.path.realpath(cn_dir)
+    if os.path.basename(cn_real).lower() != "custom_nodes":
+        return {"ok": False, "error": "Target folder must be ComfyUI's custom_nodes directory"}
 
-    dest_dir = os.path.join(os.path.abspath(cn_dir), BRIDGE_DIR_NAME)
-    if os.path.basename(dest_dir) != BRIDGE_DIR_NAME:
+    dest_dir = os.path.join(cn_real, BRIDGE_DIR_NAME)
+    if os.path.basename(dest_dir) != BRIDGE_DIR_NAME or os.path.islink(dest_dir):
         return {"ok": False, "error": "Invalid target directory"}
+    if lab_root and os.path.normcase(os.path.realpath(dest_dir)) == os.path.normcase(os.path.realpath(get_bundled_bridge_dir(lab_root))):
+        return {"ok": False, "error": "Cannot remove bundled bridge source"}
     if not os.path.exists(dest_dir):
         return {"ok": True, "removed": False}
 
-    shutil.rmtree(dest_dir)
+    try:
+        shutil.rmtree(dest_dir)
+    except OSError as exc:
+        return {"ok": False, "error": str(exc)}
     return {"ok": True, "removed": True, "removed_path": dest_dir}
 
 
@@ -564,7 +616,15 @@ def inspect_picked_comfy_folder(picked_path: str, lab_root: str = "") -> Dict[st
     }
 
 
-def _open_save_workflow_dialog_sync(default_filename: str, initial_dir: str = "") -> Dict[str, Any]:
+def _open_windows_save_dialog_sync(
+    default_filename: str,
+    initial_dir: str = "",
+    *,
+    filter_label: str = "ComfyUI Workflow (*.json)",
+    filter_spec: str = "*.json",
+    default_ext: str = "json",
+    dialog_title: str = "Save ComfyUI Workflow (.json)",
+) -> Dict[str, Any]:
     if sys.platform != "win32":
         return {"ok": False, "cancelled": False, "error": "Save dialog only supported on Windows"}
 
@@ -656,17 +716,18 @@ def _open_save_workflow_dialog_sync(default_filename: str, initial_dir: str = ""
         GetResult = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p))(vtbl[20])
         SetDefaultExtension = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p, wintypes.LPCWSTR)(vtbl[22])
 
-        filters = (_COMDLG_FILTERSPEC * 1)(_COMDLG_FILTERSPEC("ComfyUI Workflow (*.json)", "*.json"))
+        filters = (_COMDLG_FILTERSPEC * 1)(_COMDLG_FILTERSPEC(filter_label, filter_spec))
         SetFileTypes(p_dlg, 1, filters)
         SetFileTypeIndex(p_dlg, 1)
-        SetDefaultExtension(p_dlg, "json")
+        if default_ext:
+            SetDefaultExtension(p_dlg, default_ext)
 
         opts = wintypes.DWORD(0)
         GetOptions(p_dlg, ctypes.byref(opts))
         FOS_OVERWRITEPROMPT = 0x00000002
         FOS_FORCEFILESYSTEM = 0x00000040
         SetOptions(p_dlg, opts.value | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)
-        SetTitle(p_dlg, "Save ComfyUI Workflow (.json)")
+        SetTitle(p_dlg, dialog_title)
         SetFileName(p_dlg, default_filename)
 
         if initial_dir:
@@ -716,10 +777,14 @@ def _open_save_workflow_dialog_sync(default_filename: str, initial_dir: str = ""
             ole32.CoUninitialize()
 
 
-def save_workflow_windows_dialog(
-    workflow_data: Dict[str, Any],
+def _pick_windows_save_path(
     default_filename: str,
     initial_dir: str = "",
+    *,
+    filter_label: str,
+    filter_spec: str,
+    default_ext: str,
+    dialog_title: str,
 ) -> Dict[str, Any]:
     if sys.platform != "win32":
         return {"ok": False, "cancelled": False, "error": "Save dialog only supported on Windows"}
@@ -728,7 +793,14 @@ def save_workflow_windows_dialog(
     result_box: Dict[str, Any] = {"result": None}
 
     def _run_sta() -> None:
-        result_box["result"] = _open_save_workflow_dialog_sync(default_filename, initial_dir)
+        result_box["result"] = _open_windows_save_dialog_sync(
+            default_filename,
+            initial_dir,
+            filter_label=filter_label,
+            filter_spec=filter_spec,
+            default_ext=default_ext,
+            dialog_title=dialog_title,
+        )
 
     th = threading.Thread(target=_run_sta, daemon=True)
     th.start()
@@ -736,6 +808,22 @@ def save_workflow_windows_dialog(
     res = result_box.get("result")
     if not isinstance(res, dict):
         return {"ok": False, "cancelled": True, "error": "Save dialog timed out"}
+    return res
+
+
+def save_workflow_windows_dialog(
+    workflow_data: Dict[str, Any],
+    default_filename: str,
+    initial_dir: str = "",
+) -> Dict[str, Any]:
+    res = _pick_windows_save_path(
+        default_filename,
+        initial_dir,
+        filter_label="ComfyUI Workflow (*.json)",
+        filter_spec="*.json",
+        default_ext="json",
+        dialog_title="Save ComfyUI Workflow (.json)",
+    )
     if not res.get("ok") or res.get("cancelled") or not res.get("path"):
         return res
 
@@ -747,6 +835,44 @@ def save_workflow_windows_dialog(
         with open(target_path, "w", encoding="utf-8") as f:
             json.dump(clean_wf, f, indent=2, ensure_ascii=False, allow_nan=False)
         return {"ok": True, "cancelled": False, "path": target_path}
+    except Exception as exc:
+        return {"ok": False, "cancelled": False, "error": str(exc)}
+
+
+def save_binary_windows_dialog(
+    raw_bytes: bytes,
+    default_filename: str,
+    initial_dir: str = "",
+    *,
+    filter_label: str = "Image File (*.jpg;*.jpeg;*.png;*.webp)",
+    filter_spec: str = "*.jpg;*.jpeg;*.png;*.webp",
+    default_ext: str = "jpg",
+    dialog_title: str = "Extract Cover Art",
+) -> Dict[str, Any]:
+    """Open native Windows Save As dialog and write raw binary data to the chosen path."""
+    res = _pick_windows_save_path(
+        default_filename,
+        initial_dir,
+        filter_label=filter_label,
+        filter_spec=filter_spec,
+        default_ext=default_ext,
+        dialog_title=dialog_title,
+    )
+    if not res.get("ok") or res.get("cancelled") or not res.get("path"):
+        return res
+
+    target_path = res["path"]
+    if default_ext and not os.path.splitext(target_path)[1]:
+        target_path += f".{default_ext.lstrip('.')}"
+    try:
+        with open(target_path, "wb") as f:
+            f.write(raw_bytes)
+        return {
+            "ok": True,
+            "cancelled": False,
+            "path": target_path,
+            "filename": os.path.basename(target_path),
+        }
     except Exception as exc:
         return {"ok": False, "cancelled": False, "error": str(exc)}
 

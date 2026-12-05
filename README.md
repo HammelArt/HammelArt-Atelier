@@ -8,12 +8,14 @@ https://github.com/user-attachments/assets/15053f2b-abd0-4ba1-9c59-26252fe9682a
 
 ## Highlights
 
-- **Five Distinct Display Modes:** Switch instantaneously between **Classic Grid**, **Conveyor Streams**, timed **Slideshow**, interactive **Table Pile Collage Desk**, and resizable **Multi-Zone Wall (`Z1..ZN`)**.
+- **Six Distinct Display Modes:** Switch instantaneously between **Classic Grid**, **Conveyor Streams**, timed **Slideshow**, interactive **Table Pile Collage Desk**, resizable **Multi-Zone Wall (`Z1..ZN`)**, and the **Music Vault** audio studio.
 - **True Borderless Monitor Fullscreen & Idle Screensaver:** Both the Desktop window (`pywebview` / Win32) and Browser mode expand cleanly edge-to-edge without titlebars or taskbars across Slideshow, Table Pile, Lightbox, and Idle Screensaver — while keeping full drag/fling/inspect controls active in manual fullscreen.
+- **Big Player, Web Audio DSP & Rhythm VisualFX (`v0.9.7-beta`):** Dual-deck crossfade, 5-band EQ, 48-band Spectrum, synced Lyrics, persistent Playlists, Track Studio tag/cover editor, and a 7-slot audio-reactive VisualFX engine (`Eco Crisp`, `Stage Glow`, `Kinetic Club`, `Full Studio`) with OKLab theme rotation and live Crest/Wave/Spectrum backdrops.
 - **Tactile Radial Context Wheel & Curved Arc Slider:** Right-click cards, folders, stages, or Lightbox views for rapid contextual controls — including a theme-tinted curved SVG arc slider (`32% – 156%`) for scaling individual collage prints live.
-- **Multi-Root Organizer & Hold-to-Drag:** Mount multiple libraries across drives, save Folder Combos, hide folders non-destructively, toggle count vs disk-size readouts, hold-drag tiles straight into folders, or drop files in from Windows Explorer.
+- **Watermark Studio & Duplicate Finder:** Nondestructive text/logo/PNG watermarking (single & batch) alongside fast duplicate detection and safe Purgatory cleanup.
+- **Multi-Root Organizer & Hold-to-Drag:** Mount multiple libraries (`visual`, `music`, or `hybrid`) across drives, save Folder Combos, hide folders non-destructively, toggle count vs disk-size readouts, hold-drag tiles straight into folders, or drop files in from Windows Explorer.
 - **Two-Tier Safe Purgatory & 120fps FX:** Stage rejects safely inside Purgatory (`X` / `Del`), rescue anytime, or permanently remove via configurable deletion effects (`Ember`, `Lightning`, `Poof`, `Instant`).
-- **Fast Search & Detailed Media Filters:** Instant keyword, prompt, model, note, and curation search backed by a deep multi-facet filter modal.
+- **Fast Boolean Search & Detailed Media Filters:** Instant `AND` / `OR` (`|`) / `"phrase"` / `-exclude` search across keywords, prompts, models, notes, and curation backed by a deep multi-facet filter modal.
 - **1-Click Zero-Node ComfyUI Bridge:** Connects silently across all ComfyUI tabs (Browser, Portable, Desktop Electron, EzI/Tauri) with auto-detected paths, a 1-click installer inside `? → 05 ComfyUI`, **Open in ComfyUI** (opens workflows in a brand-new tab + brings ComfyUI forward), Smart **Sleeping Mode**, Explorer Quick-Open Folders, and `Save Workflow (.json)`.
 - **100% Isolated Personal Storage (`userdata/`):** Mounted folders, thumbnails, favorites, pins, notes, presets, themes, and window state stay strictly inside the gitignored `userdata/` folder — leaving your source media folders untouched and `git pull` updates completely safe.
 
@@ -66,6 +68,15 @@ Link HammelArt Atelier directly to your live ComfyUI session without cluttering 
 
 ![Zero-Node ComfyUI Bridge Hub](docs/screenshots/08_comfyui_bridge.png)
 
+### 9. Music Vault, Big Player Studio & Rhythm VisualFX (`v0.9.7-beta`)
+Turn HammelArt Atelier into an integrated music studio & audio-reactive showcase alongside your visual library:
+- **Music Vault & Card Styles:** Browse `music` or `hybrid` roots in `Record 2:3`, `Sleeve 1:1`, `Pure Cover`, or `Detail List` layouts with extracted waveform previews and audio-aware filters.
+- **Big Player, Queue & Studio DSP:** Fullscreen player deck with `Cover`, `Vinyl`, synced `Lyrics`, and 48-band `Spectrum` monitors, drag-reorderable Queue & Playlist Studio (`userdata/audio_playlists.json`), 5-band EQ, crossfade, speed/pitch lock, and sleep timer — plus a docked or floating Sideplayer.
+- **Rhythm Brain VisualFX:** Volume-independent Dual-Analyser AGC (`Kick`, `Bass`, `Mid`, `High`, `Energy`), 4 Quick Presets (`Eco Crisp` default through `Full Studio`), `Raw | Velvet` transient feel, OKLab theme rotation, and Crest/Wave/Spectrum backdrops across both gallery and music stages.
+- **Track Studio, Watermark Studio & Duplicate Finder:** Edit audio tags, crop/extract cover art, or import Suno metadata (`Keep File Date` ON by default); apply nondestructive single/batch watermarks; and scan & clean up duplicates safely through Purgatory.
+
+![HammelArt Atelier v0.9.7-beta — Music Vault, VisualFX & Studio Highlights](docs/screenshots/09_release_highlights.png)
+
 ---
 
 ## Keyboard & Mouse Controls
@@ -106,6 +117,15 @@ Link HammelArt Atelier directly to your live ComfyUI session without cluttering 
 | `F` / `X` / `Del` | Favorite (`F`) · Purgatory (`X`/`Del`) · Burn (`+ Shift`) |
 | `Right-Click` | Open Lightbox Radial Menu |
 | `Esc` | Exit fullscreen first, or close Lightbox |
+
+### Atelier Big Player
+| Input | Action |
+| :--- | :--- |
+| `Space` | Play / Pause active track |
+| `←` / `→` | Seek `-5s` / `+5s` |
+| `Shift` + `←` / `→` | Previous / Next track in queue |
+| `M` | Mute / Unmute master audio |
+| `Esc` | Close Big Player |
 
 ---
 

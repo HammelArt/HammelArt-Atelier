@@ -10,18 +10,21 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+from collections import deque
 import ctypes
 from ctypes import wintypes
 import hashlib
+import io
 import json
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote
 import uuid
 from aiohttp import web
 
@@ -46,8 +49,203 @@ def _user_data_path(filename: str) -> str:
 
 
 ROOTS_CONFIG_PATH = _user_data_path("roots_config.json")
+AUDIO_ROOTS_CONFIG_PATH = _user_data_path("audio_roots_config.json")
 SESSION_STATE_PATH = _user_data_path("ui_session.json")
 _SESSION_LOCK = threading.Lock()
+AUDIO_PLAYLISTS_PATH = _user_data_path("audio_playlists.json")
+_PLAYLISTS_LOCK = threading.Lock()
+WATERMARKS_PATH = _user_data_path("watermarks.json")
+WATERMARK_ASSETS_DIR = os.path.join(USERDATA_DIR, "watermark_logos")
+os.makedirs(WATERMARK_ASSETS_DIR, exist_ok=True)
+VISUALFX_PRESETS_PATH = _user_data_path("visualfx_presets.json")
+_VISUALFX_LOCK = threading.Lock()
+VISUALFX_PERF_LOG_PATH = _user_data_path("vfx_perf_log.json")
+_VISUALFX_PERF_LOCK = threading.Lock()
+
+
+def _vfx_clamp(val, lo: float, hi: float, fallback: float) -> float:
+    try:
+        n = float(val)
+    except (TypeError, ValueError):
+        return fallback
+    return max(lo, min(hi, n))
+
+
+def _sanitize_vfx_tuning(raw: object) -> dict:
+    src = raw if isinstance(raw, dict) else {}
+    return {
+        "sensitivity": round(_vfx_clamp(src.get("sensitivity"), 0.4, 2.5, 1.0), 2),
+        "kickThreshold": round(_vfx_clamp(src.get("kickThreshold"), 0.1, 0.9, 0.42), 2),
+        "kickDecay": round(_vfx_clamp(src.get("kickDecay"), 0.65, 0.96, 0.84), 2),
+        "kickCooldownMs": int(round(_vfx_clamp(src.get("kickCooldownMs"), 60, 260, 110))),
+        "smoothing": round(_vfx_clamp(src.get("smoothing"), 0.1, 0.85, 0.45), 2),
+        "agcStrength": round(_vfx_clamp(src.get("agcStrength"), 0.0, 1.0, 0.80), 2),
+    }
+
+
+def _default_vfx_presets() -> list[dict]:
+    now_ts = int(time.time() * 1000)
+    return [
+        {
+            "id": "vfx_metal_kick",
+            "name": "Symphonic Metal Kick",
+            "updated_at": now_ts,
+            "tuning": {
+                "sensitivity": 1.05,
+                "kickThreshold": 0.42,
+                "kickDecay": 0.82,
+                "kickCooldownMs": 95,
+                "smoothing": 0.40,
+                "agcStrength": 0.80,
+            },
+        },
+        {
+            "id": "vfx_sub_bass",
+            "name": "Sub-Bass Heavy",
+            "updated_at": now_ts - 1000,
+            "tuning": {
+                "sensitivity": 1.0,
+                "kickThreshold": 0.50,
+                "kickDecay": 0.86,
+                "kickCooldownMs": 120,
+                "smoothing": 0.45,
+                "agcStrength": 0.95,
+            },
+        },
+        {
+            "id": "vfx_chill_ambient",
+            "name": "Chill Ambient",
+            "updated_at": now_ts - 2000,
+            "tuning": {
+                "sensitivity": 1.10,
+                "kickThreshold": 0.28,
+                "kickDecay": 0.92,
+                "kickCooldownMs": 160,
+                "smoothing": 0.65,
+                "agcStrength": 0.65,
+            },
+        },
+        {
+            "id": "vfx_acoustic",
+            "name": "Acoustic & Vocals",
+            "updated_at": now_ts - 3000,
+            "tuning": {
+                "sensitivity": 1.15,
+                "kickThreshold": 0.32,
+                "kickDecay": 0.87,
+                "kickCooldownMs": 125,
+                "smoothing": 0.48,
+                "agcStrength": 0.70,
+            },
+        },
+    ]
+
+
+def _sanitize_vfx_preset(raw: object, existing_id: str | None = None) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    name = str(raw.get("name") or "").strip()[:80] or "Custom Reactivity"
+    pid = existing_id or str(raw.get("id") or "").strip()
+    if not pid:
+        pid = f"vfx_{secrets.token_hex(4)}"
+    pid = re.sub(r"[^a-zA-Z0-9_\-]", "", pid)[:48] or f"vfx_{secrets.token_hex(4)}"
+    return {
+        "id": pid,
+        "name": name,
+        "updated_at": int(time.time() * 1000),
+        "tuning": _sanitize_vfx_tuning(raw.get("tuning")),
+    }
+
+
+def _load_vfx_store() -> dict:
+    with _VISUALFX_LOCK:
+        if os.path.isfile(VISUALFX_PRESETS_PATH):
+            try:
+                with open(VISUALFX_PRESETS_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("presets"), list):
+                    cleaned = [p for p in (_sanitize_vfx_preset(x) for x in data["presets"]) if p]
+                    if cleaned:
+                        aid = str(data.get("active_id") or "")
+                        if not any(p["id"] == aid for p in cleaned):
+                            aid = cleaned[0]["id"]
+                        return {"version": 1, "active_id": aid, "presets": cleaned}
+            except Exception:
+                pass
+        starters = _default_vfx_presets()
+        store = {"version": 1, "active_id": starters[0]["id"], "presets": starters}
+        _save_vfx_store_locked(store)
+        return store
+
+
+def _save_vfx_store_locked(store: dict) -> None:
+    os.makedirs(os.path.dirname(VISUALFX_PRESETS_PATH), exist_ok=True)
+    tmp = f"{VISUALFX_PRESETS_PATH}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(store, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, VISUALFX_PRESETS_PATH)
+
+
+def _save_vfx_store(store: dict) -> dict:
+    with _VISUALFX_LOCK:
+        cleaned = [p for p in (_sanitize_vfx_preset(x) for x in (store.get("presets") or [])) if p]
+        if not cleaned:
+            cleaned = _default_vfx_presets()
+        aid = str(store.get("active_id") or "")
+        if not any(p["id"] == aid for p in cleaned):
+            aid = cleaned[0]["id"]
+        out = {"version": 1, "active_id": aid, "presets": cleaned}
+        _save_vfx_store_locked(out)
+        return out
+
+
+def _read_vfx_perf_log() -> list:
+    with _VISUALFX_PERF_LOCK:
+        if not os.path.isfile(VISUALFX_PERF_LOG_PATH):
+            return []
+        try:
+            with open(VISUALFX_PERF_LOG_PATH, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                return data["entries"]
+            if isinstance(data, list):
+                return data
+        except Exception:
+            pass
+        return []
+
+
+def _append_vfx_perf_log(new_entries: list) -> int:
+    if not new_entries:
+        return len(_read_vfx_perf_log())
+    with _VISUALFX_PERF_LOCK:
+        cur: list = []
+        if os.path.isfile(VISUALFX_PERF_LOG_PATH):
+            try:
+                with open(VISUALFX_PERF_LOG_PATH, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict) and isinstance(data.get("entries"), list):
+                    cur = data["entries"]
+            except Exception:
+                cur = []
+        cur.extend([e for e in new_entries if isinstance(e, dict)][:200])
+        if len(cur) > 1500:
+            cur = cur[-1500:]
+        os.makedirs(os.path.dirname(VISUALFX_PERF_LOG_PATH), exist_ok=True)
+        tmp = f"{VISUALFX_PERF_LOG_PATH}.tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": 1, "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "entries": cur}, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, VISUALFX_PERF_LOG_PATH)
+        return len(cur)
+
+
+def _clear_vfx_perf_log() -> None:
+    with _VISUALFX_PERF_LOCK:
+        if os.path.isfile(VISUALFX_PERF_LOG_PATH):
+            try:
+                os.remove(VISUALFX_PERF_LOG_PATH)
+            except Exception:
+                pass
 
 from backend.comfy_bridge import (  # noqa: E402
     inspect_picked_comfy_folder,
@@ -56,12 +254,110 @@ from backend.comfy_bridge import (  # noqa: E402
     open_workflow_in_comfy,
     probe_comfy_status,
     sanitize_json_value,
+    save_binary_windows_dialog,
     save_workflow_windows_dialog,
     sync_installed_bridge_if_needed,
     uninstall_bridge_from_comfy,
 )
+from backend.audio_indexer import (  # noqa: E402
+    AUDIO_MIME_MAP,
+    SUPPORTED_AUDIO_EXTS,
+    AudioIndexer,
+    _get_audio_file_lock,
+    fetch_suno_song_metadata,
+    read_audio_track_detail,
+    write_audio_track_cover,
+    write_audio_track_tags,
+)
 from backend.indexer import GalleryIndexer, SUPPORTED_EXTS  # noqa: E402
 from backend.updater import apply_update, check_updates  # noqa: E402
+from backend.watermark import (  # noqa: E402
+    apply_watermark_to_path,
+    list_available_fonts,
+    load_watermarks_store,
+    sanitize_watermark_preset,
+    save_watermarks_store,
+)
+
+
+def _normalize_playlist_track_ids(raw_ids) -> list[str]:
+    if not isinstance(raw_ids, list):
+        return []
+    seen: set[str] = set()
+    out: list[str] = []
+    for item in raw_ids:
+        tid = str(item or "").strip()
+        if not tid or tid in seen:
+            continue
+        seen.add(tid)
+        out.append(tid)
+    return out
+
+
+def _sanitize_playlist_entry(raw: object) -> dict | None:
+    if not isinstance(raw, dict):
+        return None
+    pid = str(raw.get("id") or "").strip()
+    name = str(raw.get("name") or "").strip()[:120]
+    if not pid or not name:
+        return None
+    now_ts = int(time.time() * 1000)
+    try:
+        created_at = int(raw.get("created_at") or now_ts)
+    except (TypeError, ValueError):
+        created_at = now_ts
+    try:
+        updated_at = int(raw.get("updated_at") or created_at)
+    except (TypeError, ValueError):
+        updated_at = created_at
+    return {
+        "id": pid,
+        "name": name,
+        "description": str(raw.get("description") or "").strip()[:500],
+        "track_ids": _normalize_playlist_track_ids(raw.get("track_ids")),
+        "created_at": created_at,
+        "updated_at": updated_at,
+    }
+
+
+def _load_audio_playlists() -> list[dict]:
+    with _PLAYLISTS_LOCK:
+        if not os.path.isfile(AUDIO_PLAYLISTS_PATH):
+            return []
+        try:
+            with open(AUDIO_PLAYLISTS_PATH, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except Exception:
+            return []
+        raw_list = data.get("playlists") if isinstance(data, dict) else (data if isinstance(data, list) else [])
+        if not isinstance(raw_list, list):
+            return []
+        cleaned = []
+        for entry in raw_list:
+            item = _sanitize_playlist_entry(entry)
+            if item is not None:
+                cleaned.append(item)
+        cleaned.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+        return cleaned
+
+
+def _save_audio_playlists(playlists: list[dict]) -> None:
+    with _PLAYLISTS_LOCK:
+        os.makedirs(os.path.dirname(AUDIO_PLAYLISTS_PATH), exist_ok=True)
+        payload = {"version": 1, "playlists": playlists}
+        tmp_path = f"{AUDIO_PLAYLISTS_PATH}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(payload, fh, ensure_ascii=False, indent=2)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, AUDIO_PLAYLISTS_PATH)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
 
 class _LASTINPUTINFO(ctypes.Structure):
@@ -198,10 +494,20 @@ def _make_root_id(path: str, is_first: bool = False, existing_roots: list | None
     return f"{cand}_{i}"
 
 
-def _make_root_entry(path: str, root_id: str = "root_1", label: str | None = None) -> dict:
+def _normalize_root_kind(raw: Any) -> str:
+    k = str(raw or "visual").strip().lower()
+    return k if k in ("visual", "music", "hybrid") else "visual"
+
+
+def _make_root_entry(
+    path: str,
+    root_id: str = "root_1",
+    label: str | None = None,
+    kind: str = "visual",
+) -> dict:
     abs_path = os.path.abspath(os.path.normpath(path))
     lbl = (label or "").strip() or os.path.basename(abs_path) or abs_path
-    return {"id": root_id, "label": lbl, "path": abs_path}
+    return {"id": root_id, "label": lbl, "path": abs_path, "kind": _normalize_root_kind(kind)}
 
 
 def _canonical_item_key(root_id: str, subfolder: str, filename: str) -> str:
@@ -215,15 +521,18 @@ def _canonical_item_key(root_id: str, subfolder: str, filename: str) -> str:
 
 
 def _load_roots_config(default_dir: str | None) -> dict:
-    """Loads persisted root config; seeds from default_dir on first launch if it exists."""
+    """Loads unified root config (`visual`/`music`/`hybrid`); migrates legacy audio_roots_config.json."""
+    roots: list[dict] = []
+    active_id = ""
+    seen_paths: dict[str, int] = {}
+    migrated_dirty = False
+
     if os.path.isfile(ROOTS_CONFIG_PATH):
         try:
             with open(ROOTS_CONFIG_PATH, "r", encoding="utf-8") as f:
                 data = json.load(f)
             if isinstance(data, dict):
                 raw_roots = data.get("roots", [])
-                roots = []
-                seen_paths = set()
                 if isinstance(raw_roots, list):
                     for i, entry in enumerate(raw_roots):
                         if not isinstance(entry, dict):
@@ -235,25 +544,65 @@ def _load_roots_config(default_dir: str | None) -> dict:
                         norm_k = os.path.normcase(abs_p)
                         if norm_k in seen_paths:
                             continue
-                        seen_paths.add(norm_k)
+                        seen_paths[norm_k] = len(roots)
                         rid = str(entry.get("id") or _make_root_id(abs_p, is_first=(i == 0), existing_roots=roots))
                         lbl = str(entry.get("label") or os.path.basename(abs_p) or abs_p)
-                        roots.append({"id": rid, "label": lbl, "path": abs_p})
+                        kind = _normalize_root_kind(entry.get("kind", "visual"))
+                        roots.append({"id": rid, "label": lbl, "path": abs_p, "kind": kind})
                 active_id = str(data.get("activeRootId") or (roots[0]["id"] if roots else ""))
-                if roots and not any(r["id"] == active_id for r in roots):
-                    active_id = roots[0]["id"]
-                return {"roots": roots, "activeRootId": active_id}
+        except Exception:
+            roots = []
+            seen_paths = {}
+
+    if not roots and default_dir:
+        candidate = os.path.abspath(os.path.normpath(default_dir))
+        if os.path.isdir(candidate):
+            seen_paths[os.path.normcase(candidate)] = 0
+            roots = [_make_root_entry(candidate, "root_1", kind="visual")]
+            active_id = "root_1"
+            migrated_dirty = True
+
+    # Seamless one-time merge of legacy `userdata/audio_roots_config.json` into unified roots
+    if os.path.isfile(AUDIO_ROOTS_CONFIG_PATH):
+        try:
+            with open(AUDIO_ROOTS_CONFIG_PATH, "r", encoding="utf-8") as f:
+                legacy_audio = json.load(f)
+            raw_audio_roots = legacy_audio.get("roots") if isinstance(legacy_audio, dict) else []
+            if isinstance(raw_audio_roots, list):
+                for entry in raw_audio_roots:
+                    if not isinstance(entry, dict):
+                        continue
+                    p = str(entry.get("path", "")).strip()
+                    if not p:
+                        continue
+                    abs_p = os.path.abspath(os.path.normpath(p))
+                    norm_k = os.path.normcase(abs_p)
+                    if norm_k in seen_paths:
+                        idx_pos = seen_paths[norm_k]
+                        if roots[idx_pos].get("kind") == "visual":
+                            roots[idx_pos]["kind"] = "hybrid"
+                            migrated_dirty = True
+                        continue
+                    rid = _make_root_id(abs_p, is_first=(len(roots) == 0), existing_roots=roots)
+                    lbl = str(entry.get("label") or os.path.basename(abs_p) or abs_p)
+                    seen_paths[norm_k] = len(roots)
+                    roots.append({"id": rid, "label": lbl, "path": abs_p, "kind": "music"})
+                    migrated_dirty = True
+            migrated_path = f"{AUDIO_ROOTS_CONFIG_PATH}.migrated"
+            try:
+                os.replace(AUDIO_ROOTS_CONFIG_PATH, migrated_path)
+            except OSError:
+                pass
         except Exception:
             pass
 
-    if default_dir:
-        candidate = os.path.abspath(os.path.normpath(default_dir))
-        if os.path.isdir(candidate):
-            cfg = {"roots": [_make_root_entry(candidate, "root_1")], "activeRootId": "root_1"}
-            _save_roots_config(cfg)
-            return cfg
+    if roots and not any(r["id"] == active_id for r in roots):
+        active_id = roots[0]["id"]
 
-    return {"roots": [], "activeRootId": ""}
+    cfg = {"roots": roots, "activeRootId": active_id}
+    if migrated_dirty and roots:
+        _save_roots_config(cfg)
+    return cfg
 
 
 def _save_roots_config(cfg: dict) -> None:
@@ -269,6 +618,18 @@ def _save_roots_config(cfg: dict) -> None:
             except Exception:
                 pass
         raise
+
+
+def _build_audio_indexers(roots: list[dict]) -> dict[str, AudioIndexer]:
+    indexers: dict[str, AudioIndexer] = {}
+    for entry in roots:
+        kind = _normalize_root_kind(entry.get("kind", "visual"))
+        if kind not in ("music", "hybrid"):
+            continue
+        p = entry.get("path")
+        if p and os.path.isdir(p):
+            indexers[entry["id"]] = AudioIndexer(output_dir=p)
+    return indexers
 
 
 def _open_modern_folder_dialog_sync(initial_dir: str | None = None, title: str = "Select Folder for HammelArt Atelier") -> dict:
@@ -421,10 +782,12 @@ async def _localhost_security_middleware(request: web.Request, handler):
         if parsed_host not in ("127.0.0.1", "localhost"):
             return web.json_response({"ok": False, "error": "Forbidden Host"}, status=403)
 
-    if request.method not in ("GET", "HEAD", "OPTIONS"):
+    if request.path.startswith("/api/"):
         sec_fetch = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_fetch and sec_fetch not in ("same-origin", "none"):
             return web.json_response({"ok": False, "error": "Forbidden cross-site request"}, status=403)
+
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
         origin = (request.headers.get("Origin") or "").strip()
         if origin:
             try:
@@ -457,6 +820,9 @@ def create_app(
     def _build_indexers(roots: list[dict]) -> dict[str, GalleryIndexer]:
         out: dict[str, GalleryIndexer] = {}
         for r in roots:
+            kind = _normalize_root_kind(r.get("kind", "visual"))
+            if kind not in ("visual", "hybrid"):
+                continue
             rid = r.get("id", "")
             path = r.get("path", "")
             if rid and path and os.path.isdir(path):
@@ -467,11 +833,18 @@ def create_app(
         "roots": cfg["roots"],
         "active_root_id": cfg["activeRootId"],
         "indexers": _build_indexers(cfg["roots"]),
+        "audio_indexers": _build_audio_indexers(cfg["roots"]),
         "warmup_task": None,
+        "audio_waveform_task": None,
+        "audio_waveform_priority": deque(),
+        "audio_waveform_status": {"active": False, "done": 0, "total": 0},
         "watcher_task": None,
         "watcher_baseline": None,
         "library_rev": 0,
         "event_queues": set(),
+        "dup_cache_lock": threading.Lock(),
+        "dup_edge_cache": {},
+        "dup_hash_cache": {},
         "scan_status": {
             "active": False,
             "rootLabel": "",
@@ -481,15 +854,56 @@ def create_app(
         },
     }
 
-    def _broadcast_library_change(added_count: int = 0, removed_count: int = 0) -> None:
-        state["library_rev"] += 1
-        payload = json.dumps(
-            {
-                "rev": state["library_rev"],
-                "added": int(added_count),
-                "removed": int(removed_count),
-            }
+    def _active_audio_entries() -> list[tuple[dict, AudioIndexer]]:
+        entries: list[tuple[dict, AudioIndexer]] = []
+        for r in state["roots"]:
+            kind = _normalize_root_kind(r.get("kind", "visual"))
+            if kind not in ("music", "hybrid"):
+                continue
+            idx = state["audio_indexers"].get(r["id"])
+            if idx is not None:
+                entries.append((r, idx))
+        return entries
+
+    def _resolve_audio_indexer(root_id: str | None = None) -> tuple[str, AudioIndexer | None]:
+        rid = (root_id or "").strip()
+        if rid:
+            idx = state["audio_indexers"].get(rid)
+            return (rid, idx) if idx is not None else ("", None)
+        for entry, idx in _active_audio_entries():
+            return entry["id"], idx
+        return "", None
+
+    def _format_audio_record(rid: str, it: dict) -> dict:
+        root_entry = next((r for r in state["roots"] if r.get("id") == rid), {})
+        rlabel = root_entry.get("label") or rid
+        rkind = _normalize_root_kind(root_entry.get("kind", "music"))
+        rec = dict(it)
+        rec["root_id"] = rid
+        rec["root_label"] = rlabel
+        rec["root_kind"] = rkind
+        sub = rec.get("subfolder") or ""
+        rec["id"] = _canonical_item_key(rid, sub, rec["filename"])
+        rec["scoped_subfolder"] = f"{rid}::{sub or '(Root)'}"
+        return rec
+
+    async def _resolve_media_workflow_meta(root_id: str, subfolder: str, filename: str, media_type: str = "") -> Optional[dict]:
+        is_audio = (
+            media_type == "audio"
+            or os.path.splitext(filename)[1].lower() in SUPPORTED_AUDIO_EXTS
         )
+        if is_audio:
+            _, aidx = _resolve_audio_indexer(root_id)
+            if aidx is None:
+                return None
+            return await asyncio.to_thread(aidx.get_audio_workflow_sync, subfolder, filename)
+        _, idx = _resolve_indexer(root_id)
+        if idx is None:
+            return None
+        return await idx.get_full_metadata(subfolder, filename)
+
+    def _broadcast_sse(ev_name: str, payload_obj: dict) -> None:
+        payload = json.dumps(payload_obj)
         dead: list[asyncio.Queue] = []
         for q in list(state["event_queues"]):
             try:
@@ -498,19 +912,37 @@ def create_app(
                         q.get_nowait()
                     except Exception:
                         pass
-                q.put_nowait(("library-changed", payload))
+                q.put_nowait((ev_name, payload))
             except Exception:
                 dead.append(q)
         for q in dead:
             state["event_queues"].discard(q)
 
+    def _broadcast_library_change(added_count: int = 0, removed_count: int = 0) -> None:
+        state["library_rev"] += 1
+        _broadcast_sse(
+            "library-changed",
+            {
+                "rev": state["library_rev"],
+                "added": int(added_count),
+                "removed": int(removed_count),
+            },
+        )
+
     def _snapshot_mounted_roots() -> tuple[dict[tuple[str, str], tuple[int, int]], set[tuple[str, str]]]:
-        """Fast os.scandir snapshot of mounted roots for debounced change detection."""
+        """Fast os.scandir snapshot of mounted visual & audio roots for debounced change detection."""
         files: dict[tuple[str, str], tuple[int, int]] = {}
         dirs: set[tuple[str, str]] = set()
-        for rid, idx in list(state["indexers"].items()):
-            root_path = idx.output_dir
-            if not root_path or not os.path.isdir(root_path):
+        for r in list(state["roots"]):
+            rid = r.get("id", "")
+            root_path = r.get("path", "")
+            kind = _normalize_root_kind(r.get("kind", "visual"))
+            allowed_exts = set()
+            if kind in ("visual", "hybrid"):
+                allowed_exts.update(SUPPORTED_EXTS)
+            if kind in ("music", "hybrid"):
+                allowed_exts.update(SUPPORTED_AUDIO_EXTS)
+            if not rid or not root_path or not allowed_exts or not os.path.isdir(root_path):
                 continue
             stack = [(root_path, "")]
             while stack:
@@ -529,7 +961,7 @@ def create_app(
                                 stack.append((entry.path, rel_item))
                             elif entry.is_file(follow_symlinks=False):
                                 _, ext = os.path.splitext(name)
-                                if ext.lower() not in SUPPORTED_EXTS:
+                                if ext.lower() not in allowed_exts:
                                     continue
                                 st = entry.stat(follow_symlinks=False)
                                 files[(rid, rel_item)] = (int(st.st_mtime_ns), int(st.st_size))
@@ -540,7 +972,7 @@ def create_app(
     def _check_changed_files_readable(changed_items: list[tuple[str, str]]) -> bool:
         """Verify newly created/modified media files are no longer exclusively write-locked."""
         for rid, rel_item in changed_items[:12]:
-            idx = state["indexers"].get(rid)
+            idx = state["indexers"].get(rid) or state["audio_indexers"].get(rid)
             if not idx:
                 continue
             full_path = os.path.join(idx.output_dir, rel_item.replace("/", os.sep))
@@ -553,6 +985,119 @@ def create_app(
                 return False
         return True
 
+    def _schedule_audio_waveform_warmup(force: bool = True) -> None:
+        old_task = state.get("audio_waveform_task")
+        if not force and old_task is not None and not old_task.done():
+            return
+        if old_task is not None and not old_task.done():
+            old_task.cancel()
+
+        pending_pairs: list[tuple[str, AudioIndexer, str]] = []
+        total_tracks = 0
+        for r, aidx in _active_audio_entries():
+            rid = r["id"]
+            with aidx._state_lock:
+                total_tracks += len(aidx._index)
+            for rel_key in aidx.pending_waveform_keys():
+                pending_pairs.append((rid, aidx, rel_key))
+
+        if not pending_pairs:
+            state["audio_waveform_status"] = {
+                "active": False,
+                "done": total_tracks,
+                "total": total_tracks,
+            }
+            state["audio_waveform_task"] = None
+            return
+
+        done_so_far = max(0, total_tracks - len(pending_pairs))
+        state["audio_waveform_status"] = {
+            "active": True,
+            "done": done_so_far,
+            "total": total_tracks,
+        }
+        _broadcast_sse("audio-waveform-progress", {**state["audio_waveform_status"], "updated": []})
+
+        pending_map: dict[tuple[str, str], AudioIndexer] = {
+            (rid, rel_key): aidx for rid, aidx, rel_key in pending_pairs
+        }
+        queue_order = [(rid, rel_key) for rid, _aidx, rel_key in pending_pairs]
+
+        async def _waveform_runner() -> None:
+            nonlocal done_so_far
+            batch_updates: list[dict] = []
+            try:
+                await asyncio.sleep(0.35)
+                while pending_map:
+                    next_pair = None
+                    while state["audio_waveform_priority"]:
+                        cand = state["audio_waveform_priority"].popleft()
+                        if cand in pending_map:
+                            next_pair = cand
+                            break
+                    if next_pair is None:
+                        while queue_order:
+                            cand = queue_order.pop(0)
+                            if cand in pending_map:
+                                next_pair = cand
+                                break
+                    if next_pair is None:
+                        break
+
+                    rid, rel_key = next_pair
+                    aidx = pending_map.pop(next_pair, None)
+                    if aidx is None or aidx not in state["audio_indexers"].values():
+                        continue
+
+                    try:
+                        rec = await asyncio.to_thread(
+                            aidx.compute_waveform_for_key_sync, rel_key, False
+                        )
+                    except Exception:
+                        rec = None
+
+                    done_so_far += 1
+                    if rec:
+                        sub = rec.get("subfolder") or ""
+                        canon_id = _canonical_item_key(rid, sub, rec["filename"])
+                        batch_updates.append(
+                            {"id": canon_id, "waveform_peaks": rec.get("waveform_peaks") or []}
+                        )
+
+                    if len(batch_updates) >= 12 or not pending_map:
+                        for _, active_aidx in _active_audio_entries():
+                            try:
+                                await asyncio.to_thread(active_aidx.persist_index_sync)
+                            except Exception:
+                                pass
+                        state["audio_waveform_status"] = {
+                            "active": len(pending_map) > 0,
+                            "done": min(total_tracks, done_so_far),
+                            "total": total_tracks,
+                        }
+                        _broadcast_sse(
+                            "audio-waveform-progress",
+                            {**state["audio_waveform_status"], "updated": batch_updates},
+                        )
+                        batch_updates = []
+                    await asyncio.sleep(0.01)
+            except asyncio.CancelledError:
+                for _, active_aidx in _active_audio_entries():
+                    try:
+                        active_aidx.persist_index_sync()
+                    except Exception:
+                        pass
+                return
+            finally:
+                if state["audio_waveform_status"].get("active") and not pending_map:
+                    state["audio_waveform_status"] = {
+                        "active": False,
+                        "done": total_tracks,
+                        "total": total_tracks,
+                    }
+
+        state["audio_waveform_task"] = asyncio.create_task(_waveform_runner())
+
     async def _sync_watcher_baseline() -> None:
         if state["event_queues"]:
             state["watcher_baseline"] = await asyncio.to_thread(_snapshot_mounted_roots)
@@ -563,7 +1108,11 @@ def create_app(
         try:
             while True:
                 await asyncio.sleep(2.0)
-                if not state["event_queues"] or not state["indexers"] or state["scan_status"].get("active"):
+                if (
+                    not state["event_queues"]
+                    or (not state["indexers"] and not state["audio_indexers"])
+                    or state["scan_status"].get("active")
+                ):
                     if not state["event_queues"]:
                         state["watcher_baseline"] = None
                     continue
@@ -692,10 +1241,16 @@ def create_app(
             "phase": "idle",
         }
 
+    def _root_kind(root_id: str | None = None) -> str:
+        rid = (root_id or "").strip()
+        hit = next((r for r in state["roots"] if r.get("id") == rid), None)
+        return _normalize_root_kind(hit.get("kind", "visual")) if hit else "visual"
+
     def _resolve_indexer(root_id: str | None = None) -> tuple[str, GalleryIndexer | None]:
         rid = (root_id or "").strip()
-        if rid and rid in state["indexers"]:
-            return rid, state["indexers"][rid]
+        if rid:
+            idx = state["indexers"].get(rid)
+            return (rid, idx) if idx is not None else ("", None)
         active_id = state["active_root_id"]
         if active_id and active_id in state["indexers"]:
             return active_id, state["indexers"][active_id]
@@ -706,6 +1261,29 @@ def create_app(
         for k, v in state["indexers"].items():
             return k, v
         return "", None
+
+    def _resolve_any_indexer(root_id: str | None = None) -> tuple[str, Any]:
+        rid = (root_id or "").strip()
+        if rid:
+            if rid in state["indexers"]:
+                return rid, state["indexers"][rid]
+            if rid in state["audio_indexers"]:
+                return rid, state["audio_indexers"][rid]
+            return "", None
+        return _resolve_indexer("")
+
+    def _resolve_file_indexer(root_id: str | None, filename: str) -> tuple[str, Any, str]:
+        """Resolves root indexer matching filename media family ('visual' or 'audio')."""
+        rid = (root_id or "").strip()
+        _, ext = os.path.splitext(str(filename or ""))
+        ext_low = ext.lower()
+        if ext_low in SUPPORTED_AUDIO_EXTS:
+            ar_id, aidx = _resolve_audio_indexer(rid)
+            return ar_id, aidx, "audio"
+        if ext_low in SUPPORTED_EXTS:
+            vr_id, vidx = _resolve_indexer(rid)
+            return vr_id, vidx, "visual"
+        return "", None, ""
 
     def _active_root_path() -> str:
         _, idx = _resolve_indexer(None)
@@ -824,13 +1402,14 @@ def create_app(
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
         raw_path = str(body.get("path", "")).strip().strip('"')
+        kind = _normalize_root_kind(body.get("kind", "visual"))
         if not raw_path:
             return web.json_response({"ok": False, "error": "Please enter or browse to a folder path."}, status=400)
         abs_path = os.path.abspath(os.path.normpath(raw_path))
         if not await asyncio.to_thread(os.path.isdir, abs_path):
             return web.json_response({"ok": False, "error": f"Folder does not exist: {abs_path}"}, status=400)
 
-        entry = _make_root_entry(abs_path, "root_1")
+        entry = _make_root_entry(abs_path, "root_1", kind=kind)
         existing_others = [
             r
             for r in state["roots"]
@@ -842,26 +1421,53 @@ def create_app(
         old_idx = state["indexers"].pop("root_1", None)
         if old_idx is not None:
             old_idx.close()
-        state["indexers"]["root_1"] = GalleryIndexer(output_dir=abs_path, sandbox_readonly=True)
+        old_aidx = state["audio_indexers"].pop("root_1", None)
+        if old_aidx is not None:
+            old_aidx.close()
+
+        v_idx = None
+        a_idx = None
+        if kind in ("visual", "hybrid"):
+            v_idx = GalleryIndexer(output_dir=abs_path, sandbox_readonly=True)
+            state["indexers"]["root_1"] = v_idx
+        if kind in ("music", "hybrid"):
+            a_idx = AudioIndexer(output_dir=abs_path)
+            state["audio_indexers"]["root_1"] = a_idx
         await asyncio.to_thread(_persist_state)
 
+        img_count = 0
+        track_count = 0
+        folder_count = 0
         _begin_scan_status(entry["label"])
         try:
-            scan = await state["indexers"]["root_1"].scan_and_index(
-                progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t)
-            )
+            if v_idx is not None:
+                vscan = await v_idx.scan_and_index(
+                    progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t)
+                )
+                img_count = len(vscan.get("images", []))
+                folder_count = len(vscan.get("folders", []))
+                _schedule_warmup([(v_idx, vscan.get("images", []))])
+            if a_idx is not None:
+                ascan = await a_idx.scan_and_index(
+                    progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t),
+                    defer_waveforms=True,
+                )
+                track_count = len(ascan.get("tracks", []))
+                folder_count = max(folder_count, len(ascan.get("folders", [])))
+                _schedule_audio_waveform_warmup()
         finally:
             _end_scan_status()
         await _sync_watcher_baseline()
-        _schedule_warmup([(state["indexers"]["root_1"], scan.get("images", []))])
         return web.json_response(
             {
                 "ok": True,
+                "root": entry,
                 "roots": state["roots"],
                 "activeRootId": state["active_root_id"],
                 "activeRootPath": abs_path,
-                "imageCount": len(scan.get("images", [])),
-                "folderCount": len(scan.get("folders", [])),
+                "imageCount": img_count,
+                "trackCount": track_count,
+                "folderCount": folder_count,
             }
         )
 
@@ -873,6 +1479,7 @@ def create_app(
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
         raw_path = str(body.get("path", "")).strip().strip('"')
         custom_label = str(body.get("label", "")).strip()
+        kind = _normalize_root_kind(body.get("kind", "visual"))
         if not raw_path:
             return web.json_response({"ok": False, "error": "Please choose or enter a valid folder path."}, status=400)
         abs_path = os.path.abspath(os.path.normpath(raw_path))
@@ -883,28 +1490,49 @@ def create_app(
         dup = next((r for r in state["roots"] if os.path.normcase(r.get("path", "")) == norm_target), None)
         if dup:
             return web.json_response(
-                {"ok": False, "error": f"Folder is already mounted as '{dup['label']}'."},
+                {"ok": False, "error": f"Folder is already mounted as '{dup['label']}' ({dup.get('kind', 'visual')})."},
                 status=400,
             )
 
         rid = _make_root_id(abs_path, is_first=(len(state["roots"]) == 0), existing_roots=state["roots"])
-        entry = _make_root_entry(abs_path, rid, label=custom_label or None)
+        entry = _make_root_entry(abs_path, rid, label=custom_label or None, kind=kind)
         state["roots"].append(entry)
         if not state["active_root_id"]:
             state["active_root_id"] = rid
-        idx = GalleryIndexer(output_dir=abs_path, sandbox_readonly=True)
-        state["indexers"][rid] = idx
+
+        v_idx = None
+        a_idx = None
+        if kind in ("visual", "hybrid"):
+            v_idx = GalleryIndexer(output_dir=abs_path, sandbox_readonly=True)
+            state["indexers"][rid] = v_idx
+        if kind in ("music", "hybrid"):
+            a_idx = AudioIndexer(output_dir=abs_path)
+            state["audio_indexers"][rid] = a_idx
         await asyncio.to_thread(_persist_state)
 
+        img_count = 0
+        track_count = 0
+        folder_count = 0
         _begin_scan_status(entry["label"])
         try:
-            scan = await idx.scan_and_index(
-                progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t)
-            )
+            if v_idx is not None:
+                vscan = await v_idx.scan_and_index(
+                    progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t)
+                )
+                img_count = len(vscan.get("images", []))
+                folder_count = len(vscan.get("folders", []))
+                _schedule_warmup([(v_idx, vscan.get("images", []))])
+            if a_idx is not None:
+                ascan = await a_idx.scan_and_index(
+                    progress_cb=lambda s, t: _update_scan_status(entry["label"], s, t),
+                    defer_waveforms=True,
+                )
+                track_count = len(ascan.get("tracks", []))
+                folder_count = max(folder_count, len(ascan.get("folders", [])))
+                _schedule_audio_waveform_warmup()
         finally:
             _end_scan_status()
         await _sync_watcher_baseline()
-        _schedule_warmup([(idx, scan.get("images", []))])
         return web.json_response(
             {
                 "ok": True,
@@ -912,10 +1540,55 @@ def create_app(
                 "roots": state["roots"],
                 "activeRootId": state["active_root_id"],
                 "activeRootPath": _active_root_path(),
-                "imageCount": len(scan.get("images", [])),
-                "folderCount": len(scan.get("folders", [])),
+                "imageCount": img_count,
+                "trackCount": track_count,
+                "folderCount": folder_count,
             }
         )
+
+    @routes.post("/api/roots/set-kind")
+    async def api_set_root_kind(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        rid = str(body.get("rootId", "")).strip()
+        next_kind = _normalize_root_kind(body.get("kind", "visual"))
+        target = next((r for r in state["roots"] if r.get("id") == rid), None)
+        if not target:
+            return web.json_response({"ok": False, "error": "Root folder not found"}, status=404)
+
+        old_kind = _normalize_root_kind(target.get("kind", "visual"))
+        if old_kind == next_kind:
+            return web.json_response({"ok": True, "root": target, "roots": state["roots"]})
+
+        target["kind"] = next_kind
+        path = target.get("path", "")
+
+        if next_kind in ("visual", "hybrid"):
+            if rid not in state["indexers"] and path and os.path.isdir(path):
+                v_idx = GalleryIndexer(output_dir=path, sandbox_readonly=True)
+                state["indexers"][rid] = v_idx
+                await v_idx.scan_and_index()
+        else:
+            old_v = state["indexers"].pop(rid, None)
+            if old_v is not None:
+                old_v.close()
+
+        if next_kind in ("music", "hybrid"):
+            if rid not in state["audio_indexers"] and path and os.path.isdir(path):
+                a_idx = AudioIndexer(output_dir=path)
+                state["audio_indexers"][rid] = a_idx
+                await a_idx.scan_and_index(defer_waveforms=True)
+                _schedule_audio_waveform_warmup()
+        else:
+            old_a = state["audio_indexers"].pop(rid, None)
+            if old_a is not None:
+                old_a.close()
+
+        await asyncio.to_thread(_persist_state)
+        await _sync_watcher_baseline()
+        return web.json_response({"ok": True, "root": target, "roots": state["roots"]})
 
     @routes.post("/api/roots/remove")
     async def api_remove_root(request: web.Request) -> web.Response:
@@ -931,10 +1604,14 @@ def create_app(
         old_idx = state["indexers"].pop(rid, None)
         if old_idx is not None:
             old_idx.close()
+        old_aidx = state["audio_indexers"].pop(rid, None)
+        if old_aidx is not None:
+            old_aidx.close()
         if state["active_root_id"] == rid:
             state["active_root_id"] = state["roots"][0]["id"] if state["roots"] else ""
         await asyncio.to_thread(_persist_state)
         await _sync_watcher_baseline()
+        _schedule_audio_waveform_warmup()
         return web.json_response(
             {
                 "ok": True,
@@ -966,7 +1643,7 @@ def create_app(
 
     @routes.get("/api/images")
     async def api_images(request: web.Request) -> web.Response:
-        if not state["roots"] or not state["indexers"]:
+        if not state["roots"]:
             return web.json_response(
                 {
                     "images": [],
@@ -985,6 +1662,19 @@ def create_app(
             for r in state["roots"]
             if state["indexers"].get(r["id"]) is not None
         ]
+        if not active_entries:
+            return web.json_response(
+                {
+                    "images": [],
+                    "folders": [],
+                    "folders_by_root": {},
+                    "scoped_folders": [],
+                    "roots": state["roots"],
+                    "active_root_id": state["active_root_id"],
+                    "active_root_path": _active_root_path(),
+                    "needs_setup": False,
+                }
+            )
         _begin_scan_status(active_entries[0][0]["label"] if len(active_entries) == 1 else f"{len(active_entries)} root libraries")
         try:
             root_totals = {r["id"]: (0, 0) for r, _ in active_entries}
@@ -1083,11 +1773,11 @@ def create_app(
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
         root_id = str(body.get("root_id", ""))
-        _, idx = _resolve_indexer(root_id)
-        if idx is None:
-            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         filename = str(body.get("filename", ""))
         subfolder = str(body.get("subfolder", ""))
+        _, idx, _ = _resolve_file_indexer(root_id, filename)
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No compatible root folder configured"}, status=400)
         full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
         if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
             return web.json_response({"ok": False, "error": "File not found"}, status=404)
@@ -1102,11 +1792,11 @@ def create_app(
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
         root_id = str(body.get("root_id", ""))
-        _, idx = _resolve_indexer(root_id)
-        if idx is None:
-            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         filename = str(body.get("filename", ""))
         subfolder = str(body.get("subfolder", ""))
+        _, idx, _ = _resolve_file_indexer(root_id, filename)
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         permanent = bool(body.get("permanent", False))
         full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
         if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
@@ -1125,7 +1815,7 @@ def create_app(
 
     @routes.post("/api/delete-batch")
     async def api_delete_batch(request: web.Request) -> web.Response:
-        if not state["indexers"]:
+        if not state["indexers"] and not state["audio_indexers"]:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         try:
             body = await request.json()
@@ -1140,9 +1830,9 @@ def create_app(
         for entry in items:
             if not isinstance(entry, dict):
                 continue
-            rid, idx = _resolve_indexer(str(entry.get("root_id", "")))
             filename = str(entry.get("filename", ""))
             subfolder = str(entry.get("subfolder", ""))
+            rid, idx, _ = _resolve_file_indexer(str(entry.get("root_id", "")), filename)
             key = str(entry.get("key") or _canonical_item_key(rid, subfolder, filename))
             if idx is None:
                 failed.append({"key": key, "error": "Root not mounted"})
@@ -1206,7 +1896,7 @@ def create_app(
             body = await request.json()
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
-        rid, idx = _resolve_indexer(str(body.get("rootId") or body.get("root_id") or ""))
+        rid, idx = _resolve_any_indexer(str(body.get("rootId") or body.get("root_id") or ""))
         if idx is None:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         parent = _clean_subfolder(body.get("parentSubfolder", ""))
@@ -1228,7 +1918,7 @@ def create_app(
             body = await request.json()
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
-        rid, idx = _resolve_indexer(str(body.get("rootId") or body.get("root_id") or ""))
+        rid, idx = _resolve_any_indexer(str(body.get("rootId") or body.get("root_id") or ""))
         if idx is None:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         clean_sub = _clean_subfolder(body.get("subfolder", ""))
@@ -1248,7 +1938,7 @@ def create_app(
             body = await request.json()
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
-        rid, idx = _resolve_indexer(str(body.get("rootId") or body.get("root_id") or ""))
+        rid, idx = _resolve_any_indexer(str(body.get("rootId") or body.get("root_id") or ""))
         if idx is None:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         old_sub = _clean_subfolder(body.get("subfolder", ""))
@@ -1305,7 +1995,7 @@ def create_app(
             body = await request.json()
         except Exception:
             return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
-        rid, idx = _resolve_indexer(str(body.get("rootId") or body.get("root_id") or ""))
+        rid, idx = _resolve_any_indexer(str(body.get("rootId") or body.get("root_id") or ""))
         if idx is None:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         clean_sub = _clean_subfolder(body.get("subfolder", ""))
@@ -1405,7 +2095,7 @@ def create_app(
 
     @routes.post("/api/move-batch")
     async def api_move_batch(request: web.Request) -> web.Response:
-        if not state["indexers"]:
+        if not state["indexers"] and not state["audio_indexers"]:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         try:
             body = await request.json()
@@ -1414,9 +2104,10 @@ def create_app(
         items = body.get("items", [])
         if not isinstance(items, list):
             return web.json_response({"ok": False, "error": "items must be a list"}, status=400)
-        target_rid, target_idx = _resolve_indexer(str(body.get("targetRootId") or body.get("target_root_id") or ""))
+        target_rid, target_idx = _resolve_any_indexer(str(body.get("targetRootId") or body.get("target_root_id") or ""))
         if target_idx is None:
             return web.json_response({"ok": False, "error": "Target root not mounted"}, status=400)
+        target_kind = _root_kind(target_rid)
         clean_target = _clean_subfolder(body.get("targetSubfolder", ""))
         if clean_target is None:
             return web.json_response({"ok": False, "error": "Invalid target folder"}, status=400)
@@ -1431,8 +2122,8 @@ def create_app(
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
-                src_rid, src_idx = _resolve_indexer(str(entry.get("root_id", "")))
                 filename = str(entry.get("filename", ""))
+                src_rid, src_idx, family = _resolve_file_indexer(str(entry.get("root_id", "")), filename)
                 raw_sub = str(entry.get("subfolder", ""))
                 clean_src_sub = _clean_subfolder(raw_sub)
                 old_key = str(entry.get("key") or _canonical_item_key(src_rid, clean_src_sub or "", filename))
@@ -1441,6 +2132,12 @@ def create_app(
                     continue
                 if src_idx is None:
                     failed_list.append({"key": old_key, "error": "Source root not mounted"})
+                    continue
+                if family == "audio" and target_kind == "visual":
+                    failed_list.append({"key": old_key, "error": "Cannot move audio into a Visual-only root"})
+                    continue
+                if family == "visual" and target_kind == "music":
+                    failed_list.append({"key": old_key, "error": "Cannot move visual media into a Music-only root"})
                     continue
                 src_path = src_idx.resolve_safe_path(clean_src_sub, filename, require_supported_ext=True)
                 if not src_path or not os.path.isfile(src_path):
@@ -1486,7 +2183,7 @@ def create_app(
 
     @routes.post("/api/copy-batch")
     async def api_copy_batch(request: web.Request) -> web.Response:
-        if not state["indexers"]:
+        if not state["indexers"] and not state["audio_indexers"]:
             return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
         try:
             body = await request.json()
@@ -1508,8 +2205,8 @@ def create_app(
             for entry in items:
                 if not isinstance(entry, dict):
                     continue
-                src_rid, src_idx = _resolve_indexer(str(entry.get("root_id", "")))
                 filename = str(entry.get("filename", ""))
+                src_rid, src_idx, family = _resolve_file_indexer(str(entry.get("root_id", "")), filename)
                 clean_src_sub = _clean_subfolder(str(entry.get("subfolder", "")))
                 src_key = str(entry.get("key") or _canonical_item_key(src_rid, clean_src_sub or "", filename))
                 if clean_src_sub is None:
@@ -1525,11 +2222,19 @@ def create_app(
                 safe_base = os.path.basename(src_path)
 
                 if has_explicit_target:
-                    dst_rid, dst_idx = _resolve_indexer(explicit_rid or src_rid)
+                    dst_rid, dst_idx = _resolve_any_indexer(explicit_rid or src_rid)
                     dst_sub = explicit_sub if explicit_sub is not None else clean_src_sub
                 else:
                     dst_rid, dst_idx = src_rid, src_idx
                     dst_sub = clean_src_sub
+
+                dst_kind = _root_kind(dst_rid)
+                if family == "audio" and dst_kind == "visual":
+                    failed_list.append({"key": src_key, "error": "Cannot copy audio into a Visual-only root"})
+                    continue
+                if family == "visual" and dst_kind == "music":
+                    failed_list.append({"key": src_key, "error": "Cannot copy visual media into a Music-only root"})
+                    continue
 
                 dst_dir = _resolve_safe_dir(dst_idx, dst_sub)
                 if not dst_dir:
@@ -1752,16 +2457,6 @@ def create_app(
         rem_root = q.get("root") if "root" in q else str(cfg.get("rootPath") or "")
         rem_cn = q.get("custom_nodes") if "custom_nodes" in q else str(cfg.get("customNodesPath") or "")
         res = await asyncio.to_thread(probe_comfy_status, LAB_ROOT, custom_url, rem_root, rem_cn)
-        if res.get("update_available"):
-            synced = await asyncio.to_thread(
-                sync_installed_bridge_if_needed,
-                LAB_ROOT,
-                str(res.get("customNodesPath") or ""),
-                str(res.get("rootPath") or ""),
-            )
-            if synced.get("updated"):
-                res = await asyncio.to_thread(probe_comfy_status, LAB_ROOT, custom_url, rem_root, rem_cn)
-                res["auto_updated_bridge"] = True
         return web.json_response(res)
 
     @routes.get("/api/workflow")
@@ -1770,10 +2465,8 @@ def create_app(
         root_id = str(q.get("root_id") or "")
         subfolder = str(q.get("subfolder") or "")
         filename = str(q.get("filename") or "")
-        _, idx = _resolve_indexer(root_id)
-        if idx is None:
-            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
-        meta = await idx.get_full_metadata(subfolder, filename)
+        media_type = str(q.get("media_type") or "")
+        meta = await _resolve_media_workflow_meta(root_id, subfolder, filename, media_type)
         if not meta:
             return web.json_response({"ok": False, "error": "File not found"}, status=404)
         wf = (
@@ -1809,10 +2502,8 @@ def create_app(
         root_id = str(body.get("root_id") or "")
         subfolder = str(body.get("subfolder") or "")
         filename = str(body.get("filename") or "")
-        _, idx = _resolve_indexer(root_id)
-        if idx is None:
-            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
-        meta = await idx.get_full_metadata(subfolder, filename)
+        media_type = str(body.get("media_type") or "")
+        meta = await _resolve_media_workflow_meta(root_id, subfolder, filename, media_type)
         if not meta:
             return web.json_response({"ok": False, "error": "File not found"}, status=404)
 
@@ -1893,7 +2584,7 @@ def create_app(
         cfg = await asyncio.to_thread(_read_comfy_session_cfg)
         target_cn = str(body.get("customNodesPath") or cfg.get("customNodesPath") or "")
         target_root = str(body.get("rootPath") or cfg.get("rootPath") or "")
-        res = await asyncio.to_thread(uninstall_bridge_from_comfy, target_cn, target_root)
+        res = await asyncio.to_thread(uninstall_bridge_from_comfy, target_cn, target_root, LAB_ROOT)
         return web.json_response(res, status=200 if res.get("ok") else 400)
 
     @routes.post("/api/comfy/browse-folder")
@@ -1940,10 +2631,8 @@ def create_app(
         root_id = str(body.get("root_id") or "")
         subfolder = str(body.get("subfolder") or "")
         filename = str(body.get("filename") or "")
-        _, idx = _resolve_indexer(root_id)
-        if idx is None:
-            return web.json_response({"ok": False, "error": "No root folder configured"}, status=400)
-        meta = await idx.get_full_metadata(subfolder, filename)
+        media_type = str(body.get("media_type") or "")
+        meta = await _resolve_media_workflow_meta(root_id, subfolder, filename, media_type)
         if not meta:
             return web.json_response({"ok": False, "error": "File not found"}, status=404)
 
@@ -1969,6 +2658,1429 @@ def create_app(
         default_name = f"{stem}.json"
         res = await asyncio.to_thread(save_workflow_windows_dialog, export_obj, default_name, workflows_dir)
         return web.json_response(res)
+
+    @routes.get("/api/audio/tracks")
+    async def api_audio_tracks(request: web.Request) -> web.Response:
+        entries = _active_audio_entries()
+        if not entries:
+            state["audio_waveform_status"] = {"active": False, "done": 0, "total": 0}
+            return web.json_response(
+                {
+                    "ok": True,
+                    "tracks": [],
+                    "folders": [],
+                    "folders_by_root": {},
+                    "scoped_folders": [],
+                    "roots": state["roots"],
+                    "waveformStatus": state["audio_waveform_status"],
+                    "needs_setup": True,
+                }
+            )
+
+        _begin_scan_status(entries[0][0]["label"] if len(entries) == 1 else f"{len(entries)} music libraries")
+        try:
+            root_totals = {r["id"]: (0, 0) for r, _ in entries}
+
+            def _make_acb(rid: str, rlabel: str):
+                def _cb(s: int, t: int):
+                    root_totals[rid] = (s, t)
+                    _update_scan_status(
+                        rlabel,
+                        sum(v[0] for v in root_totals.values()),
+                        sum(v[1] for v in root_totals.values()),
+                    )
+                return _cb
+
+            scans = await asyncio.gather(
+                *(
+                    idx.scan_and_index(progress_cb=_make_acb(r["id"], r["label"]), defer_waveforms=True)
+                    for r, idx in entries
+                )
+            )
+        finally:
+            _end_scan_status()
+
+        all_tracks: list[dict] = []
+        folders_by_root: dict[str, list[str]] = {}
+        scoped_folders: list[str] = []
+        primary_folders: list[str] = []
+
+        for i, ((root_entry, _idx), scan) in enumerate(zip(entries, scans)):
+            rid = root_entry["id"]
+            rlabel = root_entry["label"]
+            rf = list(scan.get("folders", []))
+            folders_by_root[rid] = rf
+            if i == 0:
+                primary_folders = rf
+            for sub in rf:
+                scoped_folders.append(f"{rid}::{sub}")
+            for it in scan.get("tracks", []):
+                rec = dict(it)
+                rec["root_id"] = rid
+                rec["root_label"] = rlabel
+                rec["root_kind"] = _normalize_root_kind(root_entry.get("kind", "music"))
+                sub = rec.get("subfolder") or ""
+                rec["id"] = _canonical_item_key(rid, sub, rec["filename"])
+                rec["scoped_subfolder"] = f"{rid}::{sub or '(Root)'}"
+                all_tracks.append(rec)
+
+        all_tracks.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+        await _sync_watcher_baseline()
+        _schedule_audio_waveform_warmup(force=False)
+        return web.json_response(
+            {
+                "ok": True,
+                "tracks": all_tracks,
+                "folders": primary_folders,
+                "folders_by_root": folders_by_root,
+                "scoped_folders": scoped_folders,
+                "roots": state["roots"],
+                "waveformStatus": state["audio_waveform_status"],
+                "needs_setup": False,
+            }
+        )
+
+    @routes.post("/api/audio/waveform-priority")
+    async def api_audio_waveform_priority(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+        reqs: list[tuple[str, str, str]] = []
+        if isinstance(body.get("items"), list):
+            for entry in body["items"][:24]:
+                if isinstance(entry, dict) and entry.get("filename"):
+                    reqs.append(
+                        (
+                            str(entry.get("root_id") or ""),
+                            str(entry.get("subfolder") or ""),
+                            str(entry.get("filename") or ""),
+                        )
+                    )
+        elif body.get("filename"):
+            reqs.append(
+                (
+                    str(body.get("root_id") or ""),
+                    str(body.get("subfolder") or ""),
+                    str(body.get("filename") or ""),
+                )
+            )
+
+        immediate_first = bool(body.get("immediate", True))
+        updated: list[dict] = []
+        for idx_pos, (rid_raw, sub, fn) in enumerate(reqs):
+            rid, aidx = _resolve_audio_indexer(rid_raw)
+            if aidx is None:
+                continue
+            rel_key = aidx.make_file_key(sub, fn)
+            if immediate_first and idx_pos < 2:
+                rec = await asyncio.to_thread(aidx.compute_waveform_for_key_sync, rel_key, True)
+                if rec:
+                    canon_id = _canonical_item_key(rid, rec.get("subfolder") or "", rec["filename"])
+                    updated.append({"id": canon_id, "waveform_peaks": rec.get("waveform_peaks") or []})
+            else:
+                pair = (rid, rel_key)
+                if pair not in state["audio_waveform_priority"]:
+                    state["audio_waveform_priority"].appendleft(pair)
+
+        if updated:
+            _broadcast_sse(
+                "audio-waveform-progress",
+                {**state["audio_waveform_status"], "updated": updated},
+            )
+        return web.json_response({"ok": True, "updated": updated})
+
+    @routes.get("/api/audio/cover")
+    async def api_audio_cover(request: web.Request) -> web.StreamResponse:
+        root_id = request.rel_url.query.get("root_id", "")
+        _, idx = _resolve_audio_indexer(root_id)
+        if idx is None:
+            return web.Response(status=404)
+        filename = request.rel_url.query.get("filename", "")
+        subfolder = request.rel_url.query.get("subfolder", "")
+        cover_path = await idx.get_cover_path(subfolder, filename)
+        if cover_path and os.path.isfile(cover_path):
+            return web.FileResponse(cover_path, headers={"Cache-Control": "public, max-age=86400"})
+        return web.Response(status=404)
+
+    @routes.get("/api/audio/stream")
+    async def api_audio_stream(request: web.Request) -> web.StreamResponse:
+        root_id = request.rel_url.query.get("root_id", "")
+        _, idx = _resolve_audio_indexer(root_id)
+        if idx is None:
+            return web.Response(status=404)
+        filename = request.rel_url.query.get("filename", "")
+        subfolder = request.rel_url.query.get("subfolder", "")
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.Response(status=404)
+
+        _, ext = os.path.splitext(full_path)
+        mime_type = AUDIO_MIME_MAP.get(ext.lower(), "application/octet-stream")
+        file_size = await asyncio.to_thread(os.path.getsize, full_path)
+        range_hdr = (request.headers.get("Range") or "").strip()
+
+        if not range_hdr or file_size <= 0:
+            return web.FileResponse(
+                full_path,
+                headers={
+                    "Accept-Ranges": "bytes",
+                    "Content-Type": mime_type,
+                    "Cache-Control": "no-cache",
+                },
+            )
+
+        if not range_hdr.lower().startswith("bytes="):
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        spec = range_hdr[6:].split(",", 1)[0].strip()
+        if "-" not in spec:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        raw_start, raw_end = spec.split("-", 1)
+        try:
+            if raw_start == "":
+                suffix_len = int(raw_end)
+                if suffix_len <= 0:
+                    raise ValueError("empty suffix")
+                start = max(0, file_size - suffix_len)
+                end = file_size - 1
+            else:
+                start = int(raw_start)
+                end = int(raw_end) if raw_end else (file_size - 1)
+        except ValueError:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        if start < 0 or start >= file_size or end < start:
+            return web.Response(status=416, headers={"Content-Range": f"bytes */{file_size}"})
+
+        end = min(end, file_size - 1)
+        length = end - start + 1
+
+        resp = web.StreamResponse(
+            status=206,
+            reason="Partial Content",
+            headers={
+                "Content-Type": mime_type,
+                "Accept-Ranges": "bytes",
+                "Content-Range": f"bytes {start}-{end}/{file_size}",
+                "Content-Length": str(length),
+                "Cache-Control": "no-cache",
+            },
+        )
+        await resp.prepare(request)
+
+        chunk_size = 262144
+        remaining = length
+        offset = start
+        try:
+            while remaining > 0:
+                to_read = min(chunk_size, remaining)
+
+                def _read_slice(p: str = full_path, off: int = offset, sz: int = to_read) -> bytes:
+                    with open(p, "rb") as f:
+                        f.seek(off)
+                        return f.read(sz)
+
+                data = await asyncio.to_thread(_read_slice)
+                if not data:
+                    break
+                await resp.write(data)
+                offset += len(data)
+                remaining -= len(data)
+            await resp.write_eof()
+        except (ConnectionResetError, asyncio.CancelledError):
+            pass
+        return resp
+
+    @routes.post("/api/audio/open-explorer")
+    async def api_audio_open_explorer(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        root_id = str(body.get("root_id", ""))
+        _, idx = _resolve_audio_indexer(root_id)
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        filename = str(body.get("filename", ""))
+        subfolder = str(body.get("subfolder", ""))
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+
+        await asyncio.to_thread(reveal_in_explorer, full_path)
+        return web.json_response({"ok": True})
+
+    @routes.post("/api/open-external-url")
+    async def api_open_external_url(request: web.Request) -> web.Response:
+        import webbrowser
+        from urllib.parse import urlparse, quote
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        raw_url = str((body or {}).get("url") or "").strip()
+        parsed = urlparse(raw_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            return web.json_response({"ok": False, "error": "Invalid HTTP/HTTPS URL"}, status=400)
+        try:
+            await asyncio.to_thread(webbrowser.open, raw_url, 2)
+            return web.json_response({"ok": True})
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+
+    @routes.get("/api/audio/track-detail")
+    async def api_audio_track_detail(request: web.Request) -> web.Response:
+        q = request.rel_url.query
+        rid, idx = _resolve_audio_indexer(str(q.get("root_id") or ""))
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        subfolder = str(q.get("subfolder") or "")
+        filename = str(q.get("filename") or "")
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+        sub_norm = (subfolder or "").replace("\\", "/").strip("/")
+        if sub_norm == "(Root)":
+            sub_norm = ""
+        rel_key = idx.make_file_key(sub_norm, filename)
+        cover_path = idx.cover_path_for_key(rel_key)
+        detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        return web.json_response(
+            {"ok": True, "detail": sanitize_json_value(detail)},
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/track-tags")
+    async def api_audio_track_tags(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        rid, idx = _resolve_audio_indexer(str(body.get("root_id") or ""))
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        updates = body.get("updates")
+        if not isinstance(updates, dict):
+            return web.json_response({"ok": False, "error": "Missing updates payload"}, status=400)
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+
+        try:
+            await asyncio.to_thread(
+                write_audio_track_tags,
+                full_path,
+                updates,
+                bool(body.get("preserve_mtime")),
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        rec = await asyncio.to_thread(idx.refresh_single_track_sync, subfolder, filename)
+        sub_norm = (subfolder or "").replace("\\", "/").strip("/")
+        if sub_norm == "(Root)":
+            sub_norm = ""
+        cover_path = idx.cover_path_for_key(idx.make_file_key(sub_norm, filename))
+        detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        await _sync_watcher_baseline()
+        return web.json_response(
+            {
+                "ok": True,
+                "track": _format_audio_record(rid, rec) if rec else None,
+                "detail": sanitize_json_value(detail),
+            },
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/track-cover")
+    async def api_audio_track_cover(request: web.Request) -> web.Response:
+        import base64 as _b64
+
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        rid, idx = _resolve_audio_indexer(str(body.get("root_id") or ""))
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        action = str(body.get("action") or "set").strip().lower()
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+
+        sub_norm = (subfolder or "").replace("\\", "/").strip("/")
+        if sub_norm == "(Root)":
+            sub_norm = ""
+        cover_path = idx.cover_path_for_key(idx.make_file_key(sub_norm, filename))
+
+        raw_img_bytes: Optional[bytes] = None
+        if action != "remove":
+            raw_b64 = str(body.get("image_b64") or "").strip()
+            if "," in raw_b64 and raw_b64.startswith("data:"):
+                raw_b64 = raw_b64.split(",", 1)[1]
+            if not raw_b64:
+                return web.json_response({"ok": False, "error": "No image data provided"}, status=400)
+            if len(raw_b64) > 22 * 1024 * 1024:
+                return web.json_response({"ok": False, "error": "Cover image exceeds 16 MB limit"}, status=413)
+            try:
+                raw_img_bytes = _b64.b64decode(raw_b64)
+            except Exception:
+                return web.json_response({"ok": False, "error": "Invalid base64 image"}, status=400)
+            if len(raw_img_bytes) > 16 * 1024 * 1024:
+                return web.json_response({"ok": False, "error": "Cover image exceeds 16 MB limit"}, status=413)
+
+        try:
+            await asyncio.to_thread(
+                write_audio_track_cover,
+                full_path,
+                raw_img_bytes,
+                cover_path,
+                bool(body.get("preserve_mtime")),
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        rec = await asyncio.to_thread(idx.refresh_single_track_sync, subfolder, filename)
+        detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        await _sync_watcher_baseline()
+        return web.json_response(
+            {
+                "ok": True,
+                "track": _format_audio_record(rid, rec) if rec else None,
+                "detail": sanitize_json_value(detail),
+            },
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/cover-extract-dialog")
+    async def api_audio_cover_extract_dialog(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        _, idx = _resolve_audio_indexer(str(body.get("root_id") or ""))
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not await asyncio.to_thread(os.path.isfile, full_path):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+
+        data, mime = await asyncio.to_thread(idx.get_raw_cover_sync, subfolder, filename)
+        if not data:
+            return web.json_response({"ok": False, "error": "No cover art embedded in track"}, status=404)
+
+        mime_low = (mime or "").lower()
+        ext = "png" if "png" in mime_low else "webp" if "webp" in mime_low else "jpg"
+        stem = os.path.splitext(filename)[0] or "cover"
+        default_name = f"{stem}_cover.{ext}"
+        init_dir = os.path.dirname(full_path)
+        res = await asyncio.to_thread(
+            save_binary_windows_dialog,
+            data,
+            default_name,
+            init_dir,
+            default_ext=ext,
+            dialog_title="Extract Cover Art",
+        )
+        return web.json_response(res)
+
+    @routes.get("/api/audio/cover-download")
+    async def api_audio_cover_download(request: web.Request) -> web.Response:
+        q = request.rel_url.query
+        _, idx = _resolve_audio_indexer(str(q.get("root_id") or ""))
+        if idx is None:
+            return web.Response(status=404)
+        subfolder = str(q.get("subfolder") or "")
+        filename = str(q.get("filename") or "")
+        data, mime = await asyncio.to_thread(idx.get_raw_cover_sync, subfolder, filename)
+        if not data:
+            return web.Response(status=404)
+        stem = os.path.splitext(filename)[0] or "cover"
+        ext = "png" if "png" in (mime or "").lower() else "jpg"
+        safe_name = f"{stem}_cover.{ext}".replace('"', "").replace("\r", "").replace("\n", "")
+        ascii_name = safe_name.encode("ascii", "replace").decode("ascii")
+        utf8_name = quote(safe_name, safe="")
+        return web.Response(
+            body=data,
+            headers={
+                "Content-Type": mime or "image/jpeg",
+                "Content-Disposition": f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{utf8_name}",
+            },
+        )
+
+    @routes.post("/api/audio/rename")
+    async def api_audio_rename(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        rid, idx = _resolve_audio_indexer(str(body.get("root_id") or ""))
+        if idx is None:
+            return web.json_response({"ok": False, "error": "No music root folder configured"}, status=400)
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        new_stem = str(body.get("new_stem") or "").strip()
+        if not new_stem or any(ch in new_stem for ch in ("/", "\\", ":", "*", "?", '"', "<", ">", "|", "\x00")):
+            return web.json_response({"ok": False, "error": "Invalid filename"}, status=400)
+
+        old_full = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not old_full or not await asyncio.to_thread(os.path.isfile, old_full):
+            return web.json_response({"ok": False, "error": "Audio file not found"}, status=404)
+
+        _, orig_ext = os.path.splitext(filename)
+        new_filename = f"{new_stem}{orig_ext}"
+        if new_filename == filename:
+            return web.json_response({"ok": False, "error": "Filename unchanged"}, status=400)
+        new_full = idx.resolve_safe_path(subfolder, new_filename, require_supported_ext=True)
+        if not new_full:
+            return web.json_response({"ok": False, "error": "Invalid target path"}, status=400)
+        if await asyncio.to_thread(os.path.exists, new_full):
+            return web.json_response({"ok": False, "error": f'"{new_filename}" already exists in this folder'}, status=409)
+
+        def _locked_rename() -> None:
+            with _get_audio_file_lock(old_full):
+                os.rename(old_full, new_full)
+
+        try:
+            await asyncio.to_thread(_locked_rename)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        sub_norm = (subfolder or "").replace("\\", "/").strip("/")
+        if sub_norm == "(Root)":
+            sub_norm = ""
+        old_rel_key = idx.make_file_key(sub_norm, filename)
+        old_id = _canonical_item_key(rid, sub_norm, filename)
+        rec = await asyncio.to_thread(idx.refresh_single_track_sync, sub_norm, new_filename, old_rel_key)
+        cover_path = idx.cover_path_for_key(idx.make_file_key(sub_norm, new_filename))
+        detail = await asyncio.to_thread(read_audio_track_detail, new_full, cover_path)
+        await _sync_watcher_baseline()
+        return web.json_response(
+            {
+                "ok": True,
+                "old_id": old_id,
+                "track": _format_audio_record(rid, rec) if rec else None,
+                "detail": sanitize_json_value(detail),
+            },
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/suno-complete")
+    async def api_audio_suno_complete(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        url_or_id = str(body.get("url") or "").strip()
+        if not url_or_id:
+            return web.json_response({"ok": False, "error": "Missing Suno URL or Song ID"}, status=400)
+        include_cover = bool(body.get("include_cover", True))
+        res = await asyncio.to_thread(fetch_suno_song_metadata, url_or_id, include_cover)
+        status_code = 200 if res.get("ok") else 400
+        return web.json_response(
+            sanitize_json_value(res),
+            status=status_code,
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.get("/api/audio/playlists")
+    async def api_audio_playlists_list(request: web.Request) -> web.Response:
+        playlists = await asyncio.to_thread(_load_audio_playlists)
+        return web.json_response({"ok": True, "playlists": playlists})
+
+    @routes.post("/api/audio/playlists")
+    async def api_audio_playlists_create(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        name = str(body.get("name") or "").strip()[:120]
+        if not name:
+            return web.json_response({"ok": False, "error": "Playlist name is required"}, status=400)
+        description = str(body.get("description") or "").strip()[:500]
+        track_ids = _normalize_playlist_track_ids(body.get("track_ids"))
+        now_ts = int(time.time() * 1000)
+        created = {
+            "id": f"pl_{now_ts}_{secrets.token_hex(3)}",
+            "name": name,
+            "description": description,
+            "track_ids": track_ids,
+            "created_at": now_ts,
+            "updated_at": now_ts,
+        }
+
+        def _create_sync():
+            pls = _load_audio_playlists()
+            pls.insert(0, created)
+            _save_audio_playlists(pls)
+            return pls
+
+        all_pls = await asyncio.to_thread(_create_sync)
+        return web.json_response({"ok": True, "playlist": created, "playlists": all_pls})
+
+    @routes.put("/api/audio/playlists/{playlist_id}")
+    async def api_audio_playlists_update(request: web.Request) -> web.Response:
+        playlist_id = str(request.match_info.get("playlist_id") or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+
+        def _update_sync():
+            pls = _load_audio_playlists()
+            target = next((p for p in pls if p["id"] == playlist_id), None)
+            if target is None:
+                return None, pls
+            if "name" in body:
+                new_name = str(body.get("name") or "").strip()[:120]
+                if not new_name:
+                    raise ValueError("Playlist name cannot be empty")
+                target["name"] = new_name
+            if "description" in body:
+                target["description"] = str(body.get("description") or "").strip()[:500]
+            if "track_ids" in body:
+                target["track_ids"] = _normalize_playlist_track_ids(body.get("track_ids"))
+            target["updated_at"] = int(time.time() * 1000)
+            pls.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+            _save_audio_playlists(pls)
+            return target, pls
+
+        try:
+            updated, all_pls = await asyncio.to_thread(_update_sync)
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+        if updated is None:
+            return web.json_response({"ok": False, "error": "Playlist not found"}, status=404)
+        return web.json_response({"ok": True, "playlist": updated, "playlists": all_pls})
+
+    @routes.post("/api/audio/playlists/{playlist_id}/tracks")
+    async def api_audio_playlists_modify_tracks(request: web.Request) -> web.Response:
+        playlist_id = str(request.match_info.get("playlist_id") or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        add_ids = _normalize_playlist_track_ids(body.get("add"))
+        remove_set = set(_normalize_playlist_track_ids(body.get("remove")))
+
+        def _modify_sync():
+            pls = _load_audio_playlists()
+            target = next((p for p in pls if p["id"] == playlist_id), None)
+            if target is None:
+                return None, pls, 0, 0
+            cur = list(target.get("track_ids") or [])
+            removed_count = 0
+            if remove_set:
+                next_cur = [tid for tid in cur if tid not in remove_set]
+                removed_count = len(cur) - len(next_cur)
+                cur = next_cur
+            existing = set(cur)
+            added_count = 0
+            for tid in add_ids:
+                if tid not in existing:
+                    cur.append(tid)
+                    existing.add(tid)
+                    added_count += 1
+            target["track_ids"] = cur
+            target["updated_at"] = int(time.time() * 1000)
+            pls.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+            _save_audio_playlists(pls)
+            return target, pls, added_count, removed_count
+
+        updated, all_pls, added_count, removed_count = await asyncio.to_thread(_modify_sync)
+        if updated is None:
+            return web.json_response({"ok": False, "error": "Playlist not found"}, status=404)
+        return web.json_response(
+            {
+                "ok": True,
+                "playlist": updated,
+                "playlists": all_pls,
+                "added_count": added_count,
+                "removed_count": removed_count,
+            }
+        )
+
+    @routes.delete("/api/audio/playlists/{playlist_id}")
+    async def api_audio_playlists_delete(request: web.Request) -> web.Response:
+        playlist_id = str(request.match_info.get("playlist_id") or "").strip()
+
+        def _delete_sync():
+            pls = _load_audio_playlists()
+            remaining = [p for p in pls if p["id"] != playlist_id]
+            if len(remaining) == len(pls):
+                return False, pls
+            _save_audio_playlists(remaining)
+            return True, remaining
+
+        deleted, remaining = await asyncio.to_thread(_delete_sync)
+        if not deleted:
+            return web.json_response({"ok": False, "error": "Playlist not found"}, status=404)
+        return web.json_response({"ok": True, "deleted_id": playlist_id, "playlists": remaining})
+
+    @routes.post("/api/audio/playlists/migrate-ids")
+    async def api_audio_playlists_migrate_ids(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        raw_moves = body.get("moves")
+        id_map: dict[str, str] = {}
+        if isinstance(raw_moves, list):
+            for pair in raw_moves:
+                if isinstance(pair, (list, tuple)) and len(pair) >= 2:
+                    old_id = str(pair[0] or "").strip()
+                    new_id = str(pair[1] or "").strip()
+                    if old_id and new_id and old_id != new_id:
+                        id_map[old_id] = new_id
+        if not id_map:
+            pls = await asyncio.to_thread(_load_audio_playlists)
+            return web.json_response({"ok": True, "updated": 0, "playlists": pls})
+
+        def _migrate_sync():
+            pls = _load_audio_playlists()
+            updated_cnt = 0
+            now_ts = int(time.time() * 1000)
+            for pl in pls:
+                cur_ids = pl.get("track_ids") or []
+                mapped = [id_map.get(tid, tid) for tid in cur_ids]
+                deduped = _normalize_playlist_track_ids(mapped)
+                if deduped != cur_ids:
+                    pl["track_ids"] = deduped
+                    pl["updated_at"] = now_ts
+                    updated_cnt += 1
+            if updated_cnt > 0:
+                pls.sort(key=lambda x: x.get("updated_at", 0), reverse=True)
+                _save_audio_playlists(pls)
+            return updated_cnt, pls
+
+        updated_cnt, all_pls = await asyncio.to_thread(_migrate_sync)
+        return web.json_response({"ok": True, "updated": updated_cnt, "playlists": all_pls})
+
+    def _list_watermark_assets() -> list[str]:
+        if not os.path.isdir(WATERMARK_ASSETS_DIR):
+            return []
+        exts = {".png", ".webp", ".jpg", ".jpeg"}
+        return sorted(
+            fn
+            for fn in os.listdir(WATERMARK_ASSETS_DIR)
+            if os.path.isfile(os.path.join(WATERMARK_ASSETS_DIR, fn))
+            and os.path.splitext(fn)[1].lower() in exts
+        )
+
+    @routes.get("/api/watermarks")
+    async def api_watermarks_get(request: web.Request) -> web.Response:
+        store = await asyncio.to_thread(load_watermarks_store, WATERMARKS_PATH)
+        fonts = await asyncio.to_thread(list_available_fonts)
+        assets = await asyncio.to_thread(_list_watermark_assets)
+        return web.json_response({"ok": True, "store": store, "fonts": fonts, "assets": assets})
+
+    @routes.post("/api/watermarks/presets")
+    async def api_watermarks_create(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        created = sanitize_watermark_preset(body, existing_id="")
+        if created is None:
+            return web.json_response({"ok": False, "error": "Invalid preset payload"}, status=400)
+
+        def _create_sync():
+            st = load_watermarks_store(WATERMARKS_PATH)
+            st["presets"].insert(0, created)
+            if body.get("set_active"):
+                st["active_id"] = created["id"]
+            return save_watermarks_store(WATERMARKS_PATH, st)
+
+        saved = await asyncio.to_thread(_create_sync)
+        return web.json_response({"ok": True, "preset": created, "store": saved})
+
+    @routes.put("/api/watermarks/presets/{preset_id}")
+    async def api_watermarks_update(request: web.Request) -> web.Response:
+        preset_id = str(request.match_info.get("preset_id") or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+        def _update_sync():
+            st = load_watermarks_store(WATERMARKS_PATH)
+            idx_found = next((i for i, p in enumerate(st["presets"]) if p["id"] == preset_id), -1)
+            if idx_found < 0:
+                return None, st
+            merged = dict(st["presets"][idx_found])
+            if isinstance(body, dict):
+                merged.update({k: v for k, v in body.items() if k != "id"})
+            merged["updated_at"] = int(time.time() * 1000)
+            clean = sanitize_watermark_preset(merged, existing_id=preset_id)
+            st["presets"][idx_found] = clean
+            if isinstance(body, dict) and body.get("set_active"):
+                st["active_id"] = preset_id
+            saved = save_watermarks_store(WATERMARKS_PATH, st)
+            return clean, saved
+
+        updated, saved_store = await asyncio.to_thread(_update_sync)
+        if updated is None:
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        return web.json_response({"ok": True, "preset": updated, "store": saved_store})
+
+    @routes.delete("/api/watermarks/presets/{preset_id}")
+    async def api_watermarks_delete(request: web.Request) -> web.Response:
+        preset_id = str(request.match_info.get("preset_id") or "").strip()
+
+        def _delete_sync():
+            st = load_watermarks_store(WATERMARKS_PATH)
+            if len(st["presets"]) <= 1:
+                return "last", st
+            remaining = [p for p in st["presets"] if p["id"] != preset_id]
+            if len(remaining) == len(st["presets"]):
+                return "missing", st
+            st["presets"] = remaining
+            return "ok", save_watermarks_store(WATERMARKS_PATH, st)
+
+        status_flag, saved_store = await asyncio.to_thread(_delete_sync)
+        if status_flag == "missing":
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        if status_flag == "last":
+            return web.json_response({"ok": False, "error": "Cannot delete the last watermark preset"}, status=400)
+        return web.json_response({"ok": True, "deleted_id": preset_id, "store": saved_store})
+
+    @routes.post("/api/watermarks/active")
+    async def api_watermarks_set_active(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        pid = str((body or {}).get("id") or "").strip()
+
+        def _active_sync():
+            st = load_watermarks_store(WATERMARKS_PATH)
+            if not any(p["id"] == pid for p in st["presets"]):
+                return None
+            st["active_id"] = pid
+            return save_watermarks_store(WATERMARKS_PATH, st)
+
+        saved = await asyncio.to_thread(_active_sync)
+        if saved is None:
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        return web.json_response({"ok": True, "store": saved})
+
+    @routes.post("/api/watermarks/logo")
+    async def api_watermarks_logo_upload(request: web.Request) -> web.Response:
+        raw_name = str(request.rel_url.query.get("name") or "logo")
+        stem = re.sub(r"[^A-Za-z0-9_-]+", "_", os.path.splitext(os.path.basename(raw_name))[0]).strip("_")[:28] or "logo"
+        max_bytes = 16 * 1024 * 1024
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.content.iter_chunked(64 * 1024):
+            total += len(chunk)
+            if total > max_bytes:
+                return web.json_response({"ok": False, "error": "Logo file is larger than 16 MB"}, status=413)
+            chunks.append(chunk)
+        data = b"".join(chunks)
+        if not data:
+            return web.json_response({"ok": False, "error": "Empty upload"}, status=400)
+
+        def _store_logo_sync() -> str:
+            from PIL import Image as _PILImage
+
+            with _PILImage.open(io.BytesIO(data)) as im:
+                im.load()
+                rgba = im.convert("RGBA")
+            longest = max(rgba.size)
+            if longest > 1600:
+                scale = 1600.0 / float(longest)
+                rgba = rgba.resize(
+                    (max(1, int(round(rgba.width * scale))), max(1, int(round(rgba.height * scale)))),
+                    _PILImage.Resampling.LANCZOS,
+                )
+            fname = f"{stem}_{secrets.token_hex(3)}.png"
+            os.makedirs(WATERMARK_ASSETS_DIR, exist_ok=True)
+            rgba.save(os.path.join(WATERMARK_ASSETS_DIR, fname), format="PNG")
+            return fname
+
+        try:
+            fname = await asyncio.to_thread(_store_logo_sync)
+        except Exception:
+            return web.json_response({"ok": False, "error": "File is not a readable image"}, status=400)
+        assets = await asyncio.to_thread(_list_watermark_assets)
+        return web.json_response({"ok": True, "filename": fname, "assets": assets})
+
+    @routes.get("/api/watermarks/logo/{filename}")
+    async def api_watermarks_logo_get(request: web.Request) -> web.StreamResponse:
+        fname = os.path.basename(str(request.match_info.get("filename") or ""))
+        full = os.path.join(WATERMARK_ASSETS_DIR, fname)
+        if not fname or not os.path.isfile(full):
+            return web.Response(status=404)
+        return web.FileResponse(full)
+
+    @routes.delete("/api/watermarks/logo/{filename}")
+    async def api_watermarks_logo_delete(request: web.Request) -> web.Response:
+        fname = os.path.basename(str(request.match_info.get("filename") or ""))
+        full = os.path.join(WATERMARK_ASSETS_DIR, fname)
+        if not fname or not os.path.isfile(full):
+            return web.json_response({"ok": False, "error": "Logo not found"}, status=404)
+        try:
+            os.remove(full)
+        except OSError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=500)
+        assets = await asyncio.to_thread(_list_watermark_assets)
+        return web.json_response({"ok": True, "assets": assets})
+
+    @routes.post("/api/watermarks/render")
+    async def api_watermarks_render(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+
+        root_id = str(body.get("root_id") or "")
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        _, idx = _resolve_indexer(root_id)
+        if idx is None:
+            return web.json_response({"ok": False, "error": "Root not found"}, status=404)
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not os.path.isfile(full_path):
+            return web.json_response({"ok": False, "error": "Image file not found"}, status=404)
+
+        out_fmt = str(body.get("format") or "png").strip().lower()
+        if out_fmt not in ("png", "jpg", "jpeg", "webp"):
+            out_fmt = "png"
+        try:
+            max_dim = max(0, min(4096, int(body.get("max_dim") or 0)))
+        except (TypeError, ValueError):
+            max_dim = 0
+        preview_bg = str(body.get("background") or "").strip().lower()
+        if preview_bg not in ("dark", "bright"):
+            preview_bg = ""
+
+        preset_override = body.get("preset")
+        preset_id = str(body.get("preset_id") or "").strip()
+        if isinstance(preset_override, dict):
+            chosen_preset = sanitize_watermark_preset(preset_override)
+        else:
+            st = await asyncio.to_thread(load_watermarks_store, WATERMARKS_PATH)
+            target_id = preset_id or st.get("active_id")
+            chosen_preset = next(
+                (p for p in st["presets"] if p["id"] == target_id),
+                st["presets"][0],
+            )
+
+        try:
+            raw_bytes = await asyncio.to_thread(
+                apply_watermark_to_path,
+                full_path,
+                chosen_preset,
+                assets_dir=WATERMARK_ASSETS_DIR,
+                max_dim=max_dim,
+                out_format=out_fmt,
+                background=preview_bg,
+            )
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"Watermark render failed: {exc}"}, status=500)
+
+        mime = (
+            "image/jpeg"
+            if out_fmt in ("jpg", "jpeg")
+            else "image/webp"
+            if out_fmt == "webp"
+            else "image/png"
+        )
+        safe_hdr = re.sub(r"[^\w .\-@+()]+", "", str(chosen_preset.get("name") or "Watermark"), flags=re.ASCII)[:80]
+        return web.Response(
+            body=raw_bytes,
+            content_type=mime,
+            headers={
+                "Cache-Control": "no-store",
+                "X-Watermark-Preset": safe_hdr,
+            },
+        )
+
+    @routes.get("/api/watermarks/crest-preview")
+    async def api_watermarks_crest_preview(request: web.Request) -> web.Response:
+        from backend.watermark import _render_crest_logo
+
+        color = str(request.rel_url.query.get("color") or "#ffffff").strip()
+        def _build() -> bytes:
+            im = _render_crest_logo(240, color)
+            buf = io.BytesIO()
+            im.save(buf, format="PNG")
+            return buf.getvalue()
+
+        raw = await asyncio.to_thread(_build)
+        return web.Response(body=raw, content_type="image/png", headers={"Cache-Control": "no-store"})
+
+    def _pick_wm_preset(preset_override, preset_id: str) -> dict:
+        if isinstance(preset_override, dict):
+            res = sanitize_watermark_preset(preset_override)
+            if res:
+                return res
+        st = load_watermarks_store(WATERMARKS_PATH)
+        target_id = str(preset_id or st.get("active_id") or "").strip()
+        return next((p for p in st["presets"] if p["id"] == target_id), st["presets"][0])
+
+    def _export_one_wm_sync(src_path: str, preset_dict: dict) -> str:
+        raw_bytes = apply_watermark_to_path(
+            src_path,
+            preset_dict,
+            assets_dir=WATERMARK_ASSETS_DIR,
+            max_dim=0,
+            out_format="png",
+            background="",
+        )
+        parent_dir = os.path.dirname(src_path)
+        stem = os.path.splitext(os.path.basename(src_path))[0]
+        out_dir = os.path.join(parent_dir, "watermark")
+        os.makedirs(out_dir, exist_ok=True)
+        out_path = os.path.join(out_dir, f"{stem}_wm.png")
+        with open(out_path, "wb") as f:
+            f.write(raw_bytes)
+        return out_path
+
+    @routes.post("/api/watermarks/export")
+    async def api_watermarks_export(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+
+        root_id = str(body.get("root_id") or "")
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        _, idx = _resolve_indexer(root_id)
+        if idx is None:
+            return web.json_response({"ok": False, "error": "Root not found"}, status=404)
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not os.path.isfile(full_path):
+            return web.json_response({"ok": False, "error": "Image file not found"}, status=404)
+        ext = os.path.splitext(full_path)[1].lower()
+        if ext in (".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"):
+            return web.json_response({"ok": False, "error": "Watermarks support images only"}, status=400)
+
+        chosen = await asyncio.to_thread(_pick_wm_preset, body.get("preset"), str(body.get("preset_id") or ""))
+        try:
+            out_path = await asyncio.to_thread(_export_one_wm_sync, full_path, chosen)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": f"Export failed: {exc}"}, status=500)
+        return web.json_response({
+            "ok": True,
+            "saved_path": out_path,
+            "saved_name": os.path.basename(out_path),
+            "folder_name": "watermark",
+        })
+
+    wm_batch_state: dict[str, object] = {
+        "active": False,
+        "done": 0,
+        "total": 0,
+        "saved": 0,
+        "failed": 0,
+        "current": "",
+        "target_label": "",
+        "error": "",
+    }
+    wm_batch_task: asyncio.Task | None = None
+
+    @routes.get("/api/watermarks/batch/status")
+    async def api_watermarks_batch_status(_request: web.Request) -> web.Response:
+        return web.json_response({"ok": True, **wm_batch_state})
+
+    @routes.post("/api/watermarks/batch/start")
+    async def api_watermarks_batch_start(request: web.Request) -> web.Response:
+        nonlocal wm_batch_task
+        if wm_batch_state.get("active"):
+            return web.json_response({"ok": False, "error": "A watermark batch is already running"}, status=409)
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+
+        mode = str(body.get("mode") or "items").strip().lower()
+        preset_id = str(body.get("preset_id") or "").strip()
+        chosen = await asyncio.to_thread(_pick_wm_preset, body.get("preset"), preset_id)
+
+        video_exts = {".mp4", ".webm", ".mov", ".mkv", ".avi", ".m4v"}
+        img_exts = {".png", ".jpg", ".jpeg", ".webp", ".avif", ".bmp", ".tiff", ".tif"}
+        jobs: list[str] = []
+        target_label = "Selected Images"
+
+        if mode == "folder":
+            root_id = str(body.get("root_id") or "")
+            clean_sub = _clean_subfolder(body.get("subfolder", ""))
+            if clean_sub is None:
+                return web.json_response({"ok": False, "error": "Invalid folder path"}, status=400)
+            _, idx = _resolve_indexer(root_id)
+            if idx is None:
+                return web.json_response({"ok": False, "error": "Root not found"}, status=404)
+            folder_path = _resolve_safe_dir(idx, clean_sub)
+            if not folder_path or not os.path.isdir(folder_path):
+                return web.json_response({"ok": False, "error": "Folder not found"}, status=404)
+            target_label = os.path.basename(folder_path) or clean_sub or "Folder"
+            try:
+                for entry in os.scandir(folder_path):
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    ext = os.path.splitext(entry.name)[1].lower()
+                    if ext in img_exts and ext not in video_exts:
+                        jobs.append(entry.path)
+            except OSError as exc:
+                return web.json_response({"ok": False, "error": str(exc)}, status=500)
+            jobs.sort()
+        else:
+            raw_items = body.get("items") or []
+            if not isinstance(raw_items, list) or not raw_items:
+                return web.json_response({"ok": False, "error": "No images selected"}, status=400)
+            for it in raw_items:
+                if not isinstance(it, dict):
+                    continue
+                _, idx = _resolve_indexer(str(it.get("root_id") or ""))
+                if idx is None:
+                    continue
+                p = idx.resolve_safe_path(str(it.get("subfolder") or ""), str(it.get("filename") or ""), require_supported_ext=True)
+                if p and os.path.isfile(p) and os.path.splitext(p)[1].lower() not in video_exts:
+                    jobs.append(p)
+            target_label = f"{len(jobs)} Selected Images"
+
+        if not jobs:
+            return web.json_response({"ok": False, "error": "No watermarkable images found"}, status=400)
+
+        wm_batch_state.update({
+            "active": True,
+            "done": 0,
+            "total": len(jobs),
+            "saved": 0,
+            "failed": 0,
+            "current": os.path.basename(jobs[0]),
+            "target_label": target_label,
+            "error": "",
+        })
+
+        async def _run_batch() -> None:
+            for i, src_path in enumerate(jobs):
+                wm_batch_state["current"] = os.path.basename(src_path)
+                try:
+                    await asyncio.to_thread(_export_one_wm_sync, src_path, chosen)
+                    wm_batch_state["saved"] = int(wm_batch_state["saved"]) + 1
+                except Exception as exc:
+                    wm_batch_state["failed"] = int(wm_batch_state["failed"]) + 1
+                    wm_batch_state["error"] = str(exc)
+                wm_batch_state["done"] = i + 1
+            wm_batch_state["active"] = False
+
+        wm_batch_task = asyncio.create_task(_run_batch())
+        return web.json_response({"ok": True, "total": len(jobs), "target_label": target_label})
+
+    @routes.get("/api/visualfx/presets")
+    async def api_visualfx_presets_list(_request: web.Request) -> web.Response:
+        store = await asyncio.to_thread(_load_vfx_store)
+        return web.json_response({"ok": True, "store": store})
+
+    @routes.post("/api/visualfx/presets")
+    async def api_visualfx_presets_create(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        new_id = f"vfx_{secrets.token_hex(4)}"
+        created = _sanitize_vfx_preset(body, existing_id=new_id)
+        if not created:
+            return web.json_response({"ok": False, "error": "Invalid preset"}, status=400)
+        store = await asyncio.to_thread(_load_vfx_store)
+        store["presets"].append(created)
+        store["active_id"] = created["id"]
+        saved = await asyncio.to_thread(_save_vfx_store, store)
+        return web.json_response({"ok": True, "preset": created, "store": saved})
+
+    @routes.put("/api/visualfx/presets/{preset_id}")
+    async def api_visualfx_presets_update(request: web.Request) -> web.Response:
+        pid = str(request.match_info.get("preset_id") or "").strip()
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        updated = _sanitize_vfx_preset(body, existing_id=pid)
+        if not updated:
+            return web.json_response({"ok": False, "error": "Invalid preset"}, status=400)
+        store = await asyncio.to_thread(_load_vfx_store)
+        replaced = False
+        for i, p in enumerate(store["presets"]):
+            if p["id"] == pid:
+                store["presets"][i] = updated
+                replaced = True
+                break
+        if not replaced:
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        saved = await asyncio.to_thread(_save_vfx_store, store)
+        return web.json_response({"ok": True, "preset": updated, "store": saved})
+
+    @routes.delete("/api/visualfx/presets/{preset_id}")
+    async def api_visualfx_presets_delete(request: web.Request) -> web.Response:
+        pid = str(request.match_info.get("preset_id") or "").strip()
+        store = await asyncio.to_thread(_load_vfx_store)
+        if len(store["presets"]) <= 1:
+            return web.json_response({"ok": False, "error": "Cannot delete the last preset"}, status=400)
+        remaining = [p for p in store["presets"] if p["id"] != pid]
+        if len(remaining) == len(store["presets"]):
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        store["presets"] = remaining
+        saved = await asyncio.to_thread(_save_vfx_store, store)
+        return web.json_response({"ok": True, "store": saved})
+
+    @routes.post("/api/visualfx/active")
+    async def api_visualfx_active(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        pid = str((body or {}).get("id") or "").strip()
+        store = await asyncio.to_thread(_load_vfx_store)
+        if not any(p["id"] == pid for p in store["presets"]):
+            return web.json_response({"ok": False, "error": "Preset not found"}, status=404)
+        store["active_id"] = pid
+        saved = await asyncio.to_thread(_save_vfx_store, store)
+        return web.json_response({"ok": True, "store": saved})
+
+    @routes.get("/api/visualfx/perf-log")
+    async def api_visualfx_perf_get(_request: web.Request) -> web.Response:
+        entries = await asyncio.to_thread(_read_vfx_perf_log)
+        return web.json_response({"ok": True, "count": len(entries), "entries": entries})
+
+    @routes.post("/api/visualfx/perf-log")
+    async def api_visualfx_perf_append(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        entries = (body or {}).get("entries") if isinstance(body, dict) else None
+        if not isinstance(entries, list):
+            return web.json_response({"ok": False, "error": "Expected entries list"}, status=400)
+        count = await asyncio.to_thread(_append_vfx_perf_log, entries)
+        return web.json_response({"ok": True, "count": count})
+
+    @routes.delete("/api/visualfx/perf-log")
+    async def api_visualfx_perf_delete(_request: web.Request) -> web.Response:
+        await asyncio.to_thread(_clear_vfx_perf_log)
+        return web.json_response({"ok": True, "count": 0})
+
+    @routes.get("/api/duplicates")
+    async def api_duplicates(request: web.Request) -> web.Response:
+        """Exact byte-level duplicate finder (size -> edge bytes -> cached streaming SHA-256)."""
+        t0 = time.perf_counter()
+        force_rehash = str(request.rel_url.query.get("force", "")).lower() in ("1", "true", "yes")
+
+        def _scan_world_entries(entries_list: list[tuple[str, str, set[str], bool]]) -> tuple[list[dict], int]:
+            seen_real: set[str] = set()
+            collected: list[dict] = []
+            for rid, root_path, allowed_exts, _ in entries_list:
+                if not root_path or not os.path.isdir(root_path):
+                    continue
+                stack = [(root_path, "")]
+                while stack:
+                    cur_dir, sub_rel = stack.pop()
+                    try:
+                        with os.scandir(cur_dir) as it:
+                            for entry in it:
+                                name = entry.name
+                                if name.startswith("."):
+                                    continue
+                                if entry.is_dir(follow_symlinks=False):
+                                    next_sub = f"{sub_rel}/{name}" if sub_rel else name
+                                    stack.append((entry.path, next_sub))
+                                elif entry.is_file(follow_symlinks=False):
+                                    ext = os.path.splitext(name)[1].lower()
+                                    if ext not in allowed_exts:
+                                        continue
+                                    try:
+                                        st = entry.stat(follow_symlinks=False)
+                                        sz = int(st.st_size)
+                                        mt = float(st.st_mtime)
+                                        mt_ns = int(getattr(st, "st_mtime_ns", int(mt * 1_000_000_000)))
+                                    except OSError:
+                                        continue
+                                    if sz <= 0:
+                                        continue
+                                    real_p = os.path.normcase(os.path.realpath(entry.path))
+                                    if real_p in seen_real:
+                                        continue
+                                    seen_real.add(real_p)
+                                    collected.append(
+                                        {
+                                            "key": _canonical_item_key(rid, sub_rel, name),
+                                            "path": real_p,
+                                            "size": sz,
+                                            "mtime": mt,
+                                            "mtime_ns": mt_ns,
+                                        }
+                                    )
+                    except OSError:
+                        continue
+            return collected, len(collected)
+
+        def _edge_digest(path: str, size: int, mtime_ns: int) -> str:
+            if not force_rehash:
+                with state["dup_cache_lock"]:
+                    cached = state["dup_edge_cache"].get(path)
+                if cached and cached[0] == mtime_ns and cached[1] == size:
+                    return cached[2]
+            h = hashlib.sha256()
+            edge_len = 65536
+            with open(path, "rb") as f:
+                h.update(f.read(edge_len))
+                if size > edge_len:
+                    f.seek(max(0, size - edge_len))
+                    h.update(f.read(edge_len))
+            ed = h.hexdigest()
+            with state["dup_cache_lock"]:
+                state["dup_edge_cache"][path] = (mtime_ns, size, ed)
+            return ed
+
+        def _full_sha256(path: str, size: int, mtime_ns: int) -> str:
+            if not force_rehash:
+                with state["dup_cache_lock"]:
+                    cached = state["dup_hash_cache"].get(path)
+                if cached and cached[0] == mtime_ns and cached[1] == size:
+                    return cached[2]
+            h = hashlib.sha256()
+            with open(path, "rb") as f:
+                while True:
+                    chunk = f.read(262144)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            digest = h.hexdigest()
+            with state["dup_cache_lock"]:
+                state["dup_hash_cache"][path] = (mtime_ns, size, digest)
+            return digest
+
+        def _find_groups_sync(collected: list[dict], world: str) -> list[dict]:
+            by_size: dict[int, list[dict]] = {}
+            for rec in collected:
+                by_size.setdefault(rec["size"], []).append(rec)
+
+            groups: list[dict] = []
+            for sz, bucket in by_size.items():
+                if len(bucket) < 2:
+                    continue
+                if sz > 131072:
+                    edge_buckets: dict[str, list[dict]] = {}
+                    for rec in bucket:
+                        try:
+                            ed = _edge_digest(rec["path"], sz, rec["mtime_ns"])
+                            edge_buckets.setdefault(ed, []).append(rec)
+                        except OSError:
+                            continue
+                    candidates = [b for b in edge_buckets.values() if len(b) >= 2]
+                else:
+                    candidates = [bucket]
+
+                for cand_list in candidates:
+                    hash_buckets: dict[str, list[dict]] = {}
+                    for rec in cand_list:
+                        try:
+                            digest = _full_sha256(rec["path"], sz, rec["mtime_ns"])
+                            hash_buckets.setdefault(digest, []).append(rec)
+                        except OSError:
+                            continue
+                    for digest, dupes in hash_buckets.items():
+                        if len(dupes) < 2:
+                            continue
+                        dupes.sort(key=lambda x: (-x["mtime"], x["key"]))
+                        groups.append(
+                            {
+                                "id": f"{world}:{digest[:16]}",
+                                "hash": digest,
+                                "world": world,
+                                "sizeBytes": sz,
+                                "keys": [d["key"] for d in dupes],
+                            }
+                        )
+
+            groups.sort(
+                key=lambda g: ((len(g["keys"]) - 1) * g["sizeBytes"], g["sizeBytes"]),
+                reverse=True,
+            )
+            return groups
+
+        def _run_duplicate_scan() -> dict:
+            visual_roots = [
+                (r["id"], r.get("path", ""), SUPPORTED_EXTS, True)
+                for r in state["roots"]
+                if _normalize_root_kind(r.get("kind", "visual")) in ("visual", "hybrid")
+                and r.get("path")
+            ]
+            music_roots = [
+                (r["id"], r.get("path", ""), SUPPORTED_AUDIO_EXTS, True)
+                for r in state["roots"]
+                if _normalize_root_kind(r.get("kind", "visual")) in ("music", "hybrid")
+                and r.get("path")
+            ]
+            vis_entries, vis_count = _scan_world_entries(visual_roots)
+            mus_entries, mus_count = _scan_world_entries(music_roots)
+            live_paths = {rec["path"] for rec in vis_entries} | {rec["path"] for rec in mus_entries}
+            with state["dup_cache_lock"]:
+                stale = [p for p in state["dup_hash_cache"] if p not in live_paths]
+                for p in stale:
+                    state["dup_hash_cache"].pop(p, None)
+                    state["dup_edge_cache"].pop(p, None)
+            vis_groups = _find_groups_sync(vis_entries, "visual")
+            mus_groups = _find_groups_sync(mus_entries, "music")
+            root_labels = [
+                r.get("label") or os.path.basename(r.get("path", "")) or r.get("id", "")
+                for r in state["roots"]
+                if r.get("path")
+            ]
+            return {
+                "ok": True,
+                "visual_groups": vis_groups,
+                "music_groups": mus_groups,
+                "scanned": {
+                    "visual_files": vis_count,
+                    "visual_roots": len(visual_roots),
+                    "music_files": mus_count,
+                    "music_roots": len(music_roots),
+                    "root_labels": root_labels,
+                    "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+                },
+            }
+
+        payload = await asyncio.to_thread(_run_duplicate_scan)
+        return web.json_response(payload)
 
     @routes.get("/api/idle")
     async def api_idle(request: web.Request) -> web.Response:
@@ -2018,19 +4130,53 @@ def create_app(
         except Exception:
             body = {}
         want: Any = None
+        topmost: Any = None
         if isinstance(body, dict):
             want = "status" if body.get("status") else body.get("fullscreen")
+            if "topmost" in body:
+                topmost = bool(body.get("topmost"))
         try:
-            res = await asyncio.to_thread(on_fullscreen_toggle, want)
+            res = await asyncio.to_thread(on_fullscreen_toggle, want, topmost)
             if isinstance(res, dict):
                 return web.json_response({"desktop": True, **res})
             return web.json_response({"ok": True, "desktop": True, "fullscreen": bool(res)})
         except Exception:
             return web.json_response({"ok": False, "desktop": True})
 
+    @routes.post("/api/desktop-chrome-tint")
+    async def api_desktop_chrome_tint(request: web.Request) -> web.Response:
+        if on_theme_change is None:
+            return web.json_response({"ok": False, "desktop": False})
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        stage = "light" if body.get("stage") == "light" else "dark"
+        accent = str(body.get("accent") or "cyber_violet")
+        raw_rgb = body.get("rgb")
+        rgb_tuple = None
+        if isinstance(raw_rgb, (list, tuple)) and len(raw_rgb) == 3:
+            try:
+                rgb_tuple = tuple(max(0, min(255, int(round(float(c))))) for c in raw_rgb)
+            except Exception:
+                rgb_tuple = None
+        try:
+            await asyncio.to_thread(on_theme_change, stage, accent, rgb_tuple)
+        except TypeError:
+            await asyncio.to_thread(on_theme_change, stage, accent)
+        except Exception:
+            return web.json_response({"ok": False, "desktop": True})
+        return web.json_response({"ok": True, "desktop": True})
+
     @routes.get("/assets/{filepath:.*}")
     async def serve_assets(request: web.Request) -> web.StreamResponse:
         rel = request.match_info.get("filepath", "")
+        if not rel or "\\" in rel or ":" in rel or "\x00" in rel or rel.startswith("/"):
+            return web.Response(status=404)
+        if any(part in ("", ".", "..") for part in rel.split("/")):
+            return web.Response(status=404)
         assets_dir = os.path.abspath(os.path.join(DIST_DIR, "assets"))
         target = os.path.abspath(os.path.join(assets_dir, rel))
         if os.path.islink(target):
@@ -2059,7 +4205,7 @@ def create_app(
         state["watcher_task"] = asyncio.create_task(_folder_watcher_loop())
 
     async def _on_shutdown(_app: web.Application) -> None:
-        for task_key in ("watcher_task", "warmup_task"):
+        for task_key in ("watcher_task", "warmup_task", "audio_waveform_task"):
             task = state.get(task_key)
             if task is not None and not task.done():
                 task.cancel()
@@ -2075,7 +4221,7 @@ def create_app(
                 pass
 
     async def _on_cleanup(_app: web.Application) -> None:
-        for task_key in ("watcher_task", "warmup_task"):
+        for task_key in ("watcher_task", "warmup_task", "audio_waveform_task"):
             task = state.get(task_key)
             if task is not None and not task.done():
                 task.cancel()
@@ -2085,6 +4231,8 @@ def create_app(
                     pass
         state["event_queues"].clear()
         for idx in list(state["indexers"].values()):
+            idx.close()
+        for idx in list(state.get("audio_indexers", {}).values()):
             idx.close()
 
     app.on_startup.append(_on_startup)
