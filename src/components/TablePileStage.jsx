@@ -208,6 +208,7 @@ export default function TablePileStage({
   queuedPushNonce = 0,
   onConsumeQueuedPush,
   onInspect,
+  shuffleNonce = 1,
   onReshufflePlaylist,
   onPatchParams,
   onOpenDrawer,
@@ -282,6 +283,7 @@ export default function TablePileStage({
   const [pileRadial, setPileRadial] = useState(null);
   const [deskAudioMuted, setDeskAudioMuted] = useState(false);
   const [audioLiveUid, setAudioLiveUid] = useState(null);
+  const [shufflePulse, setShufflePulse] = useState(false);
   const decodeCacheRef = useRef(new Map());
   const videoMapRef = useRef(new Map());
   const hoverDwellTimerRef = useRef(null);
@@ -501,6 +503,17 @@ export default function TablePileStage({
   useEffect(() => {
     enforcePileDepth(pileDepth);
   }, [pileDepth, enforcePileDepth]);
+
+  // Throw a fresh print immediately whenever the user clicks Reshuffle
+  const lastShuffleNonceRef = useRef(shuffleNonce);
+  useEffect(() => {
+    if (shuffleNonce === lastShuffleNonceRef.current) return;
+    lastShuffleNonceRef.current = shuffleNonce;
+    if (playlistLen > 0) {
+      holdElapsedRef.current = 0;
+      spawnSlideAt(0, false);
+    }
+  }, [shuffleNonce, playlistLen, spawnSlideAt]);
 
   // Recalculate card dimensions smoothly when container, Print Size, or Matte Thickness changes
   useEffect(() => {
@@ -1611,10 +1624,20 @@ export default function TablePileStage({
                 <button
                   type="button"
                   className="cb-slide-hud-btn"
-                  onClick={onReshufflePlaylist}
-                  title="Reshuffle playlist"
+                  onClick={() => {
+                    onReshufflePlaylist();
+                    setShufflePulse(true);
+                    setTimeout(() => setShufflePulse(false), 360);
+                  }}
+                  title="Reshuffle & throw fresh print"
                 >
-                  <Shuffle size={12} />
+                  <Shuffle
+                    size={12}
+                    style={{
+                      transition: "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)",
+                      transform: shufflePulse ? "rotate(180deg) scale(1.18)" : "none",
+                    }}
+                  />
                 </button>
               )}
 

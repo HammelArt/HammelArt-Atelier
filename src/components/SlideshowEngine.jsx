@@ -78,7 +78,10 @@ export default function SlideshowEngine({
   const stageRef = useRef(null);
   const [stageSize, setStageSize] = useState({ w: 960, h: 600 });
   const [localPaused, setLocalPaused] = useState(false);
-  const [localShuffleNonce, setLocalShuffleNonce] = useState(1);
+  const [localShuffleNonce, setLocalShuffleNonce] = useState(
+    () => Math.floor(Math.random() * 0x7fffffff) + 1
+  );
+  const [shufflePulse, setShufflePulse] = useState(false);
   const [hudActive, setHudActive] = useState(false);
   const { isFullscreen, toggleFullscreen: handleToggleFullscreen } = useStageFullscreen(stageRef, {
     escapeDisabled: Boolean(lightboxOpen),
@@ -494,7 +497,10 @@ export default function SlideshowEngine({
         queuedPushNonce={queuedPushNonce}
         onConsumeQueuedPush={onConsumeQueuedPush}
         onInspect={onInspect}
-        onReshufflePlaylist={() => setLocalShuffleNonce((n) => n + 1)}
+        shuffleNonce={localShuffleNonce}
+        onReshufflePlaylist={() => {
+          setLocalShuffleNonce((n) => (n + 1 + Math.floor(Math.random() * 997)) | 0);
+        }}
         onPatchParams={(patch) =>
           onPatchCfg?.({
             styleParams: {
@@ -755,10 +761,22 @@ export default function SlideshowEngine({
                 <button
                   type="button"
                   className="cb-slide-hud-btn"
-                  onClick={() => setLocalShuffleNonce((n) => n + 1)}
-                  title="Reshuffle playlist"
+                  onClick={() => {
+                    currentVisibleKeyRef.current = "";
+                    setSlideState({ currentIdx: 0, transition: null });
+                    setLocalShuffleNonce((n) => (n + 1 + Math.floor(Math.random() * 997)) | 0);
+                    setShufflePulse(true);
+                    setTimeout(() => setShufflePulse(false), 360);
+                  }}
+                  title="Reshuffle & jump to fresh image"
                 >
-                  <Shuffle size={12} />
+                  <Shuffle
+                    size={12}
+                    style={{
+                      transition: "transform 320ms cubic-bezier(0.22, 1, 0.36, 1)",
+                      transform: shufflePulse ? "rotate(180deg) scale(1.18)" : "none",
+                    }}
+                  />
                 </button>
               )}
 
