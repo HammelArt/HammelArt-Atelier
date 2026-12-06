@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { logBreadcrumb } from "./utils/diagLog";
 import {
   Search,
   X,
@@ -460,6 +461,7 @@ export default function App() {
     } catch {}
   }, []);
   const handleOpenBigPlayer = useCallback(() => {
+    logBreadcrumb("bigPlayer", "open");
     setBigPlayerOpen(true);
   }, []);
   const [coverPicker, setCoverPicker] = useState(null); // { track, prevFolderFilter, pickedItem }
@@ -2848,6 +2850,7 @@ export default function App() {
 
   const openDrawer = () => {
     if (!drawerOpen) {
+      logBreadcrumb("drawer", `open:${appMode}`);
       draftSnapshotRef.current = captureSnapshot();
       setDraftRevision((r) => r + 1);
       if (appMode === "wall" && !purgatoryOpen && !duplicatesOpen) {
@@ -3874,6 +3877,7 @@ export default function App() {
 
   // Switch between top-level modes smoothly
   const handleSwitchAppMode = (nextMode) => {
+    logBreadcrumb("mode", nextMode);
     setPurgatoryOpen(false);
     setDuplicatesOpen(false);
     setCrossModePrompt(null);
