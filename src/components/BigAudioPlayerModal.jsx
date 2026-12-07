@@ -31,7 +31,7 @@ import {
   useAudioPlayer,
 } from "../utils/audioPlayer";
 import { FavMark } from "../utils/curation";
-import { findActiveLyricIndex, parseLrcLyrics } from "../utils/lyricsSync";
+import { findActiveLyricIndex, findActiveWordState, parseLrcLyrics } from "../utils/lyricsSync";
 import { openExternalUrlRequest, resolveSunoBrowserUrl } from "../utils/radialBuilders";
 import { rhythmBrain, updatePctTextNode } from "../utils/rhythmBrain";
 import { PlaylistQueueWing } from "./PlaylistQueueWing";
@@ -90,6 +90,8 @@ export function BigAudioPlayerModal({
   const [showRemaining, setShowRemaining] = useState(false);
   const [detailByTrackId, setDetailByTrackId] = useState({});
   const [coverErr, setCoverErr] = useState(false);
+  const [lyricsViewMode, setLyricsViewMode] = useState("stage");
+  const [liveLyricTime, setLiveLyricTime] = useState(0);
 
   const waveRef = useRef(null);
   const waveDraggingRef = useRef(false);
@@ -207,19 +209,55 @@ export function BigAudioPlayerModal({
 
   const rawLyricsText = detail?.synced_lyrics || detail?.lyrics || "";
   const parsedLyrics = useMemo(() => parseLrcLyrics(rawLyricsText), [rawLyricsText]);
+
+  // High-precision audio clock (~30fps) ONLY while word/line synced lyrics are visible & playing
+  useEffect(() => {
+    if (!isOpen || monitorMode !== "lyrics" || !parsedLyrics.synced || !isPlaying) {
+      setLiveLyricTime(currentTime);
+      return undefined;
+    }
+    let rafId = 0;
+    let lastUpdate = 0;
+    const tick = (now) => {
+      if (now - lastUpdate >= 16) {
+        lastUpdate = now;
+        setLiveLyricTime(audioController.getLiveCurrentTime());
+      }
+      rafId = requestAnimationFrame(tick);
+    };
+    setLiveLyricTime(audioController.getLiveCurrentTime());
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [isOpen, monitorMode, parsedLyrics.synced, isPlaying, currentTime]);
+
+  const effectiveLyricTime =
+    isOpen && monitorMode === "lyrics" && parsedLyrics.synced && isPlaying
+      ? liveLyricTime
+      : currentTime;
+
   const activeLyricIdx = useMemo(
-    () => (parsedLyrics.synced ? findActiveLyricIndex(parsedLyrics.lines, currentTime) : -1),
-    [parsedLyrics, currentTime]
+    () => (parsedLyrics.synced ? findActiveLyricIndex(parsedLyrics.lines, effectiveLyricTime) : -1),
+    [parsedLyrics, effectiveLyricTime]
   );
 
-  // Auto-scroll active synced lyric line gently inside container
+  const activeLine = activeLyricIdx >= 0 ? parsedLyrics.lines[activeLyricIdx] || null : null;
+  const activeWordState = useMemo(
+    () =>
+      activeLine?.words
+        ? findActiveWordState(activeLine.words, effectiveLyricTime)
+        : { wordIdx: -1, isSingingNow: false, progress: 0 },
+    [activeLine, effectiveLyricTime]
+  );
+  const showWordStage = Boolean(parsedLyrics.hasWordTiming && lyricsViewMode === "stage");
+
+  // Auto-scroll active synced lyric line gently inside Full Scroll container
   useEffect(() => {
-    if (!isOpen || monitorMode !== "lyrics" || activeLyricIdx < 0) return;
+    if (!isOpen || monitorMode !== "lyrics" || showWordStage || activeLyricIdx < 0) return;
     const el = activeLineRef.current;
     if (el && typeof el.scrollIntoView === "function") {
       el.scrollIntoView({ block: "center", behavior: "smooth" });
     }
-  }, [isOpen, monitorMode, activeLyricIdx]);
+  }, [isOpen, monitorMode, showWordStage, activeLyricIdx]);
 
   // Live Web Audio Spectrum Monitor rAF loop (active ONLY when monitorMode === "spectrum" & modal open)
   useEffect(() => {
@@ -663,7 +701,11 @@ export function BigAudioPlayerModal({
                   <div className="hm-bp-lyrics-view">
                     <div className="hm-bp-lyrics-meta-bar">
                       <span className={`hm-bp-lyrics-tag ${parsedLyrics.synced ? "is-synced" : ""}`}>
-                        {parsedLyrics.synced ? "Synced LRC" : "Lyrics (USLT)"}
+                        {parsedLyrics.hasWordTiming
+                          ? "Word Sync · LRC"
+                          : parsedLyrics.synced
+                          ? "Synced LRC"
+                          : "Lyrics (USLT)"}
                       </span>
                       {(detail?.style_prompt || track?.style_prompt) && (
                         <span
@@ -673,36 +715,176 @@ export function BigAudioPlayerModal({
                           {detail?.style_prompt || track?.style_prompt}
                         </span>
                       )}
+                      {parsedLyrics.hasWordTiming && (
+                        <div className="hm-bp-lyric-mode-toggle" role="group" aria-label="Lyric view mode">
+                          <button
+                            type="button"
+                            className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "stage" ? "active" : ""}`}
+                            onClick={() => setLyricsViewMode("stage")}
+                            title="Cinematic word-by-word pop view"
+                          >
+                            Stage
+                          </button>
+                          <button
+                            type="button"
+                            className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "full" ? "active" : ""}`}
+                            onClick={() => setLyricsViewMode("full")}
+                            title="Full scrolling lyric sheet"
+                          >
+                            Full
+                          </button>
+                        </div>
+                      )}
                     </div>
 
                     {parsedLyrics.lines.length > 0 ? (
-                      <div ref={lyricsScrollRef} className="hm-bp-lyrics-scroll">
-                        {parsedLyrics.lines.map((line, idx) => {
-                          if (!line.text) {
-                            return <div key={idx} className="hm-bp-lyric-spacer" />;
-                          }
-                          const isActive = parsedLyrics.synced && idx === activeLyricIdx;
+                      showWordStage ? (
+                        (() => {
+                          const timedLines = parsedLyrics.lines;
+                          const prevLine = activeLyricIdx > 0 ? timedLines[activeLyricIdx - 1] : null;
+                          const nextIdx = activeLyricIdx + 1;
+                          const nextLine = nextIdx < timedLines.length ? timedLines[nextIdx] : null;
+                          const isBreak =
+                            !activeLine ||
+                            (typeof activeLine.endSec === "number" &&
+                              effectiveLyricTime > activeLine.endSec + 1.35 &&
+                              (!nextLine ||
+                                typeof nextLine.timeSec !== "number" ||
+                                nextLine.timeSec - activeLine.endSec > 1.8));
+
+                          const seekToLine = (ln) => {
+                            if (!ln || typeof ln.timeSec !== "number" || !track) return;
+                            if (!isCurrentTrack) {
+                              audioController.playTrack(track, activeQueue);
+                            }
+                            audioController.seek(ln.timeSec);
+                          };
+
                           return (
-                            <div
-                              key={idx}
-                              ref={isActive ? activeLineRef : undefined}
-                              className={`hm-bp-lyric-line ${line.isSection ? "is-section" : ""} ${
-                                isActive ? "is-active" : ""
-                              } ${parsedLyrics.synced && line.timeSec !== null ? "is-clickable" : ""}`}
-                              onClick={() => {
-                                if (parsedLyrics.synced && line.timeSec !== null && track) {
-                                  if (!isCurrentTrack) {
-                                    audioController.playTrack(track, activeQueue);
-                                  }
-                                  audioController.seek(line.timeSec);
-                                }
-                              }}
-                            >
-                              {line.text}
+                            <div className="hm-bp-lyrics-stage">
+                              {prevLine && prevLine.text && !isBreak ? (
+                                <button
+                                  type="button"
+                                  className="hm-bp-stage-context is-prev"
+                                  onClick={() => seekToLine(prevLine)}
+                                  title="Jump to previous line"
+                                >
+                                  {prevLine.text}
+                                </button>
+                              ) : (
+                                <div className="hm-bp-stage-context is-empty" />
+                              )}
+
+                              {isBreak ? (
+                                <div className="hm-bp-stage-break">
+                                  <div className="hm-bp-stage-break-dots" aria-hidden="true">
+                                    <span />
+                                    <span />
+                                    <span />
+                                  </div>
+                                  <div className="hm-bp-stage-break-label">
+                                    {activeLyricIdx < 0 ? "Intro" : "Instrumental"}
+                                    {nextLine && typeof nextLine.timeSec === "number"
+                                      ? ` · Next in ${Math.max(1, Math.ceil(nextLine.timeSec - effectiveLyricTime))}s`
+                                      : ""}
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  key={activeLyricIdx}
+                                  className="hm-bp-stage-hero"
+                                >
+                                  {Array.isArray(activeLine?.words) && activeLine.words.length > 0 ? (
+                                    activeLine.words.map((w, wi) => {
+                                      const isNow =
+                                        wi === activeWordState.wordIdx && activeWordState.isSingingNow;
+                                      const isSung =
+                                        wi < activeWordState.wordIdx ||
+                                        (wi === activeWordState.wordIdx && !activeWordState.isSingingNow);
+                                      return (
+                                        <span
+                                          key={`${activeLyricIdx}_${wi}`}
+                                          className={`hm-bp-pop-word ${
+                                            isNow ? "is-now" : isSung ? "is-sung" : "is-upcoming"
+                                          }`}
+                                          onClick={() => {
+                                            if (!track) return;
+                                            if (!isCurrentTrack) {
+                                              audioController.playTrack(track, activeQueue);
+                                            }
+                                            audioController.seek(w.startSec);
+                                          }}
+                                          title={`Jump to "${w.text}"`}
+                                        >
+                                          {w.text}
+                                        </span>
+                                      );
+                                    })
+                                  ) : (
+                                    <span className="hm-bp-pop-word is-now">{activeLine?.text}</span>
+                                  )}
+                                </div>
+                              )}
+
+                              {nextLine && nextLine.text ? (
+                                <button
+                                  type="button"
+                                  className="hm-bp-stage-context is-next"
+                                  onClick={() => seekToLine(nextLine)}
+                                  title="Jump to next line"
+                                >
+                                  {nextLine.text}
+                                </button>
+                              ) : (
+                                <div className="hm-bp-stage-context is-empty" />
+                              )}
                             </div>
                           );
-                        })}
-                      </div>
+                        })()
+                      ) : (
+                        <div ref={lyricsScrollRef} className="hm-bp-lyrics-scroll">
+                          {parsedLyrics.lines.map((line, idx) => {
+                            if (!line.text) {
+                              return <div key={idx} className="hm-bp-lyric-spacer" />;
+                            }
+                            const isActive = parsedLyrics.synced && idx === activeLyricIdx;
+                            return (
+                              <div
+                                key={idx}
+                                ref={isActive ? activeLineRef : undefined}
+                                className={`hm-bp-lyric-line ${line.isSection ? "is-section" : ""} ${
+                                  isActive ? "is-active" : ""
+                                } ${parsedLyrics.synced && line.timeSec !== null ? "is-clickable" : ""}`}
+                                onClick={() => {
+                                  if (parsedLyrics.synced && line.timeSec !== null && track) {
+                                    if (!isCurrentTrack) {
+                                      audioController.playTrack(track, activeQueue);
+                                    }
+                                    audioController.seek(line.timeSec);
+                                  }
+                                }}
+                              >
+                                {isActive && Array.isArray(line.words) && line.words.length > 0
+                                  ? line.words.map((w, wi) => (
+                                      <span
+                                        key={wi}
+                                        className={`hm-bp-inline-word ${
+                                          wi === activeWordState.wordIdx && activeWordState.isSingingNow
+                                            ? "is-now"
+                                            : wi <= activeWordState.wordIdx
+                                            ? "is-sung"
+                                            : ""
+                                        }`}
+                                      >
+                                        {w.text}{" "}
+                                      </span>
+                                    ))
+                                  : line.text}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )
                     ) : (
                       <div className="hm-bp-lyrics-empty">
                         <Mic2 size={26} />

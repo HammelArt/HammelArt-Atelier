@@ -264,10 +264,14 @@ from backend.audio_indexer import (  # noqa: E402
     SUPPORTED_AUDIO_EXTS,
     AudioIndexer,
     _get_audio_file_lock,
+    delete_sidecar_lrc_for_track,
+    fetch_suno_aligned_lyrics,
     fetch_suno_song_metadata,
+    normalize_lrc_or_suno_json,
     read_audio_track_detail,
     write_audio_track_cover,
     write_audio_track_tags,
+    write_sidecar_lrc_for_track,
 )
 from backend.indexer import GalleryIndexer, SUPPORTED_EXTS  # noqa: E402
 from backend.updater import apply_update, check_updates  # noqa: E402
@@ -829,6 +833,7 @@ def create_app(
     on_restart=None,
     on_viewport_resize=None,
     on_ui_zoom=None,
+    on_suno_auth=None,
 ) -> web.Application:
     app = web.Application(
         middlewares=[_localhost_security_middleware],
@@ -3267,6 +3272,154 @@ def create_app(
         return web.json_response(
             sanitize_json_value(res),
             status=status_code,
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.get("/api/audio/suno-auth/status")
+    async def api_audio_suno_auth_status(_request: web.Request) -> web.Response:
+        if on_suno_auth is None:
+            return web.json_response({"ok": True, "desktop": False, "connected": False})
+        res = await asyncio.to_thread(on_suno_auth, {"action": "status"})
+        return web.json_response(res if isinstance(res, dict) else {"ok": False, "desktop": True})
+
+    @routes.post("/api/audio/suno-auth/connect")
+    async def api_audio_suno_auth_connect(_request: web.Request) -> web.Response:
+        if on_suno_auth is None:
+            return web.json_response({"ok": False, "desktop": False, "error": "Available in Desktop App"}, status=400)
+        res = await asyncio.to_thread(on_suno_auth, {"action": "connect"})
+        return web.json_response(res if isinstance(res, dict) else {"ok": False, "desktop": True})
+
+    @routes.post("/api/audio/suno-auth/disconnect")
+    async def api_audio_suno_auth_disconnect(_request: web.Request) -> web.Response:
+        if on_suno_auth is None:
+            return web.json_response({"ok": True, "desktop": False, "connected": False})
+        res = await asyncio.to_thread(on_suno_auth, {"action": "disconnect"})
+        return web.json_response(res if isinstance(res, dict) else {"ok": False, "desktop": True})
+
+    def _resolve_track_file_and_cover(body: dict) -> tuple[str, str, str, str, str | None, str | None]:
+        """Resolve (root_id, subfolder, filename, full_path, cover_path, err_msg) for audio routes."""
+        rid, idx = _resolve_audio_indexer(str(body.get("root_id") or ""))
+        if idx is None:
+            return rid, "", "", "", None, "No music root folder configured"
+        subfolder = str(body.get("subfolder") or "")
+        filename = str(body.get("filename") or "")
+        full_path = idx.resolve_safe_path(subfolder, filename, require_supported_ext=True)
+        if not full_path or not os.path.isfile(full_path):
+            return rid, subfolder, filename, "", None, "Audio file not found"
+        sub_norm = subfolder.replace("\\", "/").strip("/")
+        if sub_norm == "(Root)":
+            sub_norm = ""
+        rel_key = idx.make_file_key(sub_norm, filename)
+        cover_path = idx.cover_path_for_key(rel_key)
+        return rid, subfolder, filename, full_path, cover_path, None
+
+    @routes.post("/api/audio/suno-lrc-fetch")
+    async def api_audio_suno_lrc_fetch(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        _, _sub, filename, full_path, cover_path, err_msg = await asyncio.to_thread(
+            _resolve_track_file_and_cover, body
+        )
+        if err_msg:
+            return web.json_response({"ok": False, "error": err_msg}, status=404 if "not found" in err_msg else 400)
+
+        url_or_id = str(body.get("url") or "").strip()
+        bearer = str(body.get("token") or "").strip()
+        if not bearer:
+            if on_suno_auth is None:
+                return web.json_response({"ok": False, "desktop": False, "needs_auth": True, "error": "Suno sign-in requires the Desktop App (or import an .lrc file manually)"}, status=400)
+            tok_res = await asyncio.to_thread(on_suno_auth, {"action": "token"})
+            if not isinstance(tok_res, dict) or not tok_res.get("ok") or not tok_res.get("token"):
+                return web.json_response(
+                    tok_res if isinstance(tok_res, dict) else {"ok": False, "needs_auth": True, "error": "Suno sign-in required"},
+                    status=401 if (isinstance(tok_res, dict) and tok_res.get("needs_auth")) else 400,
+                )
+            bearer = str(tok_res["token"])
+
+        detail_now = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        url_candidate = url_or_id or str(detail_now.get("source_url") or "")
+        res = await asyncio.to_thread(
+            fetch_suno_aligned_lyrics,
+            url_candidate,
+            bearer,
+            str(detail_now.get("title") or os.path.splitext(filename)[0]),
+            str(detail_now.get("artist") or ""),
+        )
+        if not res.get("ok"):
+            return web.json_response(res, status=401 if res.get("needs_auth") else 400)
+
+        written = await asyncio.to_thread(write_sidecar_lrc_for_track, full_path, res["lrc_text"])
+        updated_detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        return web.json_response(
+            sanitize_json_value({
+                "ok": True,
+                "lrc_filename": written.get("lrc_filename"),
+                "line_count": res.get("line_count", 0),
+                "word_count": res.get("word_count", 0),
+                "detail": updated_detail,
+            }),
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/lrc/import")
+    async def api_audio_lrc_import(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        _, _sub, filename, full_path, cover_path, err_msg = await asyncio.to_thread(
+            _resolve_track_file_and_cover, body
+        )
+        if err_msg:
+            return web.json_response({"ok": False, "error": err_msg}, status=404 if "not found" in err_msg else 400)
+
+        detail_now = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        try:
+            lrc_text, line_count, word_count = normalize_lrc_or_suno_json(
+                str(body.get("lrc_text") or ""),
+                title=str(detail_now.get("title") or os.path.splitext(filename)[0]),
+                artist=str(detail_now.get("artist") or ""),
+            )
+        except ValueError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        written = await asyncio.to_thread(write_sidecar_lrc_for_track, full_path, lrc_text)
+        updated_detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        return web.json_response(
+            sanitize_json_value({
+                "ok": True,
+                "lrc_filename": written.get("lrc_filename"),
+                "line_count": line_count,
+                "word_count": word_count,
+                "detail": updated_detail,
+            }),
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/lrc/delete")
+    async def api_audio_lrc_delete(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        _, _sub, _fn, full_path, cover_path, err_msg = await asyncio.to_thread(
+            _resolve_track_file_and_cover, body
+        )
+        if err_msg:
+            return web.json_response({"ok": False, "error": err_msg}, status=404 if "not found" in err_msg else 400)
+
+        del_res = await asyncio.to_thread(delete_sidecar_lrc_for_track, full_path)
+        updated_detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        return web.json_response(
+            sanitize_json_value({**del_res, "detail": updated_detail}),
             dumps=lambda obj: json.dumps(obj, allow_nan=False),
         )
 

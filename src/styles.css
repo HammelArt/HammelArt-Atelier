@@ -14736,6 +14736,7 @@ html[data-stage="light"] .hm-purg-sort-select option {
 }
 
 .hm-ts-shell {
+  position: relative;
   width: min(760px, 95vw);
   height: min(920px, 92vh);
   display: flex;
@@ -15253,25 +15254,25 @@ html[data-stage="light"] .hm-purg-sort-select option {
 }
 
 .hm-ts-shell.is-advanced .hm-ts-style-field {
-  flex: 1.35 1 120px;
-  min-height: 120px;
+  flex: 1.1 1 88px;
+  min-height: 88px;
 }
 
 .hm-ts-shell.is-advanced .hm-ts-style-field textarea {
   flex: 1 1 auto;
   height: 100%;
-  min-height: 100px;
+  min-height: 70px;
 }
 
 .hm-ts-shell.is-advanced .hm-ts-neg-field {
-  flex: 0.9 1 82px;
-  min-height: 82px;
+  flex: 0.8 1 62px;
+  min-height: 62px;
 }
 
 .hm-ts-shell.is-advanced .hm-ts-neg-field textarea {
   flex: 1 1 auto;
   height: 100%;
-  min-height: 66px;
+  min-height: 48px;
 }
 
 .hm-ts-lyrics-field {
@@ -15354,6 +15355,134 @@ html[data-stage="light"] .hm-purg-sort-select option {
   background: var(--stage-card-bg);
   border: 1px solid color-mix(in srgb, var(--hm-accent) 32%, var(--stage-border));
   flex-shrink: 0;
+}
+
+.hm-ts-lrc-pill {
+  font-size: 10px;
+  font-weight: 700;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--stage-border);
+  background: var(--stage-input-bg);
+  color: var(--stage-text-muted);
+  white-space: nowrap;
+}
+
+.hm-ts-lrc-pill.is-word {
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.14);
+}
+
+.hm-ts-lrc-pill.is-line {
+  color: var(--hm-accent-bright);
+  border-color: color-mix(in srgb, var(--hm-accent) 40%, transparent);
+  background: var(--hm-accent-soft-bg);
+}
+
+.hm-ts-lrc-auth-pill {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--stage-border);
+  background: var(--stage-input-bg);
+  color: var(--stage-text-secondary);
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.14s ease, color 0.14s ease, background 0.14s ease;
+}
+
+.hm-ts-lrc-auth-pill:hover {
+  border-color: var(--hm-accent);
+  color: var(--stage-text);
+}
+
+.hm-ts-lrc-auth-pill.is-connected {
+  color: #6ee7b7;
+  border-color: rgba(16, 185, 129, 0.45);
+  background: rgba(16, 185, 129, 0.12);
+}
+
+.hm-ts-lrc-auth-pill.is-busy {
+  opacity: 0.72;
+  cursor: wait;
+  border-color: color-mix(in srgb, var(--hm-accent) 45%, transparent);
+  color: var(--hm-accent-bright);
+}
+
+.hm-ts-lrc-actions-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.hm-ts-suno-open-btn.is-danger:hover {
+  border-color: rgba(244, 63, 94, 0.55);
+  color: #fda4af;
+}
+
+.hm-ts-consent-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: rgba(6, 6, 11, 0.72);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+
+.hm-ts-consent-card {
+  width: min(460px, 94%);
+  background: var(--stage-panel-bg, #13131c);
+  border: 1px solid color-mix(in srgb, var(--hm-accent) 42%, var(--stage-border));
+  border-radius: 16px;
+  padding: 18px 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.hm-ts-consent-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--hm-accent-bright);
+}
+
+.hm-ts-consent-body {
+  margin: 0;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--stage-text-secondary);
+}
+
+.hm-ts-consent-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--stage-text-muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.hm-ts-consent-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .hm-ts-suno-row-top {
@@ -16811,6 +16940,206 @@ html[data-stage="light"] .hm-bp-lyric-line.is-section {
   gap: 10px;
   color: var(--stage-text-muted);
   font-size: 12.5px;
+}
+
+.hm-bp-lyric-mode-toggle {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 999px;
+  border: 1px solid var(--stage-border);
+  background: var(--stage-input-bg);
+  flex-shrink: 0;
+}
+
+.hm-bp-lyric-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--stage-text-muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  padding: 2px 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  transition: background 0.16s ease, color 0.16s ease;
+}
+
+.hm-bp-lyric-mode-btn.active {
+  background: var(--hm-accent-soft-bg);
+  color: var(--hm-accent-bright);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--hm-accent) 28%, transparent);
+}
+
+.hm-bp-lyrics-stage {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 18px 14px;
+  text-align: center;
+  overflow: hidden;
+}
+
+.hm-bp-stage-context {
+  min-height: 22px;
+  max-width: 92%;
+  border: none;
+  background: transparent;
+  color: var(--stage-text-muted);
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.35;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.2s ease, color 0.2s ease, transform 0.2s ease;
+}
+
+.hm-bp-stage-context:hover {
+  opacity: 0.92;
+  color: var(--stage-text);
+}
+
+.hm-bp-stage-context.is-prev {
+  opacity: 0.42;
+}
+
+.hm-bp-stage-context.is-empty {
+  cursor: default;
+  pointer-events: none;
+}
+
+@keyframes hmLyricLineIn {
+  from {
+    opacity: 0;
+    transform: translateY(7px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.hm-bp-stage-hero {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px 10px;
+  max-width: 96%;
+  animation: hmLyricLineIn 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.hm-bp-pop-word {
+  display: inline-block;
+  font-size: clamp(21px, 2.5vw, 31px);
+  font-weight: 800;
+  letter-spacing: -0.015em;
+  line-height: 1.22;
+  cursor: pointer;
+  transform-origin: center bottom;
+  transition:
+    transform 95ms cubic-bezier(0.22, 1, 0.36, 1),
+    color 95ms ease,
+    opacity 120ms ease,
+    text-shadow 120ms ease;
+}
+
+.hm-bp-pop-word.is-upcoming {
+  color: var(--stage-text);
+  opacity: 0.28;
+  transform: scale(0.96);
+}
+
+.hm-bp-pop-word.is-sung {
+  color: color-mix(in srgb, var(--hm-accent-bright) 34%, var(--stage-text));
+  opacity: 0.88;
+  transform: scale(1);
+}
+
+.hm-bp-pop-word.is-now {
+  color: var(--hm-accent-bright);
+  opacity: 1;
+  transform: translateY(-2px) scale(1.16);
+  text-shadow:
+    0 0 18px color-mix(in srgb, var(--hm-accent) 72%, transparent),
+    0 2px 10px rgba(0, 0, 0, 0.45);
+}
+
+.hm-bp-pop-word:hover {
+  opacity: 1;
+}
+
+@keyframes hmLyricBeatDot {
+  0%, 100% {
+    transform: scale(0.75);
+    opacity: 0.38;
+  }
+  50% {
+    transform: scale(1.2);
+    opacity: 1;
+  }
+}
+
+.hm-bp-stage-break {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.hm-bp-stage-break-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.hm-bp-stage-break-dots span {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--hm-accent-bright);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--hm-accent) 65%, transparent);
+  animation: hmLyricBeatDot 1.3s ease-in-out infinite;
+}
+
+.hm-bp-stage-break-dots span:nth-child(2) {
+  animation-delay: 0.2s;
+}
+
+.hm-bp-stage-break-dots span:nth-child(3) {
+  animation-delay: 0.4s;
+}
+
+.hm-bp-stage-break-label {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--stage-text-muted);
+}
+
+.hm-bp-inline-word {
+  transition: color 110ms ease, text-shadow 110ms ease;
+}
+
+.hm-bp-inline-word.is-now {
+  color: var(--hm-accent-bright);
+  text-shadow: 0 0 12px color-mix(in srgb, var(--hm-accent) 60%, transparent);
+}
+
+.hm-bp-inline-word.is-sung {
+  color: var(--stage-text);
 }
 
 .hm-bp-spectrum-view {

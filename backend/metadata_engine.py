@@ -206,7 +206,37 @@ def _resolve_pixaroma_text_node(
     return None
 
 
-def _trace_text_from_node(node_id: str, prompt: Dict[str, Any], visited: Optional[set] = None, depth: int = 0) -> str:
+def _extract_workflow_widget_text(node_id: str, workflow: Optional[Dict[str, Any]]) -> str:
+    """Read displayed widget string (e.g. ShowText|pysssss runtime LLM output) from workflow.nodes."""
+    if not isinstance(workflow, dict):
+        return ""
+    nodes = workflow.get("nodes")
+    if not isinstance(nodes, list):
+        return ""
+    target_id = str(node_id)
+    for wn in nodes:
+        if not isinstance(wn, dict) or str(wn.get("id")) != target_id:
+            continue
+        wvals = wn.get("widgets_values")
+        if not isinstance(wvals, list):
+            return ""
+        for item in wvals:
+            if isinstance(item, list):
+                for sub in item:
+                    if isinstance(sub, str) and sub.strip():
+                        return sub.strip()
+            elif isinstance(item, str) and item.strip():
+                return item.strip()
+    return ""
+
+
+def _trace_text_from_node(
+    node_id: str,
+    prompt: Dict[str, Any],
+    visited: Optional[set] = None,
+    depth: int = 0,
+    workflow: Optional[Dict[str, Any]] = None,
+) -> str:
     if visited is None:
         visited = set()
     if depth > 14 or node_id in visited:
@@ -220,6 +250,46 @@ def _trace_text_from_node(node_id: str, prompt: Dict[str, Any], visited: Optiona
     inputs = node.get("inputs", {})
     if not isinstance(inputs, dict):
         return ""
+
+    # 0. ShowText|pysssss (stores runtime-generated LLM text inside workflow.widgets_values)
+    if "ShowText" in ctype:
+        wf_txt = _extract_workflow_widget_text(str(node_id), workflow)
+        if wf_txt:
+            return wf_txt
+
+    # 0.5 TA Prompt Controller / Hub / RegexReplace / LLM Selector
+    if "TAPromptController" in ctype:
+        mode = str(inputs.get("mode") or "")
+        if "only" in mode.lower():
+            only_key = "manual_prompt" if "manual" in mode.lower() else "generated_prompt"
+            v = inputs.get(only_key)
+            if isinstance(v, list) and v:
+                return _trace_text_from_node(str(v[0]), prompt, visited, depth + 1, workflow)
+            return str(v).strip() if isinstance(v, str) else ""
+        order = ("manual_prompt", "generated_prompt") if "manual" in mode.lower() else ("generated_prompt", "manual_prompt")
+        parts: List[str] = []
+        for k in order:
+            v = inputs.get(k)
+            txt = _trace_text_from_node(str(v[0]), prompt, visited, depth + 1, workflow) if (isinstance(v, list) and v) else (str(v).strip() if isinstance(v, str) else "")
+            if txt:
+                parts.append(txt)
+        if parts:
+            delim = str(inputs.get("delimiter") or ", ")
+            return delim.join(parts)
+        return ""
+
+    if "TAPromptHub" in ctype:
+        chunks = [str(inputs.get(k) or "").strip() for k in ("lora_trigger_words", "positive_prompt", "additional_prompt")]
+        joined = ", ".join(c for c in chunks if c)
+        if joined:
+            return joined
+
+    if "RegexReplace" in ctype and "string" in inputs:
+        sv = inputs.get("string")
+        if isinstance(sv, list) and sv:
+            return _trace_text_from_node(str(sv[0]), prompt, visited, depth + 1, workflow)
+        if isinstance(sv, str) and sv.strip():
+            return sv.strip()
 
     # 1. HammelartPromptCenter / PromptCenter
     if "PromptCenter" in ctype:
@@ -261,7 +331,7 @@ def _trace_text_from_node(node_id: str, prompt: Dict[str, Any], visited: Optiona
         for key in ("prompt", "text", "positive_prompt", "caption"):
             t = inputs.get(key)
             if isinstance(t, list) and len(t) >= 1:
-                traced = _trace_text_from_node(str(t[0]), prompt, visited, depth + 1)
+                traced = _trace_text_from_node(str(t[0]), prompt, visited, depth + 1, workflow)
                 if traced:
                     return traced
             elif isinstance(t, str) and t.strip():
@@ -271,7 +341,7 @@ def _trace_text_from_node(node_id: str, prompt: Dict[str, Any], visited: Optiona
     for key in ("text", "prompt", "string", "value", "text_positive", "positive"):
         val = inputs.get(key)
         if isinstance(val, list) and len(val) >= 1:
-            traced = _trace_text_from_node(str(val[0]), prompt, visited, depth + 1)
+            traced = _trace_text_from_node(str(val[0]), prompt, visited, depth + 1, workflow)
             if traced:
                 return traced
         elif isinstance(val, str) and val.strip():
@@ -338,7 +408,13 @@ def _trace_negative_text_from_node(node_id: str, prompt: Dict[str, Any], visited
     return ""
 
 
-def _trace_conditioning_upstream(cond_link: Any, prompt: Dict[str, Any], is_negative: bool = False, depth: int = 0) -> str:
+def _trace_conditioning_upstream(
+    cond_link: Any,
+    prompt: Dict[str, Any],
+    is_negative: bool = False,
+    depth: int = 0,
+    workflow: Optional[Dict[str, Any]] = None,
+) -> str:
     if depth > 14 or not isinstance(cond_link, list) or len(cond_link) < 1:
         return ""
 
@@ -355,28 +431,35 @@ def _trace_conditioning_upstream(cond_link: Any, prompt: Dict[str, Any], is_nega
     if "ConditioningZeroOut" in ctype:
         return ""
 
+    # Conditional switches (LazySwitchKJ, ImpactSwitch)
+    if "Switch" in ctype and ("on_true" in inputs or "on_false" in inputs):
+        sw_key = "on_true" if bool(inputs.get("switch")) else "on_false"
+        if sw_key in inputs and isinstance(inputs[sw_key], list):
+            return _trace_conditioning_upstream(inputs[sw_key], prompt, is_negative, depth + 1, workflow)
+
     # Guider nodes (CFGGuider, BasicGuider, DualCFGGuider)
     if "Guider" in ctype:
         if is_negative:
             if "negative" in inputs:
-                return _trace_conditioning_upstream(inputs["negative"], prompt, True, depth + 1)
+                return _trace_conditioning_upstream(inputs["negative"], prompt, True, depth + 1, workflow)
             return ""
         else:
             for k in ("positive", "conditioning", "cond"):
                 if k in inputs:
-                    res = _trace_conditioning_upstream(inputs[k], prompt, False, depth + 1)
+                    res = _trace_conditioning_upstream(inputs[k], prompt, False, depth + 1, workflow)
                     if res:
                         return res
 
     # Conditioning modifiers
     for c_key in ("conditioning", "conditioning_to", "conditioning_from", "conditioning_1", "positive"):
         if c_key in inputs and isinstance(inputs[c_key], list):
-            res = _trace_conditioning_upstream(inputs[c_key], prompt, is_negative, depth + 1)
+            res = _trace_conditioning_upstream(inputs[c_key], prompt, is_negative, depth + 1, workflow)
             if res:
                 return res
 
-    fn = _trace_negative_text_from_node if is_negative else _trace_text_from_node
-    return fn(node_id, prompt, set(), 0)
+    if is_negative:
+        return _trace_negative_text_from_node(node_id, prompt, set(), 0)
+    return _trace_text_from_node(node_id, prompt, set(), 0, workflow)
 
 
 _EXT_RE = re.compile(r"\.(safetensors|ckpt|pt|pth|bin|gguf)$", re.IGNORECASE)
@@ -456,7 +539,7 @@ def _find_active_decode_and_sampler(prompt: Dict[str, Any]) -> Tuple[Optional[Di
         inputs = node.get("inputs", {})
         if not isinstance(inputs, dict):
             continue
-        if any(k in ctype for k in ("ImageCurator", "SaveImage", "PixaromaSaveImage", "VideoCombine", "SaveVideo")):
+        if any(k in ctype for k in ("ImageCurator", "SaveImage", "PixaromaSaveImage", "TASaveImage", "VideoCombine", "SaveVideo")):
             img_link = inputs.get("images") or inputs.get("video")
             if isinstance(img_link, list) and len(img_link) >= 1:
                 dec_node = prompt.get(str(img_link[0]), {})
@@ -478,7 +561,7 @@ def _find_active_decode_and_sampler(prompt: Dict[str, Any]) -> Tuple[Optional[Di
         ctype = str(node.get("class_type", ""))
         if found_dec is None and "VAEDecode" in ctype:
             found_dec = node
-        if found_sampler is None and any(k in ctype for k in ("KSampler", "SamplerCustom", "ClownsharK", "SamplerER")):
+        if found_sampler is None and any(k in ctype for k in ("KSampler", "TAKSampler", "SamplerCustom", "ClownsharK", "SamplerER")):
             found_sampler = (node_id, node)
     return (found_dec, found_sampler)
 
@@ -607,6 +690,11 @@ def _trace_model_chain(start_link: Any, prompt: Dict[str, Any]) -> Tuple[str, Li
             except Exception:
                 pass
             break
+        if any(k in up_ctype for k in ("TAModelPreset", "TAUnifiedModelSwitcher", "TALoadModelWithName")):
+            pname = str(up_in.get("preset") or up_in.get("model_name") or "").strip()
+            if pname:
+                model_name = pname
+            break
         if any(k in up_ctype for k in ("CheckpointLoader", "UNETLoader", "DiffusionModelLoader", "UnetLoaderGGUF")):
             model_name = str(up_in.get("ckpt_name", up_in.get("unet_name", up_in.get("model_name", model_name))))
             break
@@ -723,9 +811,14 @@ def _trace_cond_extras(cond_link: Any, prompt: Dict[str, Any]) -> Tuple[Any, Lis
             if cs:
                 clips_short, clips_raw = cs, cr
 
-        for k in ("conditioning", "positive", "conditioning_1", "conditioning_2", "conditioning_from", "conditioning_to", "guider"):
-            if isinstance(n_in.get(k), list):
-                queue.append(n_in[k])
+        if "Switch" in ctype and ("on_true" in n_in or "on_false" in n_in):
+            sw_key = "on_true" if bool(n_in.get("switch")) else "on_false"
+            if isinstance(n_in.get(sw_key), list):
+                queue.append(n_in[sw_key])
+        else:
+            for k in ("conditioning", "positive", "conditioning_1", "conditioning_2", "conditioning_from", "conditioning_to", "guider"):
+                if isinstance(n_in.get(k), list):
+                    queue.append(n_in[k])
 
         if guidance_val != "Unknown" and clips_short:
             break
@@ -733,7 +826,7 @@ def _trace_cond_extras(cond_link: Any, prompt: Dict[str, Any]) -> Tuple[Any, Lis
     return guidance_val, clips_short, clips_raw
 
 
-def parse_comfy_graph(prompt: Any) -> Dict[str, Any]:
+def parse_comfy_graph(prompt: Any, workflow: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     pos_prompt = ""
     neg_prompt = ""
     seed: Any = "Unknown"
@@ -787,10 +880,10 @@ def parse_comfy_graph(prompt: Any) -> Dict[str, Any]:
         pos_wire = s_inputs.get("positive") if "positive" in s_inputs else s_inputs.get("guider")
         neg_wire = s_inputs.get("negative") if "negative" in s_inputs else s_inputs.get("guider")
         if pos_wire:
-            pos_prompt = _trace_conditioning_upstream(pos_wire, prompt, False)
+            pos_prompt = _trace_conditioning_upstream(pos_wire, prompt, False, 0, workflow)
             guidance, clips, clips_raw = _trace_cond_extras(pos_wire, prompt)
         if neg_wire:
-            neg_prompt = _trace_conditioning_upstream(neg_wire, prompt, True)
+            neg_prompt = _trace_conditioning_upstream(neg_wire, prompt, True, 0, workflow)
             if not clips:
                 g2, cs2, cr2 = _trace_cond_extras(neg_wire, prompt)
                 if guidance == "Unknown":
@@ -859,6 +952,12 @@ def parse_comfy_graph(prompt: Any) -> Dict[str, Any]:
 
         if "sampler_name" in s_inputs and isinstance(s_inputs["sampler_name"], str):
             sampler = s_inputs["sampler_name"]
+        elif "sampler_name" in s_inputs and isinstance(s_inputs["sampler_name"], list) and len(s_inputs["sampler_name"]) >= 1:
+            sp_node = prompt.get(str(s_inputs["sampler_name"][0]), {})
+            if isinstance(sp_node, dict) and "TASamplerPreset" in str(sp_node.get("class_type", "")):
+                p_lbl = str(sp_node.get("inputs", {}).get("preset") or "").strip()
+                if p_lbl:
+                    sampler = f"{p_lbl} (Preset)"
         elif "sampler" in s_inputs and isinstance(s_inputs["sampler"], list) and len(s_inputs["sampler"]) >= 1:
             samp_node = prompt.get(str(s_inputs["sampler"][0]), {})
             if isinstance(samp_node, dict):
@@ -899,6 +998,13 @@ def parse_comfy_graph(prompt: Any) -> Dict[str, Any]:
                 if p:
                     pos_prompt = p
                     break
+            elif "TASaveImage" in ctype:
+                if not pos_prompt and "positive_prompt" in inputs:
+                    pv = inputs.get("positive_prompt")
+                    pos_prompt = _trace_text_from_node(str(pv[0]), prompt, set(), 0, workflow) if isinstance(pv, list) and pv else str(pv or "").strip()
+                if not neg_prompt and "negative_prompt" in inputs:
+                    nv = inputs.get("negative_prompt")
+                    neg_prompt = _trace_negative_text_from_node(str(nv[0]), prompt, set(), 0) if isinstance(nv, list) and nv else str(nv or "").strip()
             elif any(k in ctype for k in ("MiniMax", "CLIPTextEncode", "Wan")):
                 for tk in ("prompt", "text"):
                     tv = inputs.get(tk)
@@ -1213,7 +1319,7 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
                         prompt_dict = {}
 
                 if prompt_dict:
-                    _merge_graph_meta(parse_comfy_graph(prompt_dict))
+                    _merge_graph_meta(parse_comfy_graph(prompt_dict, workflow))
         except Exception as exc:
             print(f"[HammelArt Atelier] Metadata read warning on {os.path.basename(file_path)}: {exc}")
 
@@ -1241,7 +1347,7 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
     short_model = _clean_asset_name(model_name)
 
     return {
-        "meta_version": 3,
+        "meta_version": 4,
         "width": width,
         "height": height,
         "resolution": f"{width}x{height}" if (width and height) else "Unknown",

@@ -256,6 +256,14 @@ const MODE_CARDS = [
     desc: "Immersive borderless visual wall built for big monitors, mood-boarding, and effortless browsing.",
   },
   {
+    id: "music",
+    badge: "Music",
+    accent: "#fb7185",
+    title: "Music Vault & Studio Player",
+    keywords: ["5-Band DSP", "VisualFX Live", "Track Studio & Queue"],
+    desc: "Dedicated audio library with real-time waveforms, Big Player Studio DSP, audio-reactive VisualFX, playlists, and persistent mini-player.",
+  },
+  {
     id: "toolkit",
     badge: "Toolkit",
     accent: "#34d399",
@@ -577,7 +585,7 @@ export default function WelcomeModal({
                   <span className="hm-step-badge">Step 2</span>
                   <div>
                     <strong>Explore the Display Modes</strong>
-                    <span>Switch live between Classic, Conveyor, Table Pile, Slideshow, and Wall.</span>
+                    <span>Switch live between Classic, Conveyor, Table Pile, Slideshow, Wall, and Music.</span>
                   </div>
                 </div>
                 <div className="hm-welcome-step-pill" onClick={onStartTour} role="button" tabIndex={0}>

@@ -559,21 +559,26 @@ def _sylt_frame_to_lrc(frame: Any) -> str:
     return "\n".join(lines).strip()
 
 
-def _read_sidecar_lrc_text(audio_file_path: str) -> str:
-    """Read sibling <stem>.lrc sidecar lyrics if present (capped at 512 KB)."""
+def _find_sidecar_lrc_path(audio_file_path: str) -> str:
+    """Locate existing sibling <stem>.lrc sidecar case-insensitively, or return empty string."""
     stem_path, _ = os.path.splitext(audio_file_path)
     direct = f"{stem_path}.lrc"
-    cand_path = direct if os.path.isfile(direct) and not os.path.islink(direct) else None
-    if cand_path is None:
-        parent = os.path.dirname(audio_file_path)
-        target_name = (os.path.basename(stem_path) + ".lrc").lower()
-        try:
-            for e in os.scandir(parent):
-                if e.is_file() and not os.path.islink(e.path) and e.name.lower() == target_name:
-                    cand_path = e.path
-                    break
-        except Exception:
-            return ""
+    if os.path.isfile(direct) and not os.path.islink(direct):
+        return direct
+    parent = os.path.dirname(audio_file_path)
+    target_name = (os.path.basename(stem_path) + ".lrc").lower()
+    try:
+        for e in os.scandir(parent):
+            if e.is_file() and not e.is_link(e.path) and e.name.lower() == target_name:
+                return e.path
+    except Exception:
+        pass
+    return ""
+
+
+def _read_sidecar_lrc_text(audio_file_path: str) -> str:
+    """Read sibling <stem>.lrc sidecar lyrics if present (capped at 512 KB)."""
+    cand_path = _find_sidecar_lrc_path(audio_file_path)
     if not cand_path:
         return ""
     try:
@@ -1138,7 +1143,8 @@ def read_audio_track_detail(file_path: str, cover_out_path: str) -> Dict[str, An
         override_val=fields["audio_origin_override"],
     )
 
-    synced_lyrics = _read_sidecar_lrc_text(file_path) or fields.get("synced_lyrics") or ""
+    sidecar_lrc = _read_sidecar_lrc_text(file_path)
+    synced_lyrics = sidecar_lrc or fields.get("synced_lyrics") or ""
 
     return {
         "filename": filename,
@@ -1176,6 +1182,7 @@ def read_audio_track_detail(file_path: str, cover_out_path: str) -> Dict[str, An
         "ai_model": (comfy_recipe.get("model") if comfy_recipe and comfy_recipe.get("model") else fields["ai_model"]),
         "lyrics": fields["lyrics"],
         "synced_lyrics": synced_lyrics,
+        "has_lrc_sidecar": bool(sidecar_lrc),
         "comment": fields["comment"],
         "source_url": fields["source_url"],
         "audio_origin": audio_origin,
@@ -2322,3 +2329,291 @@ class AudioIndexer:
         except Exception:
             pass
         self.executor.shutdown(wait=False)
+
+
+def _fmt_enhanced_lrc_ts(sec: float) -> str:
+    ms_total = max(0, int(round(float(sec) * 1000)))
+    m, rem = divmod(ms_total, 60000)
+    s, ms = divmod(rem, 1000)
+    cs = ms // 10
+    return f"{m:02d}:{s:02d}.{cs:02d}"
+
+
+def convert_suno_alignment_to_lrc(words_list: List[Dict[str, Any]], title: str = "", artist: str = "") -> Tuple[str, int, int]:
+    """Convert Suno aligned word spans into clean Enhanced LRC text with <mm:ss.xx> tags.
+    Handles both trailing-space (v2 API) and leading-space syllable tokens while stripping [bracket] stage cues.
+    """
+    if not isinstance(words_list, list) or not words_list:
+        raise ValueError("No aligned word entries found")
+
+    lines: List[List[Dict[str, Any]]] = [[]]
+    in_bracket = False
+    prev_ended_space = True
+
+    def _strip_brackets_preserve_newlines(text: str) -> str:
+        nonlocal in_bracket
+        out_chars: List[str] = []
+        for ch in text:
+            if ch == "[":
+                in_bracket = True
+                continue
+            if ch == "]":
+                in_bracket = False
+                continue
+            if in_bracket:
+                if ch == "\n":
+                    out_chars.append("\n")
+                continue
+            out_chars.append(ch)
+        return "".join(out_chars)
+
+    for w in words_list:
+        if not isinstance(w, dict):
+            continue
+        raw = str(w.get("word") or "")
+        if not raw:
+            continue
+        try:
+            s_ts = float(w.get("start_s", 0.0))
+            e_ts = float(w.get("end_s", s_ts))
+        except (TypeError, ValueError):
+            continue
+        if e_ts < s_ts:
+            e_ts = s_ts
+
+        cleaned = _strip_brackets_preserve_newlines(raw)
+        if not cleaned:
+            continue
+
+        parts = cleaned.split("\n")
+        non_empty_indices = [i for i, p in enumerate(parts) if p.strip()]
+        word_part_idx = non_empty_indices[-1] if non_empty_indices else 0
+
+        for pi, part in enumerate(parts):
+            if pi > 0:
+                if lines[-1]:
+                    lines.append([])
+                prev_ended_space = True
+            if not part:
+                continue
+            lead_space = part[0].isspace()
+            trail_space = part[-1].isspace()
+            sub = part.strip()
+            if not sub:
+                prev_ended_space = True
+                continue
+
+            is_pre_break_punct = pi < word_part_idx
+            if re.fullmatch(r"[.,!?;:—\-’\'\"]+", sub) and lines[-1]:
+                lines[-1][-1]["text"] += sub
+                if not is_pre_break_punct:
+                    lines[-1][-1]["end"] = max(lines[-1][-1]["end"], e_ts)
+                prev_ended_space = trail_space
+                continue
+
+            m_pref = re.match(r"^([.,!?;:—]+)\s+(.+)$", sub)
+            if m_pref and lines[-1]:
+                lines[-1][-1]["text"] += m_pref.group(1)
+                sub = m_pref.group(2)
+                lead_space = True
+
+            if "—" in sub and not sub.endswith("—"):
+                seg_a, seg_b = sub.split("—", 1)
+                if seg_a and seg_b:
+                    mid_ts = s_ts + (e_ts - s_ts) * (len(seg_a) / max(1, len(seg_a) + len(seg_b)))
+                    lines[-1].append({"text": f"{seg_a}—", "start": s_ts, "end": mid_ts})
+                    lines[-1].append({"text": seg_b, "start": mid_ts, "end": e_ts})
+                    prev_ended_space = trail_space
+                    continue
+
+            starts_new_word = lead_space or prev_ended_space or not lines[-1]
+            if not starts_new_word and lines[-1]:
+                clean_sub = re.sub(r"^-([a-zA-Z]+)$", r"\1", sub)
+                lines[-1][-1]["text"] += clean_sub
+                if not is_pre_break_punct:
+                    lines[-1][-1]["end"] = max(lines[-1][-1]["end"], e_ts)
+            else:
+                sub_parts = sub.split()
+                if len(sub_parts) > 1:
+                    dur = max(0.05, e_ts - s_ts)
+                    step = dur / len(sub_parts)
+                    for si, sp in enumerate(sub_parts):
+                        if sp:
+                            clean_sp = sp.replace("-en", "en") if "-en" in sp and sp != "-en" else sp
+                            lines[-1].append(
+                                {
+                                    "text": clean_sp,
+                                    "start": s_ts + si * step,
+                                    "end": s_ts + (si + 1) * step,
+                                }
+                            )
+                else:
+                    lines[-1].append({"text": sub, "start": s_ts, "end": e_ts})
+
+            prev_ended_space = trail_space
+
+    header: List[str] = []
+    if title:
+        header.append(f"[ti:{str(title).strip()}]")
+    if artist:
+        header.append(f"[ar:{str(artist).strip()}]")
+    header.append("[re:HammelArt Atelier · Suno Alignment]")
+    header.append("")
+
+    body_lines: List[str] = []
+    word_count = 0
+    for ln in lines:
+        if not ln:
+            continue
+        word_count += len(ln)
+        line_start = _fmt_enhanced_lrc_ts(ln[0]["start"])
+        chunks = " ".join(
+            f"<{_fmt_enhanced_lrc_ts(tok['start'])}>{tok['text']}<{_fmt_enhanced_lrc_ts(tok['end'])}>"
+            for tok in ln
+        )
+        body_lines.append(f"[{line_start}]{chunks}")
+
+    if not body_lines:
+        raise ValueError("Alignment produced no lyric lines")
+
+    return "\n".join(header + body_lines) + "\n", len(body_lines), word_count
+
+
+def normalize_lrc_or_suno_json(raw_text: str, title: str = "", artist: str = "") -> Tuple[str, int, int]:
+    """Validate an LRC string or convert pasted Suno alignment JSON to Enhanced LRC."""
+    src = str(raw_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not src:
+        raise ValueError("Empty LRC / alignment input")
+    if len(src.encode("utf-8")) > 512 * 1024:
+        raise ValueError("LRC input exceeds 512 KB limit")
+
+    if src.startswith("{") or src.startswith("["):
+        # Distinguish JSON array vs [mm:ss.xx] LRC line
+        looks_like_lrc_ts = bool(re.match(r"^\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]", src)) or bool(
+            re.match(r"^\[(ti|ar|al|au|by|re|ve|length|id|la|offset):", src, re.I)
+        )
+        if not looks_like_lrc_ts:
+            try:
+                parsed = json.loads(src)
+                if isinstance(parsed, dict):
+                    words = parsed.get("aligned_words") or parsed.get("words")
+                elif isinstance(parsed, list):
+                    words = parsed
+                else:
+                    words = None
+                if isinstance(words, list) and words:
+                    return convert_suno_alignment_to_lrc(words, title=title, artist=artist)
+            except ValueError as exc:
+                raise exc
+            except Exception:
+                pass
+
+    has_ts = bool(re.search(r"\[\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?\]", src))
+    if not has_ts:
+        raise ValueError("No valid [mm:ss.xx] timestamps or Suno JSON found")
+    line_count = len([ln for ln in src.split("\n") if re.search(r"\[\d{1,3}:\d{1,2}", ln)])
+    return src + "\n", line_count, 0
+
+
+def fetch_suno_aligned_lyrics(
+    url_or_id: str,
+    bearer_token: str,
+    title: str = "",
+    artist: str = "",
+) -> Dict[str, Any]:
+    """Fetch word-level aligned lyrics from Suno studio API using a verified Clerk Bearer JWT."""
+    _, clip_id = normalize_suno_song_url(url_or_id)
+    if not clip_id:
+        return {"ok": False, "error": "Invalid or missing Suno Song UUID"}
+    tok = str(bearer_token or "").strip()
+    if not tok:
+        return {"ok": False, "needs_auth": True, "error": "Missing Suno session token"}
+
+    api_url = f"https://studio-api.prod.suno.com/api/gen/{clip_id}/aligned_lyrics/v2/"
+    headers = {
+        "Authorization": f"Bearer {tok}",
+        "Accept": "application/json",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+    }
+    try:
+        _, raw_bytes = _safe_suno_urlopen(
+            api_url,
+            headers=headers,
+            timeout=12.0,
+            max_bytes=2 * 1024 * 1024,
+            allow_subdomains=True,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return {"ok": False, "needs_auth": True, "error": "Suno session expired — please reconnect"}
+        if exc.code == 404:
+            return {"ok": False, "error": "No word-level alignment available for this clip"}
+        return {"ok": False, "error": f"Suno API returned HTTP {exc.code}"}
+    except Exception as exc:
+        return {"ok": False, "error": f"Failed to reach Suno alignment API: {exc}"}
+
+    try:
+        payload = json.loads(raw_bytes.decode("utf-8", errors="replace"))
+    except Exception:
+        return {"ok": False, "error": "Invalid JSON returned by Suno alignment API"}
+
+    if isinstance(payload, dict):
+        status_val = str(payload.get("status") or "").lower()
+        if status_val == "processing":
+            return {"ok": False, "error": "Suno is still processing alignment for this clip — try again in a moment"}
+        if status_val == "unavailable":
+            return {"ok": False, "error": "Suno marked alignment unavailable for this clip (e.g. instrumental)"}
+        words = payload.get("aligned_words") or payload.get("words") or []
+    elif isinstance(payload, list):
+        words = payload
+    else:
+        words = []
+
+    if not words:
+        return {"ok": False, "error": "Suno returned no aligned words (track may be instrumental or unaligned)"}
+
+    try:
+        lrc_text, line_count, word_count = convert_suno_alignment_to_lrc(
+            words, title=title, artist=artist
+        )
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}
+
+    return {
+        "ok": True,
+        "clip_id": clip_id,
+        "lrc_text": lrc_text,
+        "line_count": line_count,
+        "word_count": word_count,
+    }
+
+
+def write_sidecar_lrc_for_track(audio_file_path: str, lrc_text: str) -> Dict[str, Any]:
+    """Atomically write companion <stem>.lrc next to audio_file_path."""
+    lock = _get_audio_file_lock(audio_file_path)
+    with lock:
+        existing = _find_sidecar_lrc_path(audio_file_path)
+        target = existing or (os.path.splitext(audio_file_path)[0] + ".lrc")
+        tmp = f"{target}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(lrc_text)
+            os.replace(tmp, target)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+    return {"ok": True, "lrc_filename": os.path.basename(target)}
+
+
+def delete_sidecar_lrc_for_track(audio_file_path: str) -> Dict[str, Any]:
+    """Remove sibling <stem>.lrc sidecar if present."""
+    lock = _get_audio_file_lock(audio_file_path)
+    with lock:
+        existing = _find_sidecar_lrc_path(audio_file_path)
+        if not existing:
+            return {"ok": True, "deleted": False}
+        os.remove(existing)
+    return {"ok": True, "deleted": True, "lrc_filename": os.path.basename(existing)}

@@ -1235,6 +1235,14 @@ export const audioController = {
     }, 1000);
   },
 
+  getLiveCurrentTime() {
+    const el = activeDeck();
+    if (el && Number.isFinite(el.currentTime) && el.currentTime >= 0) {
+      return el.currentTime;
+    }
+    return Math.max(0, Number(playerState.currentTime) || 0);
+  },
+
   getAnalyser() {
     return analyserNode;
   },

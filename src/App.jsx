@@ -430,15 +430,6 @@ export default function App() {
   const [wmBatchStatus, setWmBatchStatus] = useState(null);
   const [bigPlayerOpen, setBigPlayerOpen] = useState(false);
 
-  const activeVfxStageMode =
-    appMode === "slideshow" && singleCfgs?.slideshow?.styleId === "table_pile"
-      ? "pile"
-      : appMode || "classic";
-
-  useEffect(() => {
-    rhythmBrain.setActiveStageMode(activeVfxStageMode);
-  }, [activeVfxStageMode]);
-
   useEffect(() => {
     rhythmBrain.setGallerySuspended(
       Boolean(bigPlayerOpen || watermarkTarget || trackStudioState || inspectPayload)
@@ -700,6 +691,16 @@ export default function App() {
       return "newest";
     }
   });
+  const activeSortBy =
+    appMode === "classic"
+      ? singleCfgs.classic?.sortBy || sortBy
+      : appMode === "conveyor"
+      ? singleCfgs.conveyor?.sortBy || sortBy
+      : appMode === "slideshow"
+      ? singleCfgs.slideshow?.sortBy || sortBy
+      : appMode === "music"
+      ? singleCfgs.music?.sortBy || "newest"
+      : sortBy;
   const [shuffleSeed, setShuffleSeed] = useState(0);
 
   // Wall Mode Multi-Zone BSP Tree
@@ -1139,6 +1140,15 @@ export default function App() {
     }
   });
   const [screensaverActive, setScreensaverActive] = useState(false);
+  const effectiveVfxMode = screensaverActive ? "slideshow" : appMode;
+  const activeVfxStageMode =
+    effectiveVfxMode === "slideshow" && singleCfgs?.slideshow?.styleId === "table_pile"
+      ? "pile"
+      : effectiveVfxMode || "classic";
+
+  useEffect(() => {
+    rhythmBrain.setActiveStageMode(activeVfxStageMode);
+  }, [activeVfxStageMode]);
   const lastTabInputAtRef = useRef(Date.now());
   const [folderCombos, setFolderCombos] = useState(() => {
     try {
@@ -2647,7 +2657,7 @@ export default function App() {
 
   const singleFilteredItems = useMemo(
     () =>
-      filterAndSortItems(rawItems, folderFilter, search, sortBy, shuffleSeed, folderCombos, {
+      filterAndSortItems(rawItems, folderFilter, search, activeSortBy, shuffleSeed, folderCombos, {
         favSet,
         pinSet,
         purgatorySet,
@@ -2660,7 +2670,7 @@ export default function App() {
       rawItems,
       folderFilter,
       search,
-      sortBy,
+      activeSortBy,
       shuffleSeed,
       folderCombos,
       favSet,
@@ -5500,7 +5510,7 @@ export default function App() {
         musicCfg: activeMusicCfg,
         audioPlaying: Boolean(audioPlayer.isPlaying),
         hasCurrentTrack: Boolean(audioPlayer.currentTrack),
-        sortBy,
+        sortBy: activeSortBy,
         searchFavOnly,
         curation,
         onToggleCustomize: () => (drawerOpen ? handleSaveChanges() : openDrawer()),
@@ -5548,7 +5558,21 @@ export default function App() {
             music: normalizeMusicCfg({ ...prev.music, cardStyle: styleId }),
           }));
         },
-        onChangeSort: setSortBy,
+        onChangeSort: (v) => {
+          if (appMode === "classic" || appMode === "conveyor" || appMode === "slideshow" || appMode === "music") {
+            setSingleCfgs((prev) => ({
+              ...prev,
+              [appMode]:
+                appMode === "slideshow"
+                  ? normalizeSlideshowCfg({ ...prev.slideshow, sortBy: v })
+                  : appMode === "music"
+                  ? normalizeMusicCfg({ ...prev.music, sortBy: v })
+                  : { ...prev[appMode], sortBy: v },
+            }));
+          } else {
+            setSortBy(v);
+          }
+        },
         onReshuffle: () => setShuffleSeed((s) => s + 1),
         onToggleSearchFav: () => setSearchFavOnly((v) => !v),
         onOpenFolderTree: () => handleOpenTreeModal(null),
@@ -5573,7 +5597,7 @@ export default function App() {
     purgatorySet,
     activeStageEngineCfg,
     singleCfgs.music,
-    sortBy,
+    activeSortBy,
     searchFavOnly,
     drawerOpen,
     tablePileQueue.length,
@@ -5674,7 +5698,7 @@ export default function App() {
   };
   const safeInspectSingle = drawerOpen ? undefined : handleInspectSingle;
 
-  const classicResetKey = `${typeof folderFilter === "string" ? folderFilter : JSON.stringify(folderFilter)}|${search}|${sortBy}|${shuffleSeed}|${searchFavOnly}|${searchAllFolders}`;
+  const classicResetKey = `${typeof folderFilter === "string" ? folderFilter : JSON.stringify(folderFilter)}|${search}|${activeSortBy}|${shuffleSeed}|${searchFavOnly}|${searchAllFolders}`;
 
   const renderMainStage = () => {
     if (coverPicker) {
@@ -5943,7 +5967,7 @@ export default function App() {
           searchFavOnly={searchFavOnly}
           searchAllFolders={searchAllFolders}
           advancedFilter={musicFilterState.advancedFilter}
-          sortBy={sortBy}
+          sortBy={activeSortBy}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
           dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
@@ -6864,7 +6888,7 @@ export default function App() {
           setFolderFilter={handleSelectFolderFilter}
           folderCombos={folderCombos}
           onOpenTreeModal={handleOpenTreeModal}
-          sortBy={sortBy}
+          sortBy={activeSortBy}
           setSortBy={setSortBy}
           onReshuffle={() => setShuffleSeed((s) => s + 1)}
           stageMode={stageMode}

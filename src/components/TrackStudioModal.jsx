@@ -13,6 +13,7 @@ import {
   FolderOpen,
   Link2,
   Lock,
+  Mic2,
   Pause,
   Pencil,
   Pin,
@@ -21,9 +22,12 @@ import {
   Repeat1,
   RotateCcw,
   Save,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
+  Trash2,
   Unlock,
+  Upload,
   Workflow,
   X,
 } from "lucide-react";
@@ -32,6 +36,7 @@ import { FavMark } from "../utils/curation";
 import { audioController, formatAudioTime, getAudioCoverUrl, useAudioPlayer } from "../utils/audioPlayer";
 import { openWorkflowInComfyRequest, saveWorkflowToComfyDialogRequest } from "../utils/comfyBridge";
 import { itemKey } from "../utils/lightboxFlight";
+import { parseLrcLyrics } from "../utils/lyricsSync";
 import { resolveSunoBrowserUrl } from "../utils/radialBuilders";
 
 const ADV_LOCK_KEY = "hm_track_studio_advanced_v1";
@@ -141,6 +146,14 @@ export function TrackStudioModal({
   const [sunoMode, setSunoMode] = useState("overwrite"); // "fill" | "lyrics_style" | "overwrite"
   const [sunoBusy, setSunoBusy] = useState(false);
   const [sunoForceOpen, setSunoForceOpen] = useState(false);
+
+  // Advanced-only Suno Word-Sync (.lrc) state & WebView2 auth status
+  const [sunoAuth, setSunoAuth] = useState({ desktop: false, connected: false, checked: false });
+  const [lrcBusy, setLrcBusy] = useState(false);
+  const [lrcConsentOpen, setLrcConsentOpen] = useState(false);
+  const [lrcAuthBusy, setLrcAuthBusy] = useState(false);
+  const [sunoDisconnecting, setSunoDisconnecting] = useState(false);
+  const lrcFileInputRef = useRef(null);
 
   // Inline filename rename state
   const [renaming, setRenaming] = useState(false);
@@ -580,6 +593,189 @@ export function TrackStudioModal({
     [track, sunoBusy, editableSupported, draft.source_url, detail?.source_url, sunoMode, curation, onClearStagedCover]
   );
 
+  useEffect(() => {
+    if (!isOpen || !advancedMode) return undefined;
+    let alive = true;
+    fetch("/api/audio/suno-auth/status", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        if (!alive || !d) return;
+        setSunoAuth({
+          desktop: Boolean(d.desktop),
+          connected: Boolean(d.connected),
+          checked: true,
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [isOpen, advancedMode]);
+
+  const parsedSyncedLrc = useMemo(
+    () => parseLrcLyrics(detail?.synced_lyrics || ""),
+    [detail?.synced_lyrics]
+  );
+
+  const runFetchSunoWordSync = useCallback(async () => {
+    if (!track || lrcBusy) return;
+    setLrcBusy(true);
+    try {
+      const res = await fetch("/api/audio/suno-lrc-fetch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root_id: track.root_id || "",
+          subfolder: track.subfolder || "",
+          filename: track.filename || "",
+          url: String(draft.source_url || detail?.source_url || "").trim(),
+        }),
+      });
+      const data = await res.json();
+      if (data?.needs_auth) {
+        setSunoAuth((prev) => ({ ...prev, connected: false }));
+        if (sunoAuth.desktop) {
+          setLrcConsentOpen(true);
+        } else {
+          curation?.showToast?.(data?.error || "Suno sign-in requires the Desktop App");
+        }
+        return;
+      }
+      if (!data?.ok) {
+        curation?.showToast?.(data?.error || "Could not fetch Suno word-sync");
+        return;
+      }
+      if (data.detail) {
+        setDetail(data.detail);
+        onTrackUpdated?.(track, track.id, data.detail);
+      }
+      curation?.showToast?.(
+        `Saved ${data.lrc_filename || ".lrc"} (${data.word_count || 0} synced words)`
+      );
+    } catch {
+      curation?.showToast?.("Failed to fetch Suno word-sync");
+    } finally {
+      setLrcBusy(false);
+    }
+  }, [track, lrcBusy, draft.source_url, detail?.source_url, sunoAuth.desktop, curation, onTrackUpdated]);
+
+  const handleRequestSunoWordSync = useCallback(() => {
+    if (!track || lrcBusy) return;
+    if (!sunoAuth.desktop) {
+      curation?.showToast?.("Suno sign-in requires the Desktop App (or use Import .lrc)");
+      return;
+    }
+    if (!sunoAuth.connected) {
+      setLrcConsentOpen(true);
+      return;
+    }
+    runFetchSunoWordSync();
+  }, [track, lrcBusy, sunoAuth.desktop, sunoAuth.connected, runFetchSunoWordSync, curation]);
+
+  const handleConfirmSunoConnect = useCallback(async () => {
+    if (lrcAuthBusy) return;
+    setLrcAuthBusy(true);
+    try {
+      const res = await fetch("/api/audio/suno-auth/connect", { method: "POST" });
+      const data = await res.json();
+      if (data?.ok && data?.connected) {
+        setSunoAuth((prev) => ({ ...prev, connected: true, checked: true }));
+        setLrcConsentOpen(false);
+        curation?.showToast?.("Connected to suno.com — fetching word-sync…");
+        setLrcAuthBusy(false);
+        runFetchSunoWordSync();
+        return;
+      }
+      if (!data?.cancelled) {
+        curation?.showToast?.(data?.error || "Suno sign-in did not complete");
+      }
+    } catch {
+      curation?.showToast?.("Failed to open Suno sign-in window");
+    } finally {
+      setLrcAuthBusy(false);
+    }
+  }, [lrcAuthBusy, curation, runFetchSunoWordSync]);
+
+  const handleDisconnectSuno = useCallback(async () => {
+    if (sunoDisconnecting || lrcAuthBusy) return;
+    setSunoDisconnecting(true);
+    try {
+      const res = await fetch("/api/audio/suno-auth/disconnect", { method: "POST" });
+      const data = await res.json();
+      setSunoAuth((prev) => ({ ...prev, connected: false }));
+      if (data?.ok) {
+        curation?.showToast?.("Disconnected from Suno");
+      } else {
+        curation?.showToast?.(data?.error || "Disconnect finished");
+      }
+    } catch {
+      curation?.showToast?.("Failed to disconnect Suno session");
+    } finally {
+      setSunoDisconnecting(false);
+    }
+  }, [sunoDisconnecting, lrcAuthBusy, curation]);
+
+  const handleImportLrcFile = useCallback(
+    async (file) => {
+      if (!file || !track || lrcBusy) return;
+      setLrcBusy(true);
+      try {
+        const text = await file.text();
+        const res = await fetch("/api/audio/lrc/import", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            root_id: track.root_id || "",
+            subfolder: track.subfolder || "",
+            filename: track.filename || "",
+            lrc_text: text,
+          }),
+        });
+        const data = await res.json();
+        if (!data?.ok) {
+          curation?.showToast?.(data?.error || "Invalid .lrc or alignment file");
+          return;
+        }
+        if (data.detail) {
+          setDetail(data.detail);
+          onTrackUpdated?.(track, track.id, data.detail);
+        }
+        curation?.showToast?.(`Imported ${data.lrc_filename || ".lrc"}`);
+      } catch {
+        curation?.showToast?.("Failed to import .lrc file");
+      } finally {
+        setLrcBusy(false);
+      }
+    },
+    [track, lrcBusy, curation, onTrackUpdated]
+  );
+
+  const handleDeleteSidecarLrc = useCallback(async () => {
+    if (!track || lrcBusy) return;
+    setLrcBusy(true);
+    try {
+      const res = await fetch("/api/audio/lrc/delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root_id: track.root_id || "",
+          subfolder: track.subfolder || "",
+          filename: track.filename || "",
+        }),
+      });
+      const data = await res.json();
+      if (data?.ok && data.detail) {
+        setDetail(data.detail);
+        onTrackUpdated?.(track, track.id, data.detail);
+        curation?.showToast?.("Removed companion .lrc file");
+      }
+    } catch {
+      curation?.showToast?.("Failed to remove .lrc file");
+    } finally {
+      setLrcBusy(false);
+    }
+  }, [track, lrcBusy, curation, onTrackUpdated]);
+
   // Modal keyboard handler (Esc, Ctrl+S, Prev/Next outside inputs)
   useEffect(() => {
     if (!isOpen || hidden) return;
@@ -587,7 +783,9 @@ export function TrackStudioModal({
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        if (stagedCover?.trackId === track?.id) {
+        if (lrcConsentOpen) {
+          setLrcConsentOpen(false);
+        } else if (stagedCover?.trackId === track?.id) {
           onClearStagedCover?.();
         } else if (renaming) {
           setRenaming(false);
@@ -756,6 +954,125 @@ export function TrackStudioModal({
           >
             <Download size={12} />
             <span>{sunoBusy ? "Fetching…" : "Fetch & Apply"}</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
+  const renderSunoLrcDock = () => {
+    if (!advancedMode || resolvedOrigin === "comfyui") return null;
+    const hasSidecar = Boolean(detail?.has_lrc_sidecar);
+    const hasWordTiming = Boolean(parsedSyncedLrc?.hasWordTiming);
+    const hasLineTiming = Boolean(parsedSyncedLrc?.synced);
+    const sunoUrlReady = Boolean(
+      String(draft.source_url || detail?.source_url || "").trim()
+    );
+    const lineCount = parsedSyncedLrc?.lines?.length || 0;
+
+    return (
+      <div className="hm-ts-suno-dock hm-ts-lrc-dock">
+        <input
+          ref={lrcFileInputRef}
+          type="file"
+          accept=".lrc,.txt,.json"
+          style={{ display: "none" }}
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            e.target.value = "";
+            if (f) handleImportLrcFile(f);
+          }}
+        />
+        <div className="hm-ts-suno-row-top">
+          <span className="hm-ts-suno-badge">
+            <Mic2 size={11} /> Suno Word-Sync (.lrc)
+          </span>
+          <span
+            className={`hm-ts-lrc-pill ${
+              hasWordTiming ? "is-word" : hasLineTiming ? "is-line" : ""
+            }`}
+          >
+            {hasWordTiming
+              ? `Word-Synced · ${lineCount} lines`
+              : hasLineTiming
+              ? `Line-Synced · ${lineCount} lines`
+              : "No .lrc yet"}
+          </span>
+          {sunoAuth.desktop && (
+            <button
+              type="button"
+              className={`hm-ts-lrc-auth-pill ${
+                sunoDisconnecting ? "is-busy" : sunoAuth.connected ? "is-connected" : ""
+              }`}
+              disabled={sunoDisconnecting || lrcAuthBusy}
+              onClick={() =>
+                sunoAuth.connected ? handleDisconnectSuno() : setLrcConsentOpen(true)
+              }
+              title={
+                sunoDisconnecting
+                  ? "Signing out of Suno…"
+                  : sunoAuth.connected
+                  ? "Signed in to suno.com (click to disconnect)"
+                  : "Sign in via official suno.com mini-browser"
+              }
+            >
+              <ShieldCheck size={10} />
+              <span>
+                {sunoDisconnecting
+                  ? "Disconnecting…"
+                  : sunoAuth.connected
+                  ? "Suno Ready · ×"
+                  : "Connect Suno"}
+              </span>
+            </button>
+          )}
+        </div>
+        <div className="hm-ts-suno-row-bot">
+          <div className="hm-ts-lrc-actions-left">
+            <button
+              type="button"
+              className="hm-ts-suno-open-btn"
+              disabled={lrcBusy}
+              onClick={() => lrcFileInputRef.current?.click()}
+              title="Import a companion .lrc or Suno alignment .json file from disk"
+            >
+              <Upload size={11} />
+              <span>Import .lrc</span>
+            </button>
+            {hasSidecar && (
+              <button
+                type="button"
+                className="hm-ts-suno-open-btn is-danger"
+                disabled={lrcBusy}
+                onClick={handleDeleteSidecarLrc}
+                title="Remove companion .lrc file"
+              >
+                <Trash2 size={11} />
+                <span>Clear</span>
+              </button>
+            )}
+          </div>
+          <button
+            type="button"
+            className="hm-ts-suno-fetch-btn"
+            disabled={lrcBusy || !sunoUrlReady}
+            onClick={handleRequestSunoWordSync}
+            title={
+              !sunoUrlReady
+                ? "Paste or detect a Suno link above first"
+                : sunoAuth.desktop
+                ? "Fetch exact word-by-word timestamps from Suno & save .lrc next to file"
+                : "Available in Desktop App (or use Import .lrc)"
+            }
+          >
+            <Download size={12} />
+            <span>
+              {lrcBusy
+                ? "Syncing…"
+                : hasWordTiming
+                ? "Refresh Word-Sync"
+                : "Fetch Word-Sync"}
+            </span>
           </button>
         </div>
       </div>
@@ -1108,6 +1425,7 @@ export function TrackStudioModal({
 
               {!advancedMode && renderLyricsBlock(false)}
               {renderSunoDock()}
+              {renderSunoLrcDock()}
             </div>
           </section>
 
@@ -1603,6 +1921,54 @@ export function TrackStudioModal({
             </button>
           </div>
         </footer>
+
+        {lrcConsentOpen && (
+          <div
+            className="hm-ts-consent-backdrop"
+            onClick={() => !lrcAuthBusy && setLrcConsentOpen(false)}
+          >
+            <div
+              className="hm-ts-consent-card"
+              role="dialog"
+              aria-modal="true"
+              aria-label="Connect Suno for Word-Sync Lyrics"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="hm-ts-consent-head">
+                <ShieldCheck size={18} />
+                <span>Connect official suno.com</span>
+              </div>
+              <p className="hm-ts-consent-body">
+                To fetch word-by-word lyrics directly from Suno, HammelArt Atelier opens the official{" "}
+                <strong>https://suno.com</strong> sign-in page inside a secure Edge mini-browser.
+              </p>
+              <ul className="hm-ts-consent-list">
+                <li>You sign in directly on suno.com — Atelier never sees or stores your password.</li>
+                <li>Only reads word-level lyric timings for your track into a local <code>.lrc</code> file.</li>
+                <li>Click <strong>Suno Ready · ×</strong> anytime to disconnect immediately.</li>
+              </ul>
+              <div className="hm-ts-consent-actions">
+                <button
+                  type="button"
+                  className="hm-ts-btn-ghost"
+                  disabled={lrcAuthBusy}
+                  onClick={() => setLrcConsentOpen(false)}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="hm-ts-btn-primary"
+                  disabled={lrcAuthBusy}
+                  onClick={handleConfirmSunoConnect}
+                >
+                  <ExternalLink size={13} />
+                  <span>{lrcAuthBusy ? "Waiting for Sign-In…" : "Open suno.com Sign-In"}</span>
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );

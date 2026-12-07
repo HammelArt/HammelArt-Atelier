@@ -5,6 +5,7 @@ import { countActiveAdvancedFilters, matchesAdvancedFilter } from "./advancedFil
 
 export const DEFAULT_CONVEYOR = {
   flowMode: "snake", // snake | parallel
+  sortBy: "newest",
   axis: "horizontal",
   turnStyle: "split",
   lanes: 3,
@@ -26,6 +27,7 @@ export const DEFAULT_CONVEYOR = {
 
 export const DEFAULT_CLASSIC = {
   layoutStyle: "masonry", // grid | masonry
+  sortBy: "newest",
   cols: 7,
   sizeFill: 100,
   tileShape: "natural",
@@ -47,6 +49,7 @@ export const DEFAULT_CLASSIC = {
 
 export const DEFAULT_SLIDESHOW = {
   styleId: "table_pile",
+  sortBy: "newest",
   holdSec: 5,
   shuffle: true,
   ambientHalo: true,
@@ -78,6 +81,7 @@ export function normalizeSlideshowCfg(raw = {}) {
 
 export const DEFAULT_MUSIC = {
   cardStyle: "record_2_3", // "record_2_3" | "sleeve_1_1" | "pure_cover" | "detail_list"
+  sortBy: "newest",
   showCoverArt: true,
   vinylPeek: true,
   showPlayBtn: true,

@@ -1831,8 +1831,8 @@ export default function CustomizeDrawer({
 
                       <DrawerSelect
                         label="Sort Order"
-                        value={sortBy}
-                        onChange={(v) => setSortBy(v)}
+                        value={activeCfg.sortBy || "newest"}
+                        onChange={(v) => patchMusic?.({ sortBy: v })}
                       >
                         <option value="newest">Newest Added</option>
                         <option value="oldest">Oldest First</option>
@@ -1991,9 +1991,9 @@ export default function CustomizeDrawer({
                             ? "Active when Shuffle Order is turned off"
                             : undefined
                         }
-                        value={sortBy}
+                        value={activeCfg.sortBy || sortBy}
                         onChange={(v) => {
-                          setSortBy(v);
+                          patchActiveEngine?.({ sortBy: v });
                           if (v === "shuffle") onReshuffle();
                         }}
                       >
@@ -2005,7 +2005,7 @@ export default function CustomizeDrawer({
                         <option value="shuffle">Shuffle</option>
                       </DrawerSelect>
                     </div>
-                    {sortBy === "shuffle" && (
+                    {(activeCfg.sortBy || sortBy) === "shuffle" && (
                       <button
                         type="button"
                         className="hm-btn"

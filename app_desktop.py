@@ -761,6 +761,7 @@ class _ServerThread(threading.Thread):
         on_restart=None,
         on_viewport_resize=None,
         on_ui_zoom=None,
+        on_suno_auth=None,
     ) -> None:
         super().__init__(daemon=True)
         self.media_dir = media_dir
@@ -770,6 +771,7 @@ class _ServerThread(threading.Thread):
         self.on_restart = on_restart
         self.on_viewport_resize = on_viewport_resize
         self.on_ui_zoom = on_ui_zoom
+        self.on_suno_auth = on_suno_auth
         self.ready = threading.Event()
         self.error: BaseException | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
@@ -793,6 +795,7 @@ class _ServerThread(threading.Thread):
             on_restart=self.on_restart,
             on_viewport_resize=self.on_viewport_resize,
             on_ui_zoom=self.on_ui_zoom,
+            on_suno_auth=self.on_suno_auth,
         )
         runner = web.AppRunner(app, access_log=None)
         await runner.setup()
@@ -811,11 +814,397 @@ class _ServerThread(threading.Thread):
                 pass
 
 
+def _suno_session_path() -> str:
+    return os.path.join(USERDATA_DIR, "suno_session.json")
+
+
+def _suno_profile_dir() -> str:
+    return os.path.join(USERDATA_DIR, "suno_webview_profile")
+
+
+def _read_suno_connected_flag() -> bool:
+    try:
+        with open(_suno_session_path(), "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return bool(isinstance(data, dict) and data.get("connected"))
+    except Exception:
+        return False
+
+
+def _write_suno_connected_flag(val: bool) -> None:
+    path = _suno_session_path()
+    tmp = f"{path}.{os.getpid()}.tmp"
+    try:
+        os.makedirs(USERDATA_DIR, exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"connected": bool(val), "updated_at": time.time()}, f, indent=2)
+        os.replace(tmp, path)
+    except Exception:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except Exception:
+                pass
+
+
+def _is_suno_app_url(url: str) -> bool:
+    u = str(url or "").strip().lower()
+    return u.startswith("https://suno.com") or u.startswith("https://www.suno.com")
+
+
+def _jwt_is_fresh(tok: str, min_ttl_sec: float = 8.0) -> bool:
+    """Verify 3-segment JWT string is unexpired via base64 payload exp claim."""
+    if not isinstance(tok, str) or tok.count(".") != 2 or len(tok) < 40:
+        return False
+    try:
+        import base64
+
+        b64 = tok.split(".")[1]
+        b64 += "=" * ((4 - len(b64) % 4) % 4)
+        payload = json.loads(base64.urlsafe_b64decode(b64).decode("utf-8", errors="replace"))
+        exp = payload.get("exp")
+        if isinstance(exp, (int, float)):
+            return float(exp) > time.time() + min_ttl_sec
+        return True
+    except Exception:
+        return False
+
+
+def _extract_session_cookie_jwt(swin) -> str:
+    """Read fresh __session JWT from WebView2 cookies (handles HttpOnly & SimpleCookie cleanly)."""
+    try:
+        cookies = swin.get_cookies() or []
+    except Exception:
+        cookies = []
+    for item in cookies:
+        try:
+            if hasattr(item, "items"):
+                # SimpleCookie is a dict subclass mapping cookie_name -> Morsel(value=...)
+                for k, v in item.items():
+                    if k == "__session" or str(k).startswith("__session_"):
+                        val = str(getattr(v, "value", "") or (v if isinstance(v, str) else ""))
+                        if _jwt_is_fresh(val):
+                            return val
+                if item.get("name") in ("__session",) or str(item.get("name") or "").startswith("__session_"):
+                    val = str(item.get("value") or "")
+                    if _jwt_is_fresh(val):
+                        return val
+        except Exception:
+            continue
+
+    # Direct document.cookie check on suno.com as fast secondary source
+    try:
+        doc_jwt = swin.evaluate_js(
+            """(() => {
+                const pairs = document.cookie.split(';');
+                for (const p of pairs) {
+                    const eq = p.indexOf('=');
+                    if (eq <= 0) continue;
+                    const k = p.slice(0, eq).trim();
+                    if (k === '__session' || k.startsWith('__session_')) {
+                        const v = decodeURIComponent(p.slice(eq + 1).trim());
+                        if (v && v.split('.').length === 3) return v;
+                    }
+                }
+                return '';
+            })()"""
+        )
+        if _jwt_is_fresh(doc_jwt):
+            return str(doc_jwt)
+    except Exception:
+        pass
+    return ""
+
+
+def _extract_suno_jwt_in_worker(
+    swin,
+    timeout_sec: float = 12.0,
+    wait_for_login: bool = False,
+    closed_ev: threading.Event | None = None,
+) -> tuple[str, str]:
+    """Poll Suno session (via native __session cookie OR Clerk JS) ONLY while URL is on suno.com."""
+    deadline = time.time() + timeout_sec
+    saw_unauthed_at = 0.0
+    while time.time() < deadline:
+        if closed_ev is not None and closed_ev.is_set():
+            return ("cancelled", "Sign-in window closed")
+        try:
+            cur_url = str(swin.get_current_url() or "")
+        except Exception:
+            cur_url = ""
+
+        # Never touch JS/cookies while user is on Google / Discord / Microsoft / Apple OAuth pages
+        if not _is_suno_app_url(cur_url):
+            time.sleep(0.45)
+            continue
+
+        # 1. Native WebView2 cookie check (works even when window.Clerk isn't exposed on window)
+        cookie_jwt = _extract_session_cookie_jwt(swin)
+        if cookie_jwt:
+            return ("ok", cookie_jwt)
+
+        # 2. Fallback: check Clerk frontend API & sign-in state on suno.com
+        try:
+            probe = swin.evaluate_js(
+                """(() => {
+                    if (document.cookie.includes('__client_uat=') && !document.cookie.includes('__client_uat=0')) {
+                        return "LIKELY_IN";
+                    }
+                    const c = window.Clerk;
+                    if (c && c.user && c.session) return "SIGNED_IN";
+                    if (c && c.loaded) return "SIGNED_OUT";
+                    if (location.pathname.includes('sign-in')) return "SIGNED_OUT";
+                    return "LOADING";
+                })()"""
+            )
+        except Exception:
+            probe = "LOADING"
+
+        if probe == "SIGNED_IN":
+            try:
+                swin.evaluate_js(
+                    """(() => {
+                        window.__hmSunoTok = "";
+                        try {
+                            window.Clerk.session.getToken().then(t => {
+                                window.__hmSunoTok = t || "";
+                            }).catch(() => {});
+                        } catch (e) {}
+                        return true;
+                    })()"""
+                )
+            except Exception:
+                pass
+            tok_deadline = min(deadline, time.time() + 3.5)
+            while time.time() < tok_deadline:
+                if closed_ev is not None and closed_ev.is_set():
+                    return ("cancelled", "Sign-in window closed")
+                cookie_jwt = _extract_session_cookie_jwt(swin)
+                if cookie_jwt:
+                    return ("ok", cookie_jwt)
+                try:
+                    tok = swin.evaluate_js("window.__hmSunoTok || ''")
+                except Exception:
+                    tok = ""
+                if _jwt_is_fresh(tok):
+                    return ("ok", tok)
+                time.sleep(0.18)
+        elif probe == "LIKELY_IN":
+            # Suno app UI loaded as signed in; try fetching fresh session JWT via clerk frontend API
+            try:
+                swin.evaluate_js(
+                    """(() => {
+                        if (window.__hmClerkFetch) return true;
+                        window.__hmClerkFetch = true;
+                        window.__hmSunoTok = "";
+                        fetch("https://auth.suno.com/v1/client?_is_native=true", { credentials: "include" })
+                          .then(r => r.json())
+                          .then(d => {
+                              const sess = d && d.response && Array.isArray(d.response.sessions) && d.response.sessions[0];
+                              const jwt = sess && sess.last_active_token && sess.last_active_token.jwt;
+                              if (jwt) window.__hmSunoTok = jwt;
+                          })
+                          .catch(() => {
+                              fetch("https://clerk.suno.com/v1/client?_is_native=true", { credentials: "include" })
+                                .then(r => r.json())
+                                .then(d => {
+                                    const sess = d && d.response && Array.isArray(d.response.sessions) && d.response.sessions[0];
+                                    const jwt = sess && sess.last_active_token && sess.last_active_token.jwt;
+                                    if (jwt) window.__hmSunoTok = jwt;
+                                })
+                                .catch(() => {});
+                          });
+                        return true;
+                    })()"""
+                )
+            except Exception:
+                pass
+            for _ in range(10):
+                cookie_jwt = _extract_session_cookie_jwt(swin)
+                if cookie_jwt:
+                    return ("ok", cookie_jwt)
+                try:
+                    tok = swin.evaluate_js("window.__hmSunoTok || ''")
+                except Exception:
+                    tok = ""
+                if _jwt_is_fresh(tok):
+                    return ("ok", tok)
+                time.sleep(0.2)
+        elif probe == "SIGNED_OUT" and not wait_for_login:
+            if saw_unauthed_at == 0.0:
+                saw_unauthed_at = time.time()
+            elif time.time() - saw_unauthed_at > 2.0:
+                return ("needs_auth", "Not signed in on suno.com")
+
+        time.sleep(0.45)
+    return ("timeout", "Timed out waiting for Suno session")
+
+
+def _run_suno_auth_worker(action: str, out_path: str | None, center_pos: tuple[int, int] | None = None) -> int:
+    """Isolated WebView2 worker process for Suno OAuth & silent JWT refresh."""
+    res: dict = {"ok": False, "error": "Unknown Suno auth worker error"}
+    if sys.platform == "win32":
+        _ensure_win32_prototypes()
+        try:
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            pass
+        try:
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("HammelArt.Atelier.SunoAuth")
+        except Exception:
+            pass
+
+    suno_prof = _suno_profile_dir()
+    os.makedirs(suno_prof, exist_ok=True)
+    is_connect = action == "connect"
+    is_disconnect = action == "disconnect"
+    start_url = "https://suno.com/sign-in" if is_connect else "https://suno.com"
+    win_title = "Connect Suno — suno.com" if is_connect else "Suno Session"
+
+    closed_ev = threading.Event()
+    loaded_ev = threading.Event()
+
+    create_kw: dict = {
+        "width": 540 if is_connect else 440,
+        "height": 760 if is_connect else 560,
+        "resizable": False,
+        "hidden": not is_connect,
+        "focus": is_connect,
+        "background_color": "#0e0e14",
+        "text_select": True,
+    }
+    if is_connect and center_pos is not None:
+        cx, cy = center_pos
+        wx = int(cx - 540 // 2)
+        wy = int(cy - 760 // 2)
+        wx, wy, _, _ = _clamp_window_bounds(wx, wy, 540, 760)
+        if wx is not None and wy is not None:
+            create_kw["x"] = wx
+            create_kw["y"] = wy
+
+    swin = webview.create_window(
+        win_title,
+        start_url,
+        **create_kw,
+    )
+    if swin is None:
+        res = {"ok": False, "error": "Could not create Suno WebView2 window"}
+        if out_path:
+            with open(out_path, "w", encoding="utf-8") as f:
+                json.dump(res, f)
+        return 1
+
+    swin.events.closing += lambda: closed_ev.set()
+    swin.events.loaded += lambda: loaded_ev.set()
+    if is_connect:
+        def _tint_connect_win():
+            def _apply_tint():
+                time.sleep(0.08)
+                _apply_win32_chrome(win_title, apply_icon=True, is_fullscreen=False)
+
+            threading.Thread(target=_apply_tint, daemon=True).start()
+
+        swin.events.shown += _tint_connect_win
+
+    def _worker_logic() -> None:
+        nonlocal res
+        loaded_ev.wait(timeout=7.0)
+        try:
+            if is_disconnect:
+                if _is_suno_app_url(str(swin.get_current_url() or "")):
+                    try:
+                        swin.evaluate_js(
+                            """(() => {
+                                try { localStorage.clear(); } catch {}
+                                try { fetch('https://auth.suno.com/v1/client', { method: 'DELETE', credentials: 'include' }); } catch {}
+                                try { window.Clerk?.signOut?.(); } catch {}
+                            })()"""
+                        )
+                        time.sleep(0.5)
+                    except Exception:
+                        pass
+                try:
+                    swin.clear_cookies()
+                except Exception:
+                    pass
+                _write_suno_connected_flag(False)
+                res = {"ok": True, "connected": False}
+            elif is_connect:
+                st, val = _extract_suno_jwt_in_worker(
+                    swin, timeout_sec=300.0, wait_for_login=True, closed_ev=closed_ev
+                )
+                if st == "ok":
+                    _write_suno_connected_flag(True)
+                    res = {"ok": True, "connected": True, "token": val}
+                else:
+                    res = {"ok": False, "cancelled": st == "cancelled", "error": val}
+            else:
+                st, val = _extract_suno_jwt_in_worker(
+                    swin, timeout_sec=10.0, wait_for_login=False, closed_ev=closed_ev
+                )
+                if st == "ok":
+                    _write_suno_connected_flag(True)
+                    res = {"ok": True, "token": val}
+                elif st == "needs_auth":
+                    _write_suno_connected_flag(False)
+                    res = {"ok": False, "needs_auth": True, "error": val}
+                else:
+                    res = {"ok": False, "error": val}
+        except Exception as exc:
+            res = {"ok": False, "error": str(exc)}
+        finally:
+            if out_path:
+                try:
+                    with open(out_path, "w", encoding="utf-8") as f:
+                        json.dump(res, f)
+                except Exception:
+                    pass
+            if not closed_ev.is_set():
+                try:
+                    swin.destroy()
+                except Exception:
+                    pass
+            threading.Timer(0.4, lambda: os._exit(0 if res.get("ok") else 1)).start()
+
+    try:
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+        webview.settings["ALLOW_DOWNLOADS"] = False
+        webview.start(
+            func=_worker_logic,
+            gui="edgechromium",
+            private_mode=False,
+            storage_path=suno_prof,
+            icon=ICON_PATH if os.path.isfile(ICON_PATH) else None,
+        )
+    except Exception as exc:
+        res = {"ok": False, "error": str(exc)}
+        if out_path:
+            try:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(res, f)
+            except Exception:
+                pass
+    return 0 if res.get("ok") else 1
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="HammelArt Atelier Standalone Desktop")
     parser.add_argument("--dir", default=None, help="Optional initial media root directory")
     parser.add_argument("--port", type=int, default=0, help="Optional fixed localhost port")
+    parser.add_argument("--suno-auth", default="", help="Internal isolated Suno WebView2 worker action")
+    parser.add_argument("--suno-out", default="", help="Output JSON file for isolated Suno worker")
+    parser.add_argument("--suno-pos", default="", help="Optional center x,y for connect window")
     args = parser.parse_args()
+
+    if args.suno_auth:
+        cpos = None
+        if args.suno_pos and "," in args.suno_pos:
+            try:
+                px, py = args.suno_pos.split(",", 1)
+                cpos = (int(px), int(py))
+            except Exception:
+                cpos = None
+        sys.exit(_run_suno_auth_worker(args.suno_auth.strip().lower(), args.suno_out or None, center_pos=cpos))
 
     if sys.platform == "win32":
         _ensure_win32_prototypes()
@@ -1506,6 +1895,140 @@ def main() -> None:
         _run_on_form_ui(wf, form, _apply)
         return result_box
 
+    suno_auth_state: dict = {
+        "lock": threading.Lock(),
+        "token": "",
+        "expires_at": 0.0,
+        "running_connect": False,
+        "running_disconnect": False,
+    }
+
+    def _run_suno_subprocess(action: str, timeout_sec: float, center_pos: tuple[int, int] | None = None) -> dict:
+        out_path = os.path.join(USERDATA_DIR, f".suno_res_{os.getpid()}_{uuid.uuid4().hex[:8]}.json")
+        cmd = [
+            sys.executable,
+            os.path.abspath(__file__),
+            "--suno-auth",
+            action,
+            "--suno-out",
+            out_path,
+        ]
+        if center_pos is not None:
+            cmd.extend(["--suno-pos", f"{int(center_pos[0])},{int(center_pos[1])}"])
+        cflags = 0x08000000 if sys.platform == "win32" else 0
+        try:
+            subprocess.run(
+                cmd,
+                cwd=LAB_ROOT,
+                timeout=timeout_sec,
+                creationflags=cflags,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            if os.path.isfile(out_path):
+                with open(out_path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            return {"ok": False, "error": "Suno sign-in window closed unexpectedly"}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": "Suno sign-in timed out"}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        finally:
+            if os.path.exists(out_path):
+                try:
+                    os.remove(out_path)
+                except Exception:
+                    pass
+
+    def _on_suno_auth(payload: dict) -> dict:
+        if sys.platform != "win32" or win_state.get("win") is None:
+            return {"ok": False, "desktop": False, "error": "Suno Connect requires Desktop App"}
+
+        action = str((payload or {}).get("action") or "status").strip().lower()
+        if action == "status":
+            with suno_auth_state["lock"]:
+                has_fresh = bool(suno_auth_state["token"] and time.time() < suno_auth_state["expires_at"])
+            return {
+                "ok": True,
+                "desktop": True,
+                "connected": _read_suno_connected_flag(),
+                "has_fresh_token": has_fresh,
+            }
+
+        if action == "connect":
+            with suno_auth_state["lock"]:
+                if suno_auth_state["running_connect"]:
+                    return {"ok": False, "desktop": True, "error": "Suno sign-in window is already open"}
+                suno_auth_state["running_connect"] = True
+            center_pos = None
+            try:
+                wf_m, form_m = _get_winforms_form(win_state.get("win"))
+                if wf_m is not None and form_m is not None:
+                    box: list[tuple[int, int]] = []
+
+                    def _read_center() -> None:
+                        b = form_m.Bounds
+                        box.append((int(b.X) + int(b.Width) // 2, int(b.Y) + int(b.Height) // 2))
+
+                    _run_on_form_ui(wf_m, form_m, _read_center)
+                    if box:
+                        center_pos = box[0]
+            except Exception:
+                center_pos = None
+            try:
+                res = _run_suno_subprocess("connect", timeout_sec=315.0, center_pos=center_pos)
+            finally:
+                with suno_auth_state["lock"]:
+                    suno_auth_state["running_connect"] = False
+
+            tok = res.pop("token", "") if isinstance(res, dict) else ""
+            if res.get("ok") and isinstance(tok, str) and len(tok) > 20:
+                with suno_auth_state["lock"]:
+                    suno_auth_state["token"] = tok
+                    suno_auth_state["expires_at"] = time.time() + 45.0
+                _write_suno_connected_flag(True)
+                return {"ok": True, "desktop": True, "connected": True}
+            return {"desktop": True, **res}
+
+        if action == "token":
+            with suno_auth_state["lock"]:
+                if suno_auth_state["token"] and time.time() < suno_auth_state["expires_at"]:
+                    return {"ok": True, "desktop": True, "token": suno_auth_state["token"]}
+
+            if not _read_suno_connected_flag():
+                return {"ok": False, "desktop": True, "needs_auth": True, "error": "Suno account not connected"}
+
+            res = _run_suno_subprocess("token", timeout_sec=18.0)
+            tok = str(res.get("token") or "") if isinstance(res, dict) else ""
+            if res.get("ok") and len(tok) > 20:
+                with suno_auth_state["lock"]:
+                    suno_auth_state["token"] = tok
+                    suno_auth_state["expires_at"] = time.time() + 45.0
+                return {"ok": True, "desktop": True, "token": tok}
+            if res.get("needs_auth"):
+                _write_suno_connected_flag(False)
+                return {"ok": False, "desktop": True, "needs_auth": True, "error": res.get("error") or "Not signed in"}
+            return {"ok": False, "desktop": True, "error": res.get("error") or "Failed to refresh Suno session"}
+
+        if action == "disconnect":
+            with suno_auth_state["lock"]:
+                if suno_auth_state["running_disconnect"]:
+                    return {"ok": True, "desktop": True, "connected": False, "already_disconnecting": True}
+                suno_auth_state["running_disconnect"] = True
+                suno_auth_state["token"] = ""
+                suno_auth_state["expires_at"] = 0.0
+            _write_suno_connected_flag(False)
+            try:
+                _run_suno_subprocess("disconnect", timeout_sec=12.0)
+            finally:
+                with suno_auth_state["lock"]:
+                    suno_auth_state["running_disconnect"] = False
+            return {"ok": True, "desktop": True, "connected": False}
+
+        return {"ok": False, "error": "Unknown suno_auth action"}
+
     srv = _ServerThread(
         args.dir,
         port,
@@ -1514,6 +2037,7 @@ def main() -> None:
         on_restart=_on_restart,
         on_viewport_resize=_on_viewport_resize,
         on_ui_zoom=_on_ui_zoom,
+        on_suno_auth=_on_suno_auth,
     )
     srv.start()
     ready_ok = srv.ready.wait(timeout=10.0)
