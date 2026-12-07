@@ -7762,6 +7762,10 @@ export default function App() {
         onRescueFromPurgatory={handleRescueFromPurgatory}
         onRevealTrack={handleRevealAudioTrack}
         onPrioritizeTrack={handlePrioritizeWaveform}
+        onOpenSunoGuide={() => {
+          setWelcomeInitialTab("suno");
+          setWelcomeOpen(true);
+        }}
       />
 
       <WatermarkStudioModal

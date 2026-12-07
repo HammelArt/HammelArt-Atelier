@@ -37,7 +37,7 @@ import { audioController, formatAudioTime, getAudioCoverUrl, useAudioPlayer } fr
 import { openWorkflowInComfyRequest, saveWorkflowToComfyDialogRequest } from "../utils/comfyBridge";
 import { itemKey } from "../utils/lightboxFlight";
 import { parseLrcLyrics } from "../utils/lyricsSync";
-import { resolveSunoBrowserUrl } from "../utils/radialBuilders";
+import { isValidSunoSongUrl, resolveSunoBrowserUrl } from "../utils/radialBuilders";
 
 const ADV_LOCK_KEY = "hm_track_studio_advanced_v1";
 const KEEP_DATE_KEY = "hm_track_studio_keep_date_v1";
@@ -129,6 +129,7 @@ export function TrackStudioModal({
   onRescueFromPurgatory,
   onRevealTrack,
   onPrioritizeTrack,
+  onOpenSunoGuide,
 }) {
   const audioPlayer = useAudioPlayer();
   const [advancedMode, setAdvancedMode] = useState(() => loadAdvancedLock());
@@ -146,6 +147,7 @@ export function TrackStudioModal({
   const [sunoMode, setSunoMode] = useState("overwrite"); // "fill" | "lyrics_style" | "overwrite"
   const [sunoBusy, setSunoBusy] = useState(false);
   const [sunoForceOpen, setSunoForceOpen] = useState(false);
+  const sunoInputRef = useRef(null);
 
   // Advanced-only Suno Word-Sync (.lrc) state & WebView2 auth status
   const [sunoAuth, setSunoAuth] = useState({ desktop: false, connected: false, checked: false });
@@ -252,14 +254,15 @@ export function TrackStudioModal({
     };
   }, [track, tracksList]);
 
+  const editableSupported = detail ? detail.editable_supported !== false : String(track?.format_label || "").toUpperCase() !== "WAV";
+
   const isDirty = useMemo(() => {
     const keys = Object.keys(baselineDraft);
-    const tagsDirty = keys.some((k) => String(draft[k] ?? "") !== String(baselineDraft[k] ?? ""));
+    const tagsDirty =
+      editableSupported && keys.some((k) => String(draft[k] ?? "") !== String(baselineDraft[k] ?? ""));
     const noteDirty = String(noteDraft ?? "") !== String(baselineNote ?? "");
     return tagsDirty || noteDirty || Boolean(pendingCover);
-  }, [draft, baselineDraft, noteDraft, baselineNote, pendingCover]);
-
-  const editableSupported = detail ? detail.editable_supported !== false : String(track?.format_label || "").toUpperCase() !== "WAV";
+  }, [draft, baselineDraft, noteDraft, baselineNote, pendingCover, editableSupported]);
 
   const copyText = useCallback(
     async (text, label = "Text") => {
@@ -516,9 +519,9 @@ export function TrackStudioModal({
   const handleSunoComplete = useCallback(
     async (hasCurrentCover) => {
       if (!track || sunoBusy || !editableSupported) return;
-      const rawUrl = String(draft.source_url || detail?.source_url || "").trim();
-      if (!rawUrl) {
-        curation?.showToast?.("Paste a Suno song link or UUID first");
+      const rawUrl = String(draft.source_url || "").trim();
+      if (!isValidSunoSongUrl(rawUrl)) {
+        curation?.showToast?.("Paste a valid suno.com song link or UUID first");
         return;
       }
       setSunoBusy(true);
@@ -628,7 +631,7 @@ export function TrackStudioModal({
           root_id: track.root_id || "",
           subfolder: track.subfolder || "",
           filename: track.filename || "",
-          url: String(draft.source_url || detail?.source_url || "").trim(),
+          url: String(draft.source_url || "").trim(),
         }),
       });
       const data = await res.json();
@@ -657,10 +660,14 @@ export function TrackStudioModal({
     } finally {
       setLrcBusy(false);
     }
-  }, [track, lrcBusy, draft.source_url, detail?.source_url, sunoAuth.desktop, curation, onTrackUpdated]);
+  }, [track, lrcBusy, draft.source_url, sunoAuth.desktop, curation, onTrackUpdated]);
 
   const handleRequestSunoWordSync = useCallback(() => {
     if (!track || lrcBusy) return;
+    if (!isValidSunoSongUrl(draft.source_url || "")) {
+      curation?.showToast?.("Add a valid suno.com song link above first (or use Import .lrc)");
+      return;
+    }
     if (!sunoAuth.desktop) {
       curation?.showToast?.("Suno sign-in requires the Desktop App (or use Import .lrc)");
       return;
@@ -670,7 +677,15 @@ export function TrackStudioModal({
       return;
     }
     runFetchSunoWordSync();
-  }, [track, lrcBusy, sunoAuth.desktop, sunoAuth.connected, runFetchSunoWordSync, curation]);
+  }, [
+    track,
+    lrcBusy,
+    draft.source_url,
+    sunoAuth.desktop,
+    sunoAuth.connected,
+    runFetchSunoWordSync,
+    curation,
+  ]);
 
   const handleConfirmSunoConnect = useCallback(async () => {
     if (lrcAuthBusy) return;
@@ -781,6 +796,7 @@ export function TrackStudioModal({
     if (!isOpen || hidden) return;
     const onKey = (e) => {
       if (e.key === "Escape") {
+        if (document.querySelector(".hm-welcome-backdrop")) return;
         e.preventDefault();
         e.stopPropagation();
         if (lrcConsentOpen) {
@@ -866,6 +882,8 @@ export function TrackStudioModal({
   const showSunoDock =
     sunoForceOpen || resolvedOrigin === "suno" || /suno\.(com|ai)/i.test(draft.source_url || "");
   const sunoBrowserUrl = resolveSunoBrowserUrl(draft.source_url);
+  const sunoCompleteUrlReady = isValidSunoSongUrl(draft.source_url || "");
+  const sunoLrcUrlReady = sunoCompleteUrlReady;
 
   const renderSunoDock = () => {
     if (!showSunoDock) {
@@ -877,14 +895,23 @@ export function TrackStudioModal({
               <Sparkles size={11} /> Suno Complete
             </span>
             <span className="hm-ts-suno-offer-hint">
-              Pull lyrics, style &amp; cover from a Suno URL
+              {editableSupported
+                ? "Fill cover, style & lyrics"
+                : "Link URL for .lrc only"}
             </span>
           </div>
           <button
             type="button"
             className="hm-ts-suno-link-trigger"
-            onClick={() => setSunoForceOpen(true)}
-            title="Link a Suno song URL to auto-fill style, lyrics & metadata"
+            onClick={() => {
+              setSunoForceOpen(true);
+              window.requestAnimationFrame(() => sunoInputRef.current?.focus());
+            }}
+            title={
+              editableSupported
+                ? "Link a Suno song URL to auto-fill style, lyrics & metadata"
+                : "Link a Suno song URL to fetch Word-Sync (.lrc) for this WAV file"
+            }
           >
             <Link2 size={11} />
             <span>+ Suno Link</span>
@@ -899,11 +926,11 @@ export function TrackStudioModal({
             <Sparkles size={11} /> Suno Complete
           </span>
           <input
+            ref={sunoInputRef}
             type="text"
             className="hm-ts-suno-input"
             value={draft.source_url}
-            disabled={!editableSupported}
-            placeholder="Paste Suno song URL or UUID…"
+            placeholder="Paste suno.com song URL or UUID…"
             onChange={(e) => patchField("source_url", e.target.value)}
           />
           {sunoBrowserUrl && (
@@ -949,25 +976,37 @@ export function TrackStudioModal({
           <button
             type="button"
             className="hm-ts-suno-fetch-btn"
-            disabled={sunoBusy || !editableSupported || !String(draft.source_url || "").trim()}
+            disabled={sunoBusy || !editableSupported || !sunoCompleteUrlReady}
+            title={
+              !editableSupported
+                ? "WAV files are read-only for embedded tags & cover — use Fetch Word-Sync (.lrc) below instead"
+                : !sunoCompleteUrlReady
+                ? "Paste a valid suno.com song link or UUID above first"
+                : "Fetch public metadata, cover & lyrics from Suno (no sign-in needed)"
+            }
             onClick={() => handleSunoComplete(Boolean(coverUrl))}
           >
             <Download size={12} />
             <span>{sunoBusy ? "Fetching…" : "Fetch & Apply"}</span>
           </button>
         </div>
+        {!editableSupported && (
+          <div className="hm-ts-suno-req-hint">
+            Read-only audio — URL above unlocks .lrc only.
+          </div>
+        )}
       </div>
     );
   };
 
   const renderSunoLrcDock = () => {
-    if (!advancedMode || resolvedOrigin === "comfyui") return null;
     const hasSidecar = Boolean(detail?.has_lrc_sidecar);
+    if (!advancedMode || resolvedOrigin === "comfyui" || (!showSunoDock && !hasSidecar)) {
+      return null;
+    }
     const hasWordTiming = Boolean(parsedSyncedLrc?.hasWordTiming);
     const hasLineTiming = Boolean(parsedSyncedLrc?.synced);
-    const sunoUrlReady = Boolean(
-      String(draft.source_url || detail?.source_url || "").trim()
-    );
+    const sunoUrlReady = sunoLrcUrlReady;
     const lineCount = parsedSyncedLrc?.lines?.length || 0;
 
     return (
@@ -1013,7 +1052,7 @@ export function TrackStudioModal({
                   ? "Signing out of Suno…"
                   : sunoAuth.connected
                   ? "Signed in to suno.com (click to disconnect)"
-                  : "Sign in via official suno.com mini-browser"
+                  : "Sign in via official suno.com mini-browser (passwords stay private)"
               }
             >
               <ShieldCheck size={10} />
@@ -1034,7 +1073,7 @@ export function TrackStudioModal({
               className="hm-ts-suno-open-btn"
               disabled={lrcBusy}
               onClick={() => lrcFileInputRef.current?.click()}
-              title="Import a companion .lrc or Suno alignment .json file from disk"
+              title="Import any .lrc, .txt, or Suno alignment .json — Atelier auto-renames & saves it beside this song"
             >
               <Upload size={11} />
               <span>Import .lrc</span>
@@ -1059,7 +1098,7 @@ export function TrackStudioModal({
             onClick={handleRequestSunoWordSync}
             title={
               !sunoUrlReady
-                ? "Paste or detect a Suno link above first"
+                ? "Add a valid suno.com song link above first — fetching word timings requires the song URL (or use Import .lrc)"
                 : sunoAuth.desktop
                 ? "Fetch exact word-by-word timestamps from Suno & save .lrc next to file"
                 : "Available in Desktop App (or use Import .lrc)"
@@ -1075,6 +1114,11 @@ export function TrackStudioModal({
             </span>
           </button>
         </div>
+        {!sunoUrlReady && (
+          <div className="hm-ts-suno-req-hint">
+            Paste a valid Suno link above to fetch — or use <strong>Import .lrc</strong>
+          </div>
+        )}
       </div>
     );
   };
@@ -1424,8 +1468,35 @@ export function TrackStudioModal({
               </label>
 
               {!advancedMode && renderLyricsBlock(false)}
-              {renderSunoDock()}
-              {renderSunoLrcDock()}
+              {resolvedOrigin !== "comfyui" && (
+                <div className="hm-ts-suno-section">
+                  <div className="hm-ts-suno-section-head">
+                    <span className="hm-ts-suno-section-title">Suno &amp; Word-Sync</span>
+                    {onOpenSunoGuide && (
+                      <button
+                        type="button"
+                        className="hm-ts-suno-help-pill"
+                        onClick={() => onOpenSunoGuide()}
+                        title="Open Help → 07 Suno & Lyrics Guide"
+                        aria-label="Open Suno & Lyrics Guide"
+                      >
+                        ?
+                      </button>
+                    )}
+                  </div>
+                  {renderSunoDock()}
+                  {renderSunoLrcDock()}
+                  {showSunoDock && (
+                    <div
+                      className="hm-ts-suno-footnote-copy"
+                      title="Connect Suno opens suno.com directly inside a private local Edge profile on your PC — passwords are never stored or shared."
+                    >
+                      <strong>*</strong> Suno Complete: no login · Word-Sync: needs valid link +{" "}
+                      <em>Connect Suno</em> (local &amp; password-safe)
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           </section>
 

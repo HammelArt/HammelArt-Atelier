@@ -8,7 +8,11 @@ import {
   Workflow,
   FolderOpen,
   FolderSearch,
+  Link2,
+  Mic2,
   Power,
+  ShieldCheck,
+  Sparkles,
   Trash2,
   SlidersHorizontal,
   Bookmark,
@@ -136,7 +140,8 @@ const TABS = [
   { id: "shortcuts", num: "04", label: "Shortcuts & Controls" },
   { id: "comfy", num: "05", label: "ComfyUI" },
   { id: "search", num: "06", label: "Search & Filters" },
-  { id: "updates", num: "07", label: "Updates" },
+  { id: "suno", num: "07", label: "Suno & Lyrics" },
+  { id: "updates", num: "08", label: "Updates" },
 ];
 
 const SHORTCUT_GROUPS = [
@@ -406,12 +411,13 @@ export default function WelcomeModal({
     if (!isOpen) return;
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
+        e.preventDefault();
         e.stopPropagation();
         onClose();
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   }, [isOpen, onClose]);
 
   if (!isOpen) return null;
@@ -1294,6 +1300,112 @@ export default function WelcomeModal({
                     </div>
                   </div>
                 </section>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "suno" && (
+            <div className="hm-welcome-pane" data-pane="suno">
+              <div className="hm-comfy-hub-hero">
+                <div className="hm-update-head-info">
+                  <div className="hm-root-label">SUNO COMPLETE &amp; WORD-SYNC (.LRC) GUIDE</div>
+                  <div className="hm-update-title-row">
+                    <span className="hm-update-ver-pill">
+                      <Sparkles size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                      Suno Complete · No Login
+                    </span>
+                    <span className="hm-update-mode-pill">
+                      <Mic2 size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                      Word-Sync Fetch · Valid Link + Connect Suno
+                    </span>
+                    <span className="hm-update-ver-pill">
+                      <Link2 size={12} style={{ verticalAlign: "-2px", marginRight: 5 }} />
+                      Manual .lrc · Offline Always
+                    </span>
+                  </div>
+                </div>
+
+                <p className="hm-welcome-copy" style={{ margin: 0 }}>
+                  Track Studio separates <strong>public metadata fetching</strong> from{" "}
+                  <strong>word-timed karaoke lyrics</strong>. Understanding when a Suno song link and sign-in
+                  are needed ensures every feature works smoothly on the first click.
+                </p>
+              </div>
+
+              <div className="hm-welcome-quick-steps hm-comfy-guide-grid">
+                <div className="hm-welcome-step-pill is-static">
+                  <span className="hm-step-badge">1 · Song Links</span>
+                  <div>
+                    <strong>Official vs. Unofficial Downloads</strong>
+                    <span>
+                      Official downloads from <code>suno.com</code> embed the track&apos;s URL right inside the
+                      audio tags, so Atelier picks it up automatically. Non-official or older downloads don&apos;t
+                      contain that link — paste a valid <code>suno.com/song/…</code> URL manually into{" "}
+                      <strong>Source URL</strong> or <strong>Suno Complete</strong> (copy it from your library,
+                      find a public track on Suno, or ask the creator if it&apos;s private).
+                    </span>
+                  </div>
+                </div>
+
+                <div className="hm-welcome-step-pill is-static">
+                  <span className="hm-step-badge">2 · Suno Complete</span>
+                  <div>
+                    <strong>Covers, Style &amp; Lyrics (No Login Needed)</strong>
+                    <span>
+                      Works out of the box without signing in whenever a valid <code>suno.com</code> link or
+                      Song UUID is present. Pick <code>Overwrite All</code>, <code>Fill Missing</code>, or{" "}
+                      <code>Lyrics &amp; Style</code>, click <strong>Fetch &amp; Apply</strong>, then{" "}
+                      <strong>Save Track</strong>.
+                    </span>
+                  </div>
+                </div>
+
+                <div className="hm-welcome-step-pill is-static">
+                  <span className="hm-step-badge">3 · Fetch Word-Sync</span>
+                  <div>
+                    <strong>Why Link + Connect Suno Are Required</strong>
+                    <span>
+                      Enable <strong>Advanced</strong> in Track Studio to reveal{" "}
+                      <code>Suno Word-Sync (.lrc)</code>. Fetching exact word-by-word{" "}
+                      <code>&lt;mm:ss.xx&gt;</code> timings needs <strong>both</strong> a valid Suno link in{" "}
+                      <strong>Source URL</strong> (so Atelier knows which song on Suno to query) and{" "}
+                      <strong>Connect Suno</strong> sign-in. Without a valid link, <em>Fetch Word-Sync</em>{" "}
+                      stays disabled so you never click blindly.
+                    </span>
+                  </div>
+                </div>
+
+                <div className="hm-welcome-step-pill is-static is-accent-card">
+                  <span className="hm-step-badge">4 · Manual .lrc (Offline)</span>
+                  <div>
+                    <strong>Import Button OR Folder Drop — Both Work</strong>
+                    <span>
+                      <strong>In-App Import:</strong> Click <code>Import .lrc</code> and pick <em>any</em>{" "}
+                      <code>.lrc</code>, <code>.txt</code>, or Suno alignment <code>.json</code> from anywhere
+                      — Atelier formats it to Enhanced LRC, <strong>auto-renames</strong> it to match your
+                      song, and saves it right next to the audio file.{" "}
+                      <strong>Direct Folder Copy:</strong> Prefer Explorer? Just drop{" "}
+                      <code>&lt;exact-song-filename&gt;.lrc</code> next to the track in the same folder.
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="hm-welcome-callout">
+                <div className="hm-callout-icon" aria-hidden="true">
+                  <ShieldCheck size={16} />
+                </div>
+                <div>
+                  <strong>* Safe &amp; Honest Privacy Note on Connect Suno</strong>
+                  <p>
+                    Clicking <strong>Connect Suno</strong> opens the official <code>https://suno.com</code>{" "}
+                    sign-in page inside an isolated local Edge WebView2 profile (
+                    <code>suno_webview_profile</code>) and keeps the session strictly on your PC (
+                    <code>suno_session.json</code>). Atelier never sees or stores passwords, nothing is sent
+                    to any third-party server, and signing in is 100% optional — <strong>Suno Complete</strong>{" "}
+                    and manual <strong>.lrc</strong> files work without it.
+                  </p>
+                </div>
               </div>
             </div>
           )}

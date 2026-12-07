@@ -55,14 +55,22 @@ import { getMediaUrl, itemKey } from "./lightboxFlight";
 import { loadComfyCfg, openWorkflowInComfyRequest } from "./comfyBridge";
 
 const SUNO_UUID_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i;
+const SUNO_PATH_URL_RE = /^(?:https?:\/\/)?(?:[\w.-]+\.)?suno\.(?:com|ai)(\/[^\s?#]+)/i;
 
 export function resolveSunoBrowserUrl(raw) {
   const s = String(raw || "").trim();
   if (!s) return "";
   const m = s.match(SUNO_UUID_RE);
   if (m) return `https://suno.com/song/${m[1].toLowerCase()}`;
-  if (/^https?:\/\/(?:[\w.-]+\.)?suno\.(?:com|ai)\//i.test(s)) return s;
+  const pm = s.match(SUNO_PATH_URL_RE);
+  if (pm && pm[1] && pm[1] !== "/") {
+    return /^https?:\/\//i.test(s) ? s : `https://${s}`;
+  }
   return "";
+}
+
+export function isValidSunoSongUrl(raw) {
+  return Boolean(resolveSunoBrowserUrl(raw));
 }
 
 export async function openExternalUrlRequest(url) {
