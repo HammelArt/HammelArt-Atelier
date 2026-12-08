@@ -9,6 +9,13 @@ import React, {
 } from "react";
 import { Star, Heart } from "lucide-react";
 import { getMediaUrl, itemKey } from "./lightboxFlight";
+import {
+  loadFolderRules,
+  remapFolderRulesMap,
+  saveFolderRules,
+  summarizeFolderRules,
+  updateFolderRulesForPath,
+} from "./folderRules";
 
 const CURATION_STORAGE_KEY = "hm_curation_v1";
 const PERMA_PINS_STORAGE_KEY = "argon_cb_perma_pins_v1";
@@ -196,6 +203,8 @@ export function CurationProvider({ children }) {
   const [toast, setToast] = useState(null);
   const [radialLockedKey, setRadialLockedKey] = useState("");
   const [purgatoryPulseNonce, setPurgatoryPulseNonce] = useState(0);
+  const [folderRules, setFolderRules] = useState(loadFolderRules);
+  const [bypassFolderRules, setBypassFolderRules] = useState(false);
   const toastTimerRef = useRef(null);
 
   useEffect(() => {
@@ -204,12 +213,39 @@ export function CurationProvider({ children }) {
     } catch {}
   }, [state]);
 
+  useEffect(() => {
+    saveFolderRules(folderRules);
+    if (!summarizeFolderRules(folderRules).hasAny) {
+      setBypassFolderRules(false);
+    }
+  }, [folderRules]);
+
   const showToast = useCallback((message) => {
     if (!message) return;
     setToast(message);
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     toastTimerRef.current = setTimeout(() => setToast(null), 1900);
   }, []);
+
+  const updateFolderRules = useCallback((scopedPath, patch, defaultRootId = "root_1") => {
+    setFolderRules((prev) => updateFolderRulesForPath(prev, scopedPath, patch, defaultRootId));
+  }, []);
+
+  const remapFolderRules = useCallback((oldScoped, newScoped = null) => {
+    setFolderRules((prev) => remapFolderRulesMap(prev, oldScoped, newScoped));
+  }, []);
+
+  const toggleBypassFolderRules = useCallback(() => {
+    setBypassFolderRules((prev) => {
+      const next = !prev;
+      showToast(
+        next
+          ? "Showing all hidden & muted folders temporarily"
+          : "Re-applied Hide & Mute folder rules"
+      );
+      return next;
+    });
+  }, [showToast]);
 
   useEffect(() => {
     return () => {
@@ -567,6 +603,12 @@ export function CurationProvider({ children }) {
       showToast,
       radialLockedKey,
       setRadialLockedKey,
+      folderRules,
+      bypassFolderRules,
+      setBypassFolderRules,
+      toggleBypassFolderRules,
+      updateFolderRules,
+      remapFolderRules,
     }),
     [
       state.favorites,
@@ -603,6 +645,11 @@ export function CurationProvider({ children }) {
       copyWatermarkedImage,
       showToast,
       radialLockedKey,
+      folderRules,
+      bypassFolderRules,
+      toggleBypassFolderRules,
+      updateFolderRules,
+      remapFolderRules,
     ]
   );
 

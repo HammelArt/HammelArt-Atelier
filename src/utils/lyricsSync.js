@@ -8,6 +8,111 @@ const LRC_META_TAG_RE = /^\[(ti|ar|al|au|by|re|ve|length|id|la):(.*)\]$/i;
 const LRC_OFFSET_RE = /^\[offset:([+-]?\d+)\]$/i;
 const SECTION_HEADER_RE = /^\[[^\]]+\]$/;
 
+/**
+ * Clamp and insert/update/remove [offset:ms] inside LRC text for instant optimistic sync tweaks.
+ * @param {string} rawText
+ * @param {number} offsetMs
+ * @returns {string}
+ */
+export function applyOffsetToLrcText(rawText, offsetMs) {
+  const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(offsetMs) || 0)));
+  const rawLines = String(rawText || "").replace(/\r\n?/g, "\n").split("\n");
+  const filtered = rawLines.filter((ln) => !LRC_OFFSET_RE.test(ln.trim()));
+  if (clamped !== 0) {
+    let insertAt = 0;
+    for (let i = 0; i < filtered.length; i += 1) {
+      const t = filtered[i].trim();
+      if (LRC_META_TAG_RE.test(t)) {
+        insertAt = i + 1;
+      } else if (t) {
+        break;
+      }
+    }
+    filtered.splice(insertAt, 0, `[offset:${clamped}]`);
+  }
+  return filtered.join("\n").trim();
+}
+
+/**
+ * Format signed millisecond offset cleanly in compact seconds (e.g. "0.0s", "+0.8s", "-0.3s").
+ * @param {number} offsetMs
+ * @returns {string}
+ */
+export function formatOffsetSec(offsetMs) {
+  const sec = (Math.round(Number(offsetMs) || 0) / 1000).toFixed(1);
+  if (Number(sec) > 0) return `+${sec}s`;
+  if (Number(sec) === 0) return "0.0s";
+  return `${sec}s`;
+}
+
+const _offsetSaveTimers = new Map();
+
+/**
+ * Debounced per-track LRC [offset:ms] persistence so rapid taps stay smooth and never drop on modal switches.
+ * @param {object} track
+ * @param {number} offsetMs
+ * @param {{ onSaved?: Function, onError?: Function, delayMs?: number }} [opts]
+ */
+export function scheduleTrackLrcOffsetSave(track, offsetMs, { onSaved, onError, delayMs = 240 } = {}) {
+  if (!track?.filename) return;
+  const tid = track.id || `${track.root_id || ""}::${track.subfolder || ""}::${track.filename}`;
+  const prevTimer = _offsetSaveTimers.get(tid);
+  if (prevTimer) window.clearTimeout(prevTimer);
+  const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(offsetMs) || 0)));
+  const snapTrack = {
+    id: track.id,
+    root_id: track.root_id || "",
+    subfolder: track.subfolder || "",
+    filename: track.filename || "",
+  };
+  const timer = window.setTimeout(async () => {
+    _offsetSaveTimers.delete(tid);
+    try {
+      const res = await fetch("/api/audio/lrc/offset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          root_id: snapTrack.root_id,
+          subfolder: snapTrack.subfolder,
+          filename: snapTrack.filename,
+          offset_ms: clamped,
+        }),
+      });
+      const data = await res.json();
+      if (data?.ok && data.detail) {
+        onSaved?.(snapTrack, data.detail, data.offset_ms ?? clamped);
+      } else {
+        onError?.(data?.error || "Failed to save lyric offset");
+      }
+    } catch {
+      onError?.("Failed to save lyric offset");
+    }
+  }, delayMs);
+  _offsetSaveTimers.set(tid, timer);
+}
+
+/**
+ * Optimistically apply [offset:ms] to a track detail object and schedule disk persistence.
+ * @param {object} track
+ * @param {object} detail
+ * @param {number} nextOffsetMs
+ * @param {{ onLocalUpdate?: Function, onSaved?: Function, onError?: Function }} [opts]
+ * @returns {number}
+ */
+export function applyTrackLrcOffsetUpdate(
+  track,
+  detail,
+  nextOffsetMs,
+  { onLocalUpdate, onSaved, onError } = {}
+) {
+  const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(nextOffsetMs) || 0)));
+  const updatedText = applyOffsetToLrcText(detail?.synced_lyrics || "", clamped);
+  const optimisticDetail = { ...(detail || {}), synced_lyrics: updatedText };
+  onLocalUpdate?.(optimisticDetail, clamped);
+  scheduleTrackLrcOffsetSave(track, clamped, { onSaved, onError });
+  return clamped;
+}
+
 function parseTimestampMatch(minsStr, secsStr, fracStr) {
   const mins = Number(minsStr);
   const secs = Number(secsStr);

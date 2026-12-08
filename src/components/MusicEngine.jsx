@@ -802,6 +802,8 @@ export function MusicEngine({
   const pinSet = curation?.pinSet;
   const purgatorySet = curation?.purgatorySet;
   const notesMap = curation?.notesMap;
+  const folderRules = curation?.folderRules;
+  const bypassFolderRules = curation?.bypassFolderRules;
   const [formatFilter, setFormatFilter] = useState("ALL");
 
   const scrollerRef = useRef(null);
@@ -964,6 +966,8 @@ export function MusicEngine({
         notesMap,
         isPurgatoryView,
         advancedFilter,
+        folderRules,
+        bypassFolderRules,
       }),
     [
       tracks,
@@ -980,6 +984,8 @@ export function MusicEngine({
       notesMap,
       isPurgatoryView,
       advancedFilter,
+      folderRules,
+      bypassFolderRules,
     ]
   );
 

@@ -137,6 +137,7 @@ import {
   normalizeRootKind,
   rootSupportsWorld,
 } from "./utils/folderTree";
+import { isItemMutedInView } from "./utils/folderRules";
 import {
   applyPresetObjectToZone,
   areTreesEquivalent,
@@ -320,6 +321,8 @@ export default function App() {
   const pinSet = curation?.pinSet;
   const purgatorySet = curation?.purgatorySet;
   const notesMap = curation?.notesMap;
+  const folderRules = curation?.folderRules;
+  const bypassFolderRules = curation?.bypassFolderRules;
   const favIcon = curation?.favIcon || "star";
   const deleteFx = curation?.deleteFx || "ember";
 
@@ -460,6 +463,7 @@ export default function App() {
   const { playlists: audioPlaylists } = useAudioPlaylists();
   const [newPlaylistDraft, setNewPlaylistDraft] = useState(null); // { tracks, name }
   const [requestedQueueTab, setRequestedQueueTab] = useState(null);
+  const [requestedMonitorTab, setRequestedMonitorTab] = useState(null);
   useEffect(() => {
     playlistStore.load();
   }, []);
@@ -1929,6 +1933,8 @@ export default function App() {
               pinSet,
               purgatorySet,
               notesMap,
+              folderRules,
+              bypassFolderRules,
             });
       const baseList = list.some((t) => t?.id === track.id) ? list : [track, ...list];
       handleClearStagedCover();
@@ -1948,6 +1954,8 @@ export default function App() {
       pinSet,
       purgatorySet,
       notesMap,
+      folderRules,
+      bypassFolderRules,
       handleClearStagedCover,
     ]
   );
@@ -2541,7 +2549,9 @@ export default function App() {
           const k = keys[j];
           if (purgatorySet && purgatorySet.has(k)) continue;
           const it = map.get(k);
-          if (it) liveMembers.push(it);
+          if (it && !isItemMutedInView(it, "ALL", folderRules, { bypassFolderRules })) {
+            liveMembers.push(it);
+          }
         }
         if (liveMembers.length >= 2) {
           n += 1;
@@ -2561,7 +2571,15 @@ export default function App() {
       visualItemToGroup: vis.itemToGroup,
       musicItemToGroup: mus.itemToGroup,
     };
-  }, [dupScanData.visualGroups, dupScanData.musicGroups, rawItemMap, audioTrackMap, purgatorySet]);
+  }, [
+    dupScanData.visualGroups,
+    dupScanData.musicGroups,
+    rawItemMap,
+    audioTrackMap,
+    purgatorySet,
+    folderRules,
+    bypassFolderRules,
+  ]);
 
   // Background incremental duplicate check so sidebar Duplicates badge stays live
   useEffect(() => {
@@ -2665,6 +2683,8 @@ export default function App() {
         favoritesOnly: searchFavOnly,
         searchAllFolders,
         advancedFilter,
+        folderRules,
+        bypassFolderRules,
       }),
     [
       rawItems,
@@ -2680,21 +2700,31 @@ export default function App() {
       searchFavOnly,
       searchAllFolders,
       advancedFilter,
+      folderRules,
+      bypassFolderRules,
     ]
   );
 
   const screensaverItems = useMemo(() => {
-    const livePool =
-      purgatorySet && purgatorySet.size > 0
-        ? rawItems.filter((it) => !purgatorySet.has(itemKey(it)))
-        : rawItems;
+    const livePool = rawItems.filter((it) => {
+      if (purgatorySet && purgatorySet.size > 0 && purgatorySet.has(itemKey(it))) return false;
+      return !isItemMutedInView(it, "ALL", folderRules, { bypassFolderRules });
+    });
     if (screensaverSource === "favorites") {
       const favOnly = livePool.filter((it) => favSet?.has(itemKey(it)));
       return favOnly.length > 0 ? favOnly : livePool;
     }
     if (screensaverSource === "all") return livePool;
     return singleFilteredItems.length > 0 ? singleFilteredItems : livePool;
-  }, [rawItems, purgatorySet, screensaverSource, favSet, singleFilteredItems]);
+  }, [
+    rawItems,
+    purgatorySet,
+    folderRules,
+    bypassFolderRules,
+    screensaverSource,
+    favSet,
+    singleFilteredItems,
+  ]);
 
   const filterDrawerMatchCount = useMemo(() => {
     if (!presetMenuOpen) return 0;
@@ -2710,6 +2740,8 @@ export default function App() {
         pinSet,
         purgatorySet,
         notesMap,
+        folderRules,
+        bypassFolderRules,
       }).length;
     }
     if (purgatoryOpen) return livePurgatoryCount;
@@ -2729,6 +2761,8 @@ export default function App() {
     pinSet,
     purgatorySet,
     notesMap,
+    folderRules,
+    bypassFolderRules,
     livePurgatoryCount,
     singleFilteredItems.length,
   ]);
@@ -4363,6 +4397,10 @@ export default function App() {
         })
         .filter((c) => !Array.isArray(c.paths) || c.paths.length > 0)
     );
+    curation?.remapFolderRules?.(
+      `${rid}::${oldSub}`,
+      nextSubOrNull ? `${rid}::${nextSubOrNull}` : null
+    );
   };
 
   const handleRenameFolder = async (subfolder, newName, targetRootId = "") => {
@@ -5174,6 +5212,8 @@ export default function App() {
             pinSet,
             purgatorySet,
             notesMap,
+            folderRules,
+            bypassFolderRules,
           })
         : appMode === "wall" && activeZone
         ? filterAndSortItems(
@@ -5191,6 +5231,8 @@ export default function App() {
               favoritesOnly: searchFavOnly,
               searchAllFolders,
               advancedFilter,
+              folderRules,
+              bypassFolderRules,
             }
           )
         : singleFilteredItems;
@@ -5241,6 +5283,8 @@ export default function App() {
               pinSet,
               purgatorySet,
               notesMap,
+              folderRules,
+              bypassFolderRules,
             })[0]
           : null);
       if (candidate) {
@@ -7766,6 +7810,22 @@ export default function App() {
           setWelcomeInitialTab("suno");
           setWelcomeOpen(true);
         }}
+        onOpenMonitorLyrics={(tr, explicitList) => {
+          if (!tr) return;
+          const queueList =
+            Array.isArray(explicitList) && explicitList.length > 0 ? explicitList : audioTracks;
+          const st = audioController.getState();
+          if (st.currentTrack?.id !== tr.id) {
+            audioController.playTrack(tr, queueList);
+          } else if (!st.isPlaying) {
+            audioController.toggleTrack(tr, queueList);
+          }
+          handleClearStagedCover();
+          setCoverPicker(null);
+          setTrackStudioState(null);
+          setRequestedMonitorTab({ mode: "lyrics", nonce: Date.now() });
+          setBigPlayerOpen(true);
+        }}
       />
 
       <WatermarkStudioModal
@@ -7791,11 +7851,13 @@ export default function App() {
           setBigPlayerOpen(false);
           handleOpenTrackStudio(tr);
         }}
+        onTrackUpdated={handleTrackStudioUpdated}
         onPrioritizeTrack={handlePrioritizeWaveform}
         curation={curation}
         allTracks={audioTracks}
         playlists={audioPlaylists}
         requestedQueueTab={requestedQueueTab}
+        requestedMonitorTab={requestedMonitorTab}
         trackRevision={bigPlayerTrackRevision}
       />
 

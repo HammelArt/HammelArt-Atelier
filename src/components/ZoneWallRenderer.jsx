@@ -122,6 +122,8 @@ function ZoneLeafView({
   const pinSet = curation?.pinSet;
   const purgatorySet = curation?.purgatorySet;
   const notesMap = curation?.notesMap;
+  const folderRules = curation?.folderRules;
+  const bypassFolderRules = curation?.bypassFolderRules;
 
   const zoneItems = useMemo(
     () =>
@@ -140,6 +142,8 @@ function ZoneLeafView({
           favoritesOnly: searchFavOnly,
           searchAllFolders,
           advancedFilter,
+          folderRules,
+          bypassFolderRules,
         }
       ),
     [
@@ -156,6 +160,8 @@ function ZoneLeafView({
       searchFavOnly,
       searchAllFolders,
       advancedFilter,
+      folderRules,
+      bypassFolderRules,
     ]
   );
 

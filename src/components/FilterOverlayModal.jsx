@@ -43,7 +43,7 @@ import {
   suggestFilterPresetName,
   summarizeFilterPreset,
 } from "../utils/advancedFilter";
-import { FavMark } from "../utils/curation";
+import { FavMark, useCuration } from "../utils/curation";
 import { formatCompactFolderSize } from "../utils/folderTree";
 import { filterAndSortAudioTracks, filterAndSortItems } from "../utils/presets";
 import ThemedSelect from "./ThemedSelect";
@@ -71,6 +71,9 @@ export default function FilterOverlayModal({
   onDeletePreset,
   favIcon = "star",
 }) {
+  const curation = useCuration();
+  const folderRules = curation?.folderRules;
+  const bypassFolderRules = curation?.bypassFolderRules;
   const isMusic = world === "music";
   const scopedSavedPresets = useMemo(
     () => (savedPresets || []).filter((p) => (p?.world || "visual") === world),
@@ -193,6 +196,8 @@ export default function FilterOverlayModal({
         notesMap,
         isPurgatoryView: folderFilter === "__PURGATORY__",
         advancedFilter: null,
+        folderRules,
+        bypassFolderRules,
       }).length;
     }
     return filterAndSortItems(rawItems, folderFilter, "", "newest", 0, folderCombos, {
@@ -203,6 +208,8 @@ export default function FilterOverlayModal({
       favoritesOnly: false,
       searchAllFolders: draftAllFolders,
       advancedFilter: null,
+      folderRules,
+      bypassFolderRules,
     }).length;
   }, [
     isOpen,
@@ -215,6 +222,8 @@ export default function FilterOverlayModal({
     purgatorySet,
     notesMap,
     draftAllFolders,
+    folderRules,
+    bypassFolderRules,
   ]);
 
   const draftMatches = useMemo(() => {
@@ -232,6 +241,8 @@ export default function FilterOverlayModal({
           notesMap,
           isPurgatoryView: folderFilter === "__PURGATORY__",
           advancedFilter: draft,
+          folderRules,
+          bypassFolderRules,
         })
       : filterAndSortItems(rawItems, folderFilter, draftKeywords, "newest", 0, folderCombos, {
           favSet,
@@ -241,6 +252,8 @@ export default function FilterOverlayModal({
           favoritesOnly: draftFavOnly,
           searchAllFolders: draftAllFolders,
           advancedFilter: draft,
+          folderRules,
+          bypassFolderRules,
         });
     let totalMb = 0;
     for (const it of matched) {

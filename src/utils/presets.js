@@ -1,4 +1,5 @@
 import { matchesFolderSpec } from "./folderTree";
+import { isItemMutedInView } from "./folderRules";
 import { itemKey } from "./lightboxFlight";
 import { buildDefaultStyleParamsMap, SLIDESHOW_STYLES } from "./slideshowStyles";
 import { countActiveAdvancedFilters, matchesAdvancedFilter } from "./advancedFilter";
@@ -370,6 +371,8 @@ export function filterAndSortItems(
     favoritesOnly = false,
     searchAllFolders = false,
     advancedFilter = null,
+    folderRules = null,
+    bypassFolderRules = false,
   } = curationOpts;
 
   const q = (search || "").trim();
@@ -386,6 +389,16 @@ export function filterAndSortItems(
       if (!isPurg) return false;
     } else {
       if (isPurg) return false;
+      if (
+        folderRules &&
+        isItemMutedInView(it, effectiveSpec, folderRules, {
+          bypassFolderRules,
+          searchAllFolders,
+          isPurgatory: false,
+        })
+      ) {
+        return false;
+      }
       if (favoritesOnly && !isFav) return false;
       if (!matchesFolderSpec(it.subfolder, effectiveSpec, folderCombos, isFav, isPurg, it.root_id || "root_1"))
         return false;
@@ -473,6 +486,8 @@ export function filterAndSortAudioTracks(tracks = [], opts = {}) {
     notesMap = null,
     isPurgatoryView = false,
     advancedFilter = null,
+    folderRules = null,
+    bypassFolderRules = false,
   } = opts;
   const q = (searchQuery || "").trim();
   const hasAdv = Boolean(!isPurgatoryView && advancedFilter && countActiveAdvancedFilters(advancedFilter) > 0);
@@ -486,6 +501,16 @@ export function filterAndSortAudioTracks(tracks = [], opts = {}) {
       if (!isPurg) return false;
     } else {
       if (isPurg) return false;
+      if (
+        folderRules &&
+        isItemMutedInView(t, searchAllFolders ? "ALL" : folderFilter, folderRules, {
+          bypassFolderRules,
+          searchAllFolders,
+          isPurgatory: false,
+        })
+      ) {
+        return false;
+      }
       if (searchFavOnly && !isFav) return false;
       if (!searchAllFolders && folderFilter && folderFilter !== "ALL") {
         if (!matchesFolderSpec(t, folderFilter, folderCombos, isFav, false, t.root_id || "root_1")) {

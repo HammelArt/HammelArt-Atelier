@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import { matchesSearchQuery } from "../utils/presets";
 import { useCuration } from "../utils/curation";
+import { isItemMutedInView } from "../utils/folderRules";
 import { formatAudioTime, getAudioCoverUrl } from "../utils/audioPlayer";
 import { getThumbnailUrl, itemKey } from "../utils/lightboxFlight";
 
@@ -105,6 +106,8 @@ export default function DuplicatesView({
   busy = false,
 }) {
   const curation = useCuration();
+  const folderRules = curation?.folderRules;
+  const bypassFolderRules = curation?.bypassFolderRules;
   const [shiftHeld, setShiftHeld] = useState(false);
 
   // Two-stage permanent deletion confirmation payload:
@@ -181,30 +184,38 @@ export default function DuplicatesView({
     if (!radialLocked) onHoverFolderTargets?.([]);
   }, [tab, radialLocked, onHoverFolderTargets]);
 
-  // Build fast live lookup maps excluding anything already staged in Purgatory
+  // Build fast live lookup maps excluding anything staged in Purgatory or muted out of feed
   const visualLiveMap = useMemo(() => {
     const m = new Map();
     for (let i = 0; i < rawItems.length; i += 1) {
       const it = rawItems[i];
       const k = itemKey(it);
-      if (k && !(purgatorySet && purgatorySet.has(k))) {
+      if (
+        k &&
+        !(purgatorySet && purgatorySet.has(k)) &&
+        !isItemMutedInView(it, "ALL", folderRules, { bypassFolderRules })
+      ) {
         m.set(k, it);
       }
     }
     return m;
-  }, [rawItems, purgatorySet]);
+  }, [rawItems, purgatorySet, folderRules, bypassFolderRules]);
 
   const audioLiveMap = useMemo(() => {
     const m = new Map();
     for (let i = 0; i < audioTracks.length; i += 1) {
       const it = audioTracks[i];
       const k = itemKey(it);
-      if (k && !(purgatorySet && purgatorySet.has(k))) {
+      if (
+        k &&
+        !(purgatorySet && purgatorySet.has(k)) &&
+        !isItemMutedInView(it, "ALL", folderRules, { bypassFolderRules })
+      ) {
         m.set(k, it);
       }
     }
     return m;
-  }, [audioTracks, purgatorySet]);
+  }, [audioTracks, purgatorySet, folderRules, bypassFolderRules]);
 
   const resolveGroupsForWorld = useCallback(
     (rawGroups, itemMap, world, searchStr) => {

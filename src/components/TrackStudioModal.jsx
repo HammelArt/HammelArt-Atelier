@@ -36,7 +36,11 @@ import { FavMark } from "../utils/curation";
 import { audioController, formatAudioTime, getAudioCoverUrl, useAudioPlayer } from "../utils/audioPlayer";
 import { openWorkflowInComfyRequest, saveWorkflowToComfyDialogRequest } from "../utils/comfyBridge";
 import { itemKey } from "../utils/lightboxFlight";
-import { parseLrcLyrics } from "../utils/lyricsSync";
+import {
+  applyTrackLrcOffsetUpdate,
+  formatOffsetSec,
+  parseLrcLyrics,
+} from "../utils/lyricsSync";
 import { isValidSunoSongUrl, resolveSunoBrowserUrl } from "../utils/radialBuilders";
 
 const ADV_LOCK_KEY = "hm_track_studio_advanced_v1";
@@ -130,6 +134,7 @@ export function TrackStudioModal({
   onRevealTrack,
   onPrioritizeTrack,
   onOpenSunoGuide,
+  onOpenMonitorLyrics,
 }) {
   const audioPlayer = useAudioPlayer();
   const [advancedMode, setAdvancedMode] = useState(() => loadAdvancedLock());
@@ -620,6 +625,25 @@ export function TrackStudioModal({
     [detail?.synced_lyrics]
   );
 
+  const nudgeLrcOffset = useCallback(
+    (deltaMs) => {
+      if (!track || !detail?.has_lrc_sidecar || lrcBusy) return;
+      const nextMs = (parsedSyncedLrc?.offsetMs || 0) + deltaMs;
+      applyTrackLrcOffsetUpdate(track, detail, nextMs, {
+        onLocalUpdate: (optimisticDetail) => {
+          setDetail(optimisticDetail);
+          onTrackUpdated?.(track, track.id, optimisticDetail);
+        },
+        onSaved: (snapTrack, savedDetail) => {
+          setDetail((prev) => (prev && track?.id === snapTrack.id ? savedDetail : prev));
+          onTrackUpdated?.(snapTrack, snapTrack.id, savedDetail);
+        },
+        onError: (msg) => curation?.showToast?.(msg),
+      });
+    },
+    [track, detail, lrcBusy, parsedSyncedLrc?.offsetMs, onTrackUpdated, curation]
+  );
+
   const runFetchSunoWordSync = useCallback(async () => {
     if (!track || lrcBusy) return;
     setLrcBusy(true);
@@ -1091,6 +1115,42 @@ export function TrackStudioModal({
               </button>
             )}
           </div>
+          {hasSidecar && parsedSyncedLrc.synced && (
+            <div className="hm-lrc-offset-pill" role="group" aria-label="Lyric timing offset and monitor">
+              <button
+                type="button"
+                className="hm-lrc-offset-step"
+                disabled={lrcBusy}
+                onClick={() => nudgeLrcOffset(-100)}
+                title="Shift lyrics 0.1s earlier (-100ms)"
+              >
+                −
+              </button>
+              <button
+                type="button"
+                className={`hm-lrc-offset-val is-monitor-link ${
+                  parsedSyncedLrc.offsetMs !== 0 ? "is-tweaked" : ""
+                }`}
+                disabled={lrcBusy}
+                onClick={() => onOpenMonitorLyrics?.(track, tracksList)}
+                title={`Open in Lyrics Monitor to tune live (${
+                  parsedSyncedLrc.offsetMs > 0 ? "+" : ""
+                }${parsedSyncedLrc.offsetMs || 0}ms)`}
+              >
+                <Play size={9} fill="currentColor" />
+                <span>{formatOffsetSec(parsedSyncedLrc.offsetMs)}</span>
+              </button>
+              <button
+                type="button"
+                className="hm-lrc-offset-step"
+                disabled={lrcBusy}
+                onClick={() => nudgeLrcOffset(100)}
+                title="Shift lyrics 0.1s later (+100ms)"
+              >
+                +
+              </button>
+            </div>
+          )}
           <button
             type="button"
             className="hm-ts-suno-fetch-btn"

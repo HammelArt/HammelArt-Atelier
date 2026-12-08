@@ -2588,16 +2588,58 @@ def fetch_suno_aligned_lyrics(
     }
 
 
-def write_sidecar_lrc_for_track(audio_file_path: str, lrc_text: str) -> Dict[str, Any]:
+_LRC_OFFSET_LINE_RE = re.compile(r"^\[offset:([+-]?\d+)\]\s*$", re.IGNORECASE)
+_LRC_HEADER_LINE_RE = re.compile(r"^\[(?:ti|ar|al|au|by|re|ve|length|id|la):.*\]\s*$", re.IGNORECASE)
+
+
+def _extract_lrc_offset_ms(lrc_text: str) -> int:
+    for line in str(lrc_text or "").splitlines():
+        m = _LRC_OFFSET_LINE_RE.match(line.strip())
+        if m:
+            try:
+                return max(-15000, min(15000, int(m.group(1))))
+            except ValueError:
+                pass
+    return 0
+
+
+def _apply_lrc_offset_header(lrc_text: str, offset_ms: int) -> str:
+    clamped = max(-15000, min(15000, int(round(offset_ms))))
+    raw_lines = str(lrc_text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    filtered: List[str] = [ln for ln in raw_lines if not _LRC_OFFSET_LINE_RE.match(ln.strip())]
+    if clamped == 0:
+        return "\n".join(filtered).strip() + "\n"
+
+    insert_at = 0
+    for idx, ln in enumerate(filtered):
+        if _LRC_HEADER_LINE_RE.match(ln.strip()):
+            insert_at = idx + 1
+        elif ln.strip():
+            break
+    filtered.insert(insert_at, f"[offset:{clamped}]")
+    return "\n".join(filtered).strip() + "\n"
+
+
+def write_sidecar_lrc_for_track(audio_file_path: str, lrc_text: str, preserve_offset: bool = False) -> Dict[str, Any]:
     """Atomically write companion <stem>.lrc next to audio_file_path."""
     lock = _get_audio_file_lock(audio_file_path)
     with lock:
         existing = _find_sidecar_lrc_path(audio_file_path)
+        payload_text = str(lrc_text or "")
+        if preserve_offset and existing:
+            try:
+                with open(existing, "rb") as ef:
+                    prev_text = ef.read().decode("utf-8", errors="replace")
+                prev_offset = _extract_lrc_offset_ms(prev_text)
+                if prev_offset != 0 and _extract_lrc_offset_ms(payload_text) == 0:
+                    payload_text = _apply_lrc_offset_header(payload_text, prev_offset)
+            except Exception:
+                pass
         target = existing or (os.path.splitext(audio_file_path)[0] + ".lrc")
         tmp = f"{target}.{os.getpid()}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-                f.write(lrc_text)
+                f.write(payload_text)
             os.replace(tmp, target)
         finally:
             if os.path.exists(tmp):
@@ -2606,6 +2648,40 @@ def write_sidecar_lrc_for_track(audio_file_path: str, lrc_text: str) -> Dict[str
                 except Exception:
                     pass
     return {"ok": True, "lrc_filename": os.path.basename(target)}
+
+
+def set_sidecar_lrc_offset(audio_file_path: str, offset_ms: int) -> Dict[str, Any]:
+    """Update or remove [offset:ms] inside existing sibling <stem>.lrc atomically."""
+    clamped = max(-15000, min(15000, int(round(offset_ms))))
+    lock = _get_audio_file_lock(audio_file_path)
+    with lock:
+        existing = _find_sidecar_lrc_path(audio_file_path)
+        if not existing:
+            raise FileNotFoundError("No companion .lrc file exists for this track")
+        with open(existing, "rb") as f:
+            raw = f.read()
+        current_text = ""
+        for enc in ("utf-8-sig", "utf-8", "latin-1"):
+            try:
+                current_text = raw.decode(enc)
+                break
+            except UnicodeDecodeError:
+                continue
+        if not current_text:
+            current_text = raw.decode("utf-8", errors="replace")
+        updated_text = _apply_lrc_offset_header(current_text, clamped)
+        tmp = f"{existing}.{os.getpid()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+                f.write(updated_text)
+            os.replace(tmp, existing)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
+    return {"ok": True, "lrc_filename": os.path.basename(existing), "offset_ms": clamped}
 
 
 def delete_sidecar_lrc_for_track(audio_file_path: str) -> Dict[str, Any]:

@@ -269,6 +269,7 @@ from backend.audio_indexer import (  # noqa: E402
     fetch_suno_song_metadata,
     normalize_lrc_or_suno_json,
     read_audio_track_detail,
+    set_sidecar_lrc_offset,
     write_audio_track_cover,
     write_audio_track_tags,
     write_sidecar_lrc_for_track,
@@ -3352,7 +3353,7 @@ def create_app(
         if not res.get("ok"):
             return web.json_response(res, status=401 if res.get("needs_auth") else 400)
 
-        written = await asyncio.to_thread(write_sidecar_lrc_for_track, full_path, res["lrc_text"])
+        written = await asyncio.to_thread(write_sidecar_lrc_for_track, full_path, res["lrc_text"], True)
         updated_detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
         return web.json_response(
             sanitize_json_value({
@@ -3397,6 +3398,43 @@ def create_app(
                 "lrc_filename": written.get("lrc_filename"),
                 "line_count": line_count,
                 "word_count": word_count,
+                "detail": updated_detail,
+            }),
+            dumps=lambda obj: json.dumps(obj, allow_nan=False),
+        )
+
+    @routes.post("/api/audio/lrc/offset")
+    async def api_audio_lrc_offset(request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+        if not isinstance(body, dict):
+            return web.json_response({"ok": False, "error": "Expected JSON object"}, status=400)
+        _, _sub, _fn, full_path, cover_path, err_msg = await asyncio.to_thread(
+            _resolve_track_file_and_cover, body
+        )
+        if err_msg:
+            return web.json_response({"ok": False, "error": err_msg}, status=404 if "not found" in err_msg else 400)
+
+        try:
+            offset_ms = int(round(float(body.get("offset_ms", 0))))
+        except (TypeError, ValueError):
+            return web.json_response({"ok": False, "error": "Invalid offset_ms value"}, status=400)
+
+        try:
+            res = await asyncio.to_thread(set_sidecar_lrc_offset, full_path, offset_ms)
+        except FileNotFoundError as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=404)
+        except Exception as exc:
+            return web.json_response({"ok": False, "error": str(exc)}, status=400)
+
+        updated_detail = await asyncio.to_thread(read_audio_track_detail, full_path, cover_path)
+        return web.json_response(
+            sanitize_json_value({
+                "ok": True,
+                "offset_ms": res.get("offset_ms", 0),
+                "lrc_filename": res.get("lrc_filename", ""),
                 "detail": updated_detail,
             }),
             dumps=lambda obj: json.dumps(obj, allow_nan=False),

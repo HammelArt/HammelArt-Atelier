@@ -31,7 +31,13 @@ import {
   useAudioPlayer,
 } from "../utils/audioPlayer";
 import { FavMark } from "../utils/curation";
-import { findActiveLyricIndex, findActiveWordState, parseLrcLyrics } from "../utils/lyricsSync";
+import {
+  applyTrackLrcOffsetUpdate,
+  findActiveLyricIndex,
+  findActiveWordState,
+  formatOffsetSec,
+  parseLrcLyrics,
+} from "../utils/lyricsSync";
 import { openExternalUrlRequest, resolveSunoBrowserUrl } from "../utils/radialBuilders";
 import { rhythmBrain, updatePctTextNode } from "../utils/rhythmBrain";
 import { PlaylistQueueWing } from "./PlaylistQueueWing";
@@ -76,7 +82,9 @@ export function BigAudioPlayerModal({
   allTracks = [],
   playlists = [],
   requestedQueueTab = null,
+  requestedMonitorTab = null,
   trackRevision = null,
+  onTrackUpdated = null,
 }) {
   const player = useAudioPlayer();
   const track = player.currentTrack || (allTracks.length > 0 ? allTracks[0] : null);
@@ -116,6 +124,11 @@ export function BigAudioPlayerModal({
       window.localStorage.setItem(MONITOR_MODE_KEY, mode);
     } catch {}
   }, []);
+
+  useEffect(() => {
+    if (!requestedMonitorTab?.nonce || !requestedMonitorTab?.mode) return;
+    updateMonitorMode(requestedMonitorTab.mode);
+  }, [requestedMonitorTab?.nonce, requestedMonitorTab?.mode, updateMonitorMode]);
 
   const toggleRackOpen = useCallback(() => {
     setRackOpen((prev) => {
@@ -249,14 +262,41 @@ export function BigAudioPlayerModal({
     [activeLine, effectiveLyricTime]
   );
   const showWordStage = Boolean(parsedLyrics.hasWordTiming && lyricsViewMode === "stage");
+  const canAdjustLrcOffset = Boolean(parsedLyrics.synced && detail?.has_lrc_sidecar && track?.filename);
 
-  // Auto-scroll active synced lyric line gently inside Full Scroll container
+  const setTrackLrcOffset = useCallback(
+    (nextMs) => {
+      if (!canAdjustLrcOffset || !detail) return;
+      applyTrackLrcOffsetUpdate(track, detail, nextMs, {
+        onLocalUpdate: (optimisticDetail) => {
+          setDetailByTrackId((prev) => ({ ...prev, [trackId]: optimisticDetail }));
+          onTrackUpdated?.(track, trackId, optimisticDetail);
+        },
+        onSaved: (snapTrack, savedDetail) => {
+          const sid = snapTrack.id || trackId;
+          setDetailByTrackId((prev) => ({ ...prev, [sid]: savedDetail }));
+          onTrackUpdated?.(snapTrack, sid, savedDetail);
+        },
+        onError: (msg) => curation?.showToast?.(msg),
+      });
+    },
+    [canAdjustLrcOffset, detail, track, trackId, onTrackUpdated, curation]
+  );
+
+  // Auto-scroll active synced lyric line gently inside ONLY the scroll list container (never outer monitor)
   useEffect(() => {
     if (!isOpen || monitorMode !== "lyrics" || showWordStage || activeLyricIdx < 0) return;
+    const container = lyricsScrollRef.current;
     const el = activeLineRef.current;
-    if (el && typeof el.scrollIntoView === "function") {
-      el.scrollIntoView({ block: "center", behavior: "smooth" });
-    }
+    if (!container || !el || typeof container.scrollTo !== "function") return;
+    const cRect = container.getBoundingClientRect();
+    const eRect = el.getBoundingClientRect();
+    const nextTop =
+      container.scrollTop + (eRect.top - cRect.top) - (cRect.height / 2 - eRect.height / 2);
+    container.scrollTo({
+      top: Math.max(0, nextTop),
+      behavior: "smooth",
+    });
   }, [isOpen, monitorMode, showWordStage, activeLyricIdx]);
 
   // Live Web Audio Spectrum Monitor rAF loop (active ONLY when monitorMode === "spectrum" & modal open)
@@ -715,24 +755,69 @@ export function BigAudioPlayerModal({
                           {detail?.style_prompt || track?.style_prompt}
                         </span>
                       )}
-                      {parsedLyrics.hasWordTiming && (
-                        <div className="hm-bp-lyric-mode-toggle" role="group" aria-label="Lyric view mode">
-                          <button
-                            type="button"
-                            className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "stage" ? "active" : ""}`}
-                            onClick={() => setLyricsViewMode("stage")}
-                            title="Cinematic word-by-word pop view"
-                          >
-                            Stage
-                          </button>
-                          <button
-                            type="button"
-                            className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "full" ? "active" : ""}`}
-                            onClick={() => setLyricsViewMode("full")}
-                            title="Full scrolling lyric sheet"
-                          >
-                            Full
-                          </button>
+                      {(canAdjustLrcOffset || parsedLyrics.hasWordTiming) && (
+                        <div className="hm-bp-lyrics-controls">
+                          {canAdjustLrcOffset && (
+                            <div className="hm-lrc-offset-pill" role="group" aria-label="Lyric timing offset">
+                              <button
+                                type="button"
+                                className="hm-lrc-offset-step"
+                                onClick={() => setTrackLrcOffset((parsedLyrics.offsetMs || 0) - 100)}
+                                title="Shift lyrics 0.1s earlier (-100ms)"
+                              >
+                                −
+                              </button>
+                              <button
+                                type="button"
+                                className={`hm-lrc-offset-val ${
+                                  parsedLyrics.offsetMs !== 0 ? "is-tweaked" : ""
+                                }`}
+                                onClick={() => {
+                                  if (parsedLyrics.offsetMs !== 0) {
+                                    setTrackLrcOffset(0);
+                                    curation?.showToast?.("Reset lyric timing offset to 0.0s");
+                                  }
+                                }}
+                                title={
+                                  parsedLyrics.offsetMs !== 0
+                                    ? `Click to reset sync offset (${
+                                        parsedLyrics.offsetMs > 0 ? "+" : ""
+                                      }${parsedLyrics.offsetMs}ms → 0ms)`
+                                    : "Lyric sync offset (0.0s) · tap − or + to nudge live"
+                                }
+                              >
+                                {formatOffsetSec(parsedLyrics.offsetMs)}
+                              </button>
+                              <button
+                                type="button"
+                                className="hm-lrc-offset-step"
+                                onClick={() => setTrackLrcOffset((parsedLyrics.offsetMs || 0) + 100)}
+                                title="Shift lyrics 0.1s later (+100ms)"
+                              >
+                                +
+                              </button>
+                            </div>
+                          )}
+                          {parsedLyrics.hasWordTiming && (
+                            <div className="hm-bp-lyric-mode-toggle" role="group" aria-label="Lyric view mode">
+                              <button
+                                type="button"
+                                className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "stage" ? "active" : ""}`}
+                                onClick={() => setLyricsViewMode("stage")}
+                                title="Cinematic word-by-word pop view"
+                              >
+                                Stage
+                              </button>
+                              <button
+                                type="button"
+                                className={`hm-bp-lyric-mode-btn ${lyricsViewMode === "full" ? "active" : ""}`}
+                                onClick={() => setLyricsViewMode("full")}
+                                title="Full scrolling lyric sheet"
+                              >
+                                Full
+                              </button>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>

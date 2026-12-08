@@ -24,6 +24,8 @@ import {
   AlertTriangle,
   Eye,
   EyeOff,
+  Ban,
+  ShieldOff,
   Image as ImageIcon,
   Music2,
   Copy,
@@ -36,52 +38,125 @@ import {
   rootSupportsWorld,
   toScopedPath,
 } from "../utils/folderTree";
+import {
+  isItemMutedInView,
+  resolveEffectiveRule,
+  summarizeFolderRules,
+} from "../utils/folderRules";
 import { itemKey } from "../utils/lightboxFlight";
 import { FavMark, useCuration } from "../utils/curation";
 
-function MetricToggleChip({ metricMode, count, sizeMb, onToggle }) {
+function MetricToggleChip({
+  metricMode,
+  count,
+  sizeMb,
+  mutedCount = 0,
+  mutedSizeMb = 0,
+  onToggle,
+}) {
+  const hasMuted = mutedCount > 0;
+  const countTooltip = hasMuted
+    ? `${count} active • ${mutedCount} muted (${formatCompactFolderSize(sizeMb)} active • ${formatCompactFolderSize(mutedSizeMb)} muted) — click to toggle`
+    : `${count} renders (${formatCompactFolderSize(sizeMb)}) — click to show disk size`;
+  const sizeTooltip = hasMuted
+    ? `${formatCompactFolderSize(sizeMb)} active • ${formatCompactFolderSize(mutedSizeMb)} muted (${count} active • ${mutedCount} muted) — click to toggle`
+    : `${formatCompactFolderSize(sizeMb)} (${count} renders) — click to show count (#)`;
+
   return (
     <button
       type="button"
-      className={`hm-sb-count is-interactive ${metricMode === "size" ? "is-size" : ""}`}
+      className={`hm-sb-count is-interactive ${metricMode === "size" ? "is-size" : ""} ${
+        hasMuted ? "has-muted-extra" : ""
+      }`}
       onClick={(e) => {
         e.stopPropagation();
         onToggle?.();
       }}
-      title={
-        metricMode === "size"
-          ? `${formatCompactFolderSize(sizeMb)} (${count} renders) — click to show count (#)`
-          : `${count} renders (${formatCompactFolderSize(sizeMb)}) — click to show disk size`
-      }
+      title={metricMode === "size" ? sizeTooltip : countTooltip}
       aria-label="Toggle between folder render count and disk size"
     >
-      {metricMode === "size" ? formatCompactFolderSize(sizeMb) : count}
+      {metricMode === "size" ? (
+        hasMuted ? (
+          <>
+            {formatCompactFolderSize(sizeMb)}
+            <span className="hm-sb-muted-count"> ({formatCompactFolderSize(mutedSizeMb)})</span>
+          </>
+        ) : (
+          formatCompactFolderSize(sizeMb)
+        )
+      ) : hasMuted ? (
+        <>
+          {count}
+          <span className="hm-sb-muted-count"> ({mutedCount})</span>
+        </>
+      ) : (
+        count
+      )}
     </button>
   );
 }
 
-const HIDDEN_FOLDERS_KEY = "argon_cb_hidden_folders_v1";
-
-function loadHiddenFoldersSet() {
-  try {
-    const raw = window.localStorage.getItem(HIDDEN_FOLDERS_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw);
-      if (Array.isArray(parsed)) return new Set(parsed.map(String));
-    }
-  } catch {}
-  return new Set();
-}
-
-function countHiddenNodes(nodes = [], hiddenSet) {
-  if (!hiddenSet || hiddenSet.size === 0 || !nodes?.length) return 0;
+function countHiddenNodes(nodes = [], hideMap, rootId = "root_1") {
+  if (!hideMap || !nodes?.length) return 0;
   let total = 0;
   for (const n of nodes) {
     const key = n.scopedPath || n.path;
-    if (hiddenSet.has(key)) total += 1;
-    if (n.children?.length) total += countHiddenNodes(n.children, hiddenSet);
+    if (resolveEffectiveRule(key, hideMap, n.rootId || rootId).effective) total += 1;
+    if (n.children?.length) total += countHiddenNodes(n.children, hideMap, rootId);
   }
   return total;
+}
+
+function subtreeHasVisibleBranch(node, hideMap, showHidden, q = "", rootId = "root_1") {
+  if (!node) return false;
+  const key = node.scopedPath || node.path;
+  const rid = node.rootId || rootId;
+  const effHide = resolveEffectiveRule(key, hideMap, rid).effective;
+  const nodeVisibleByHide = showHidden || !effHide;
+  const matchesQ =
+    !q ||
+    node.name.toLowerCase().includes(q) ||
+    node.path.toLowerCase().includes(q);
+  if (nodeVisibleByHide && matchesQ) return true;
+  if (Array.isArray(node.children)) {
+    return node.children.some((c) => subtreeHasVisibleBranch(c, hideMap, showHidden, q, rid));
+  }
+  return false;
+}
+
+function annotateMuteMetricsOnTree(rootNode, muteMap, bypassFolderRules, rootId = "root_1") {
+  const walk = (n) => {
+    let activeC = 0;
+    let activeMb = 0;
+    let mutedC = 0;
+    let mutedMb = 0;
+    const isMutedSelf =
+      !bypassFolderRules &&
+      !n.isVirtualRoot &&
+      resolveEffectiveRule(n.scopedPath || n.path, muteMap, n.rootId || rootId).effective;
+    if (isMutedSelf) {
+      mutedC += n.directCount || 0;
+      mutedMb += n.directSizeMb || 0;
+    } else {
+      activeC += n.directCount || 0;
+      activeMb += n.directSizeMb || 0;
+    }
+    if (Array.isArray(n.children)) {
+      for (const ch of n.children) {
+        const res = walk(ch);
+        activeC += res.activeCount;
+        activeMb += res.activeSizeMb;
+        mutedC += res.mutedCount;
+        mutedMb += res.mutedSizeMb;
+      }
+    }
+    n.activeCount = activeC;
+    n.activeSizeMb = activeMb;
+    n.mutedCount = mutedC;
+    n.mutedSizeMb = mutedMb;
+    return { activeCount: activeC, activeSizeMb: activeMb, mutedCount: mutedC, mutedSizeMb: mutedMb };
+  };
+  return walk(rootNode);
 }
 
 function SidebarTreeNode({
@@ -109,15 +184,29 @@ function SidebarTreeNode({
   onCancelRename,
   ctxTargetKey = "",
   onOpenContextMenu,
-  hiddenSet = null,
+  folderRules = null,
   showHidden = false,
-  parentHidden = false,
+  bypassFolderRules = false,
 }) {
   const nodeKey = node.scopedPath || node.path;
-  const isHiddenSelf = Boolean(hiddenSet && hiddenSet.has(nodeKey));
-  const isHiddenNode = isHiddenSelf || parentHidden;
+  const hideMap = folderRules?.hide || {};
+  const muteMap = folderRules?.mute || {};
+  const effHide = resolveEffectiveRule(nodeKey, hideMap, node.rootId);
+  const effMute = resolveEffectiveRule(nodeKey, muteMap, node.rootId);
+  const isHiddenNode = effHide.effective;
+  const isMutedNode = effMute.effective;
+  const revealHidden = Boolean(showHidden || bypassFolderRules);
+
   const hasChildren = Boolean(node.children && node.children.length > 0);
-  const isExpanded = expandedSet.has(nodeKey) || Boolean(filterText.trim());
+  const q = filterText.trim().toLowerCase();
+
+  const childHasVisibleDescendant = useMemo(() => {
+    if (!hasChildren) return false;
+    return node.children.some((c) => subtreeHasVisibleBranch(c, hideMap, revealHidden, q, node.rootId));
+  }, [hasChildren, node.children, node.rootId, hideMap, revealHidden, q]);
+
+  const isBridgeOnly = Boolean(isHiddenNode && !revealHidden && childHasVisibleDescendant);
+  const isExpanded = expandedSet.has(nodeKey) || Boolean(q) || isBridgeOnly;
   const isExactActive = activeScopedSpec === nodeKey;
   const isHoverOwner = Boolean(hoverGlowKeys && hoverGlowKeys.has(nodeKey));
   const isDropHot = staticDroppable && dropAllowed && isDraggingFiles && dragHoverTarget === nodeKey;
@@ -131,22 +220,13 @@ function SidebarTreeNode({
     renamingNode.path === node.path;
   const isCtxTarget = ctxTargetKey === nodeKey;
 
-  const q = filterText.trim().toLowerCase();
   const visible = useMemo(() => {
-    if (isHiddenNode && !showHidden) return false;
+    if (isHiddenNode && !revealHidden) {
+      return childHasVisibleDescendant;
+    }
     if (!q) return true;
-    const check = (n, inheritedHidden) => {
-      const nKey = n.scopedPath || n.path;
-      const nHidden = inheritedHidden || Boolean(hiddenSet && hiddenSet.has(nKey));
-      if (nHidden && !showHidden) return false;
-      return (
-        n.name.toLowerCase().includes(q) ||
-        n.path.toLowerCase().includes(q) ||
-        Boolean(n.children && n.children.some((c) => check(c, nHidden)))
-      );
-    };
-    return check(node, parentHidden);
-  }, [node, q, isHiddenNode, showHidden, hiddenSet, parentHidden]);
+    return subtreeHasVisibleBranch(node, hideMap, revealHidden, q, node.rootId);
+  }, [node, q, isHiddenNode, revealHidden, hideMap, childHasVisibleDescendant]);
 
   if (!visible) return null;
 
@@ -159,7 +239,9 @@ function SidebarTreeNode({
           isDropHot ? "is-drop-hot" : ""
         } ${staticDroppable && isDraggingFiles && !dropAllowed ? "is-drop-disabled" : ""} ${
           isCtxTarget ? "is-ctx-target" : ""
-        } ${isHiddenNode ? "is-hidden-folder" : ""}`}
+        } ${isHiddenNode ? "is-hidden-folder" : ""} ${
+          isMutedNode ? "is-muted-folder" : ""
+        } ${isBridgeOnly ? "is-hidden-bridge" : ""}`}
         style={{ paddingLeft: `${8 + depth * 14}px` }}
         data-drop-folder={staticDroppable && dropAllowed ? nodeKey : undefined}
         onContextMenu={(e) => {
@@ -240,15 +322,32 @@ function SidebarTreeNode({
                 <Folder size={13} className="hm-sb-ficon" />
               )}
               <span className="hm-sb-name">{node.name}</span>
-              {isHiddenSelf && showHidden && (
-                <EyeOff size={10} className="hm-sb-hidden-mark" title="Hidden in tree" />
+              {isMutedNode && (
+                <Ban
+                  size={10}
+                  className={`hm-sb-muted-mark ${effMute.inherited ? "is-inherited" : ""}`}
+                  title={
+                    effMute.inherited
+                      ? "Muted from feed (inherited — click folder to peek or right-click to unmute)"
+                      : "Muted from feed (click folder to peek)"
+                  }
+                />
+              )}
+              {isHiddenNode && (revealHidden || isBridgeOnly) && (
+                <EyeOff
+                  size={10}
+                  className={`hm-sb-hidden-mark ${effHide.inherited ? "is-inherited" : ""}`}
+                  title={effHide.inherited ? "Hidden in tree (inherited)" : "Hidden in tree"}
+                />
               )}
             </button>
 
             <MetricToggleChip
               metricMode={metricMode}
-              count={node.totalCount}
-              sizeMb={node.totalSizeMb}
+              count={node.activeCount ?? node.totalCount}
+              sizeMb={node.activeSizeMb ?? node.totalSizeMb}
+              mutedCount={node.mutedCount || 0}
+              mutedSizeMb={node.mutedSizeMb || 0}
               onToggle={onToggleMetricMode}
             />
           </>
@@ -287,9 +386,9 @@ function SidebarTreeNode({
                 onCancelRename={onCancelRename}
                 ctxTargetKey={ctxTargetKey}
                 onOpenContextMenu={onOpenContextMenu}
-                hiddenSet={hiddenSet}
+                folderRules={folderRules}
                 showHidden={showHidden}
-                parentHidden={isHiddenNode}
+                bypassFolderRules={bypassFolderRules}
               />
             ))}
         </div>
@@ -389,7 +488,9 @@ export default function FolderSidebar({
   const [collapsedRoots, setCollapsedRoots] = useState(() =>
     loadStoredStringSet(SB_COLLAPSED_ROOTS_KEY)
   );
-  const [hiddenFolders, setHiddenFolders] = useState(loadHiddenFoldersSet);
+  const folderRules = curation?.folderRules || { hide: {}, mute: {} };
+  const bypassFolderRules = Boolean(curation?.bypassFolderRules);
+  const rulesSummary = useMemo(() => summarizeFolderRules(folderRules), [folderRules]);
   const [showHiddenRoots, setShowHiddenRoots] = useState(() => new Set());
   const [createTarget, setCreateTarget] = useState(null); // { rootId, parentSub }
   const [newFolderName, setNewFolderName] = useState("");
@@ -442,16 +543,43 @@ export default function FolderSidebar({
     return worldSourceItems.filter((it) => !purgatorySet.has(itemKey(it)));
   }, [worldSourceItems, purgatorySet]);
 
-  const { favCount, favSizeMb, liveSizeMb, purgatorySizeMb } = useMemo(() => {
-    let lSize = 0;
-    let fCount = 0;
-    let fSize = 0;
+  const {
+    favCount,
+    favMutedCount,
+    favSizeMb,
+    favMutedSizeMb,
+    liveActiveCount,
+    liveMutedCount,
+    liveActiveSizeMb,
+    liveMutedSizeMb,
+    purgatorySizeMb,
+  } = useMemo(() => {
+    let lActiveC = 0;
+    let lMutedC = 0;
+    let lActiveSize = 0;
+    let lMutedSize = 0;
+    let fActiveC = 0;
+    let fMutedC = 0;
+    let fActiveSize = 0;
+    let fMutedSize = 0;
     for (const it of liveItems) {
       const sz = Number(it?.file_size_mb) || 0;
-      lSize += sz;
+      const muted = isItemMutedInView(it, "ALL", folderRules, { bypassFolderRules });
+      if (muted) {
+        lMutedC += 1;
+        lMutedSize += sz;
+      } else {
+        lActiveC += 1;
+        lActiveSize += sz;
+      }
       if (favSet && favSet.has(itemKey(it))) {
-        fCount += 1;
-        fSize += sz;
+        if (muted) {
+          fMutedC += 1;
+          fMutedSize += sz;
+        } else {
+          fActiveC += 1;
+          fActiveSize += sz;
+        }
       }
     }
     let pSize = 0;
@@ -462,8 +590,18 @@ export default function FolderSidebar({
         }
       }
     }
-    return { favCount: fCount, favSizeMb: fSize, liveSizeMb: lSize, purgatorySizeMb: pSize };
-  }, [liveItems, worldSourceItems, favSet, purgatorySet]);
+    return {
+      favCount: fActiveC,
+      favMutedCount: fMutedC,
+      favSizeMb: fActiveSize,
+      favMutedSizeMb: fMutedSize,
+      liveActiveCount: lActiveC,
+      liveMutedCount: lMutedC,
+      liveActiveSizeMb: lActiveSize,
+      liveMutedSizeMb: lMutedSize,
+      purgatorySizeMb: pSize,
+    };
+  }, [liveItems, worldSourceItems, favSet, purgatorySet, folderRules, bypassFolderRules]);
 
   const rootSections = useMemo(() => {
     const vLive =
@@ -489,10 +627,32 @@ export default function FolderSidebar({
       );
       const extras = (useAudio ? audioFoldersByRoot?.[r.id] : extraFoldersByRoot?.[r.id]) || [];
       const built = buildMultiRootTrees(baseItems, [{ ...r, kind }], { [r.id]: extras });
-      if (built[0]) out.push(built[0]);
+      if (built[0]) {
+        const metrics = annotateMuteMetricsOnTree(
+          built[0].tree.rootNode,
+          folderRules?.mute,
+          bypassFolderRules,
+          r.id
+        );
+        built[0].activeCount = metrics.activeCount;
+        built[0].activeSizeMb = metrics.activeSizeMb;
+        built[0].mutedCount = metrics.mutedCount;
+        built[0].mutedSizeMb = metrics.mutedSizeMb;
+        out.push(built[0]);
+      }
     }
     return out;
-  }, [roots, rawItems, audioTracks, extraFoldersByRoot, audioFoldersByRoot, purgatorySet, activeWorld]);
+  }, [
+    roots,
+    rawItems,
+    audioTracks,
+    extraFoldersByRoot,
+    audioFoldersByRoot,
+    purgatorySet,
+    activeWorld,
+    folderRules,
+    bypassFolderRules,
+  ]);
 
   const defaultRootId = roots[0]?.id || rootSections[0]?.root?.id || "root_1";
 
@@ -655,12 +815,6 @@ export default function FolderSidebar({
       localStorage.setItem(SB_METRIC_KEY, metricMode);
     } catch {}
   }, [metricMode]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(HIDDEN_FOLDERS_KEY, JSON.stringify([...hiddenFolders]));
-    } catch {}
-  }, [hiddenFolders]);
 
   useEffect(() => {
     return () => {
@@ -901,7 +1055,7 @@ export default function FolderSidebar({
     if (res?.ok) {
       if (res.oldScoped && res.newScoped) {
         setExpandedSet((prev) => remapScopedSet(prev, res.oldScoped, res.newScoped));
-        setHiddenFolders((prev) => remapScopedSet(prev, res.oldScoped, res.newScoped));
+        curation?.remapFolderRules?.(res.oldScoped, res.newScoped);
       }
       setRenamingNode(null);
     }
@@ -920,20 +1074,12 @@ export default function FolderSidebar({
     });
   };
 
-  const toggleHideFolder = (node) => {
+  const applyFolderRuleAction = (node, patch, toastText) => {
     setCtxMenu(null);
     if (!node || node.isVirtualRoot) return;
     const key = node.scopedPath || `${node.rootId}::${node.path}`;
-    const wasHidden = hiddenFolders.has(key);
-    setHiddenFolders((prev) => {
-      const next = new Set(prev);
-      if (wasHidden) next.delete(key);
-      else next.add(key);
-      return next;
-    });
-    curation?.showToast?.(
-      wasHidden ? `Unhid "${node.name}" in tree` : `Hid "${node.name}" from tree`
-    );
+    curation?.updateFolderRules?.(key, patch, node.rootId || defaultRootId);
+    if (toastText) curation?.showToast?.(toastText);
   };
 
   const handleRequestDeleteFolder = async (node) => {
@@ -946,7 +1092,7 @@ export default function FolderSidebar({
     const res = await onDeleteFolder(node.path, node.rootId, false);
     if (res?.ok) {
       const scoped = node.scopedPath || `${node.rootId}::${node.path}`;
-      setHiddenFolders((prev) => remapScopedSet(prev, scoped, null));
+      curation?.remapFolderRules?.(scoped, null);
     } else if (res?.needsConfirm) {
       setPendingDeleteNode({
         node,
@@ -966,7 +1112,7 @@ export default function FolderSidebar({
       const res = await onDeleteFolder(targetNode.path, targetNode.rootId, true);
       if (res?.ok) {
         const scoped = targetNode.scopedPath || `${targetNode.rootId}::${targetNode.path}`;
-        setHiddenFolders((prev) => remapScopedSet(prev, scoped, null));
+        curation?.remapFolderRules?.(scoped, null);
         setPendingDeleteNode(null);
       }
     } finally {
@@ -1334,6 +1480,8 @@ export default function FolderSidebar({
               metricMode={metricMode}
               count={favCount}
               sizeMb={favSizeMb}
+              mutedCount={favMutedCount}
+              mutedSizeMb={favMutedSizeMb}
               onToggle={toggleMetricMode}
             />
           </div>
@@ -1394,8 +1542,8 @@ export default function FolderSidebar({
               onClick={() => onSelectSpec("ALL")}
               title={
                 multiRoot
-                  ? `Show renders across all ${rootSections.length} mounted root folders combined (${liveItems.length} renders • ${formatCompactFolderSize(liveSizeMb)})`
-                  : `Show all renders in library (${liveItems.length} renders • ${formatCompactFolderSize(liveSizeMb)})`
+                  ? `Show renders across all ${rootSections.length} mounted root folders combined (${liveActiveCount} active • ${formatCompactFolderSize(liveActiveSizeMb)})`
+                  : `Show all renders in library (${liveActiveCount} active • ${formatCompactFolderSize(liveActiveSizeMb)})`
               }
             >
               <Folder size={12} style={{ color: "var(--hm-accent-bright)" }} />
@@ -1405,12 +1553,34 @@ export default function FolderSidebar({
             </button>
             <MetricToggleChip
               metricMode={metricMode}
-              count={liveItems.length}
-              sizeMb={liveSizeMb}
+              count={liveActiveCount}
+              sizeMb={liveActiveSizeMb}
+              mutedCount={liveMutedCount}
+              mutedSizeMb={liveMutedSizeMb}
               onToggle={toggleMetricMode}
             />
           </div>
         </div>
+
+        {/* Temporary Show & Unmute Master Bypass Toggle (visible whenever any folder is hidden or muted) */}
+        {rulesSummary.hasAny && (
+          <div className="hm-sb-bypass-bar">
+            <button
+              type="button"
+              className={`hm-sb-bypass-btn ${bypassFolderRules ? "is-active" : ""}`}
+              onClick={() => curation?.toggleBypassFolderRules?.()}
+              title={
+                bypassFolderRules
+                  ? "Re-apply all saved Hide & Mute folder rules"
+                  : "Temporarily reveal all hidden folders and unmute all muted folders without erasing your rules"
+              }
+            >
+              {bypassFolderRules ? <EyeOff size={12} /> : <Eye size={12} />}
+              <span>{bypassFolderRules ? "Hide & Mute Again" : "Show & Unmute"}</span>
+              <span className="hm-sb-bypass-badge">{rulesSummary.totalCount}</span>
+            </button>
+          </div>
+        )}
 
         {/* Hierarchical Disk Folders grouped visually by Root */}
         <div className="hm-sb-sec-label">
@@ -1433,8 +1603,12 @@ export default function FolderSidebar({
             const isRootCollapsed = collapsedRoots.has(rid) && !filterText.trim();
             const isRootAllActive = activeScopedSpec === rootAllSpec;
             const isRootDropHot = isStatic && canDropHere && isDraggingFiles && dragHoverTarget === rootTopSpec;
-            const hiddenCountInRoot = countHiddenNodes(sec.tree.rootNode.children, hiddenFolders);
-            const showHidden = showHiddenRoots.has(rid);
+            const hiddenCountInRoot = countHiddenNodes(
+              sec.tree.rootNode.children,
+              folderRules?.hide,
+              rid
+            );
+            const showHidden = showHiddenRoots.has(rid) || bypassFolderRules;
 
             const handlePickInRoot = (spec, labelText, immediate = false, ev = null) => {
               if (isMatchingWorld || !onCrossModeSelect) {
@@ -1526,8 +1700,10 @@ export default function FolderSidebar({
 
                   <MetricToggleChip
                     metricMode={metricMode}
-                    count={sec.totalCount}
-                    sizeMb={sec.totalSizeMb}
+                    count={sec.activeCount ?? sec.totalCount}
+                    sizeMb={sec.activeSizeMb ?? sec.totalSizeMb}
+                    mutedCount={sec.mutedCount || 0}
+                    mutedSizeMb={sec.mutedSizeMb || 0}
                     onToggle={toggleMetricMode}
                   />
 
@@ -1675,8 +1851,9 @@ export default function FolderSidebar({
                           ctxMenu?.node ? ctxMenu.node.scopedPath || ctxMenu.node.path : ""
                         }
                         onOpenContextMenu={openContextMenu}
-                        hiddenSet={hiddenFolders}
+                        folderRules={folderRules}
                         showHidden={showHidden}
+                        bypassFolderRules={bypassFolderRules}
                       />
                     ))}
                   </div>
@@ -1876,17 +2053,71 @@ export default function FolderSidebar({
                 {!ctxMenu.node.isVirtualRoot && (() => {
                   const targetKey =
                     ctxMenu.node.scopedPath || `${ctxMenu.node.rootId}::${ctxMenu.node.path}`;
-                  const isHidden = hiddenFolders.has(targetKey);
+                  const isHidden = resolveEffectiveRule(
+                    targetKey,
+                    folderRules?.hide,
+                    ctxMenu.node.rootId
+                  ).effective;
+                  const isMuted = resolveEffectiveRule(
+                    targetKey,
+                    folderRules?.mute,
+                    ctxMenu.node.rootId
+                  ).effective;
+                  const bothActive = isHidden && isMuted;
                   return (
-                    <button
-                      type="button"
-                      role="menuitem"
-                      className="hm-sb-ctx-item"
-                      onClick={() => toggleHideFolder(ctxMenu.node)}
-                    >
-                      {isHidden ? <Eye size={13} /> : <EyeOff size={13} />}
-                      <span>{isHidden ? "Unhide in Tree" : "Hide from Tree"}</span>
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="hm-sb-ctx-item"
+                        onClick={() =>
+                          applyFolderRuleAction(
+                            ctxMenu.node,
+                            { hide: !isHidden },
+                            isHidden
+                              ? `Unhid "${ctxMenu.node.name}" in tree`
+                              : `Hid "${ctxMenu.node.name}" from tree`
+                          )
+                        }
+                      >
+                        {isHidden ? <Eye size={13} /> : <EyeOff size={13} />}
+                        <span>{isHidden ? "Unhide in Tree" : "Hide from Tree"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="hm-sb-ctx-item"
+                        onClick={() =>
+                          applyFolderRuleAction(
+                            ctxMenu.node,
+                            { mute: !isMuted },
+                            isMuted
+                              ? `Unmuted "${ctxMenu.node.name}" in feed`
+                              : `Muted "${ctxMenu.node.name}" from feed`
+                          )
+                        }
+                      >
+                        <Ban size={13} />
+                        <span>{isMuted ? "Unmute from Feed" : "Mute from Feed"}</span>
+                      </button>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        className="hm-sb-ctx-item"
+                        onClick={() =>
+                          applyFolderRuleAction(
+                            ctxMenu.node,
+                            bothActive ? { hide: false, mute: false } : { hide: true, mute: true },
+                            bothActive
+                              ? `Unmuted & unhid "${ctxMenu.node.name}"`
+                              : `Muted & hid "${ctxMenu.node.name}"`
+                          )
+                        }
+                      >
+                        {bothActive ? <Eye size={13} /> : <ShieldOff size={13} />}
+                        <span>{bothActive ? "Unmute & Unhide" : "Mute & Hide"}</span>
+                      </button>
+                    </>
                   );
                 })()}
 
