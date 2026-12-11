@@ -873,6 +873,8 @@ export default function CustomizeDrawer({
   patchSlideshow,
   patchMusic,
   onResetEngineDefaults,
+  stackBursts = false,
+  onToggleStackBursts,
 
   // Music Library state & controls
   audioRoots = [],
@@ -2302,6 +2304,15 @@ export default function CustomizeDrawer({
                   </>
                 )}
 
+                {onToggleStackBursts && classicCfg.layoutStyle !== "detail_list" && (
+                  <DrawerToggle
+                    label="Auto-Stack Bursts (×N)"
+                    hint="Collapse identical-prompt seed runs into Bento ×N stack cards in Classic"
+                    checked={Boolean(stackBursts)}
+                    onChange={() => onToggleStackBursts()}
+                  />
+                )}
+
                 <DrawerSlider
                   label="Columns"
                   hint="Cards across the grid width"
@@ -2447,6 +2458,14 @@ export default function CustomizeDrawer({
                   unit="px"
                   onChange={(v) => patchConveyor({ cornerRadius: v })}
                 />
+                {onToggleStackBursts && (
+                  <DrawerToggle
+                    label="Auto-Stack Bursts (×N)"
+                    hint="Collapse identical-prompt seed runs into Bento ×N stack cards in Conveyor"
+                    checked={Boolean(stackBursts)}
+                    onChange={() => onToggleStackBursts()}
+                  />
+                )}
                 <DrawerSlider
                   label="Circular Bend"
                   hint={

@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
-import { Pin, StickyNote, Check, X, Folder, Flame, Play } from "lucide-react";
+import { Pin, StickyNote, Check, X, Folder, Flame, Play, Layers } from "lucide-react";
 import { getThumbnailUrl, itemKey } from "../utils/lightboxFlight";
 import { DEFAULT_CARD_LABELS, FavMark, useCuration } from "../utils/curation";
 
@@ -39,6 +39,22 @@ export default function TileInner({
   const noteText = curation?.getNote?.(item) || "";
   const hasNote = Boolean(noteText);
   const favIcon = curation?.favIcon || "star";
+  const stackCount = item?._stackCount > 1 ? item._stackCount : 0;
+  const bentoPeers =
+    stackCount > 1 && Array.isArray(item?._stackItems)
+      ? item._stackItems.filter((x) => itemKey(x) !== myKey).slice(0, 6)
+      : [];
+  const isBentoStack = bentoPeers.length > 0;
+  const stackName = isBentoStack && item?._stackName ? String(item._stackName).trim() : "";
+  const heroAsp =
+    item?.aspect_ratio > 0
+      ? item.aspect_ratio
+      : item?.width && item?.height
+      ? item.width / item.height
+      : 1;
+  const isLandscapeHero = heroAsp > 1.15;
+  const hasVideoPill =
+    showMetadata && item.media_type === "video" && (curation?.videoBadgeMode || "always") !== "off";
   const labelCfg = curation?.cardLabels || DEFAULT_CARD_LABELS;
   const isRadialLocked = Boolean(curation?.radialLockedKey && curation.radialLockedKey === myKey);
   const lockedRef = useRef(false);
@@ -94,11 +110,11 @@ export default function TileInner({
     };
   }, [isRadialLocked, slotHovered]);
 
-  // Compute unfolded dimensions centered inside the fixed slot hitbox
+  // Compute unfolded dimensions centered inside the fixed slot hitbox (skipped on Bento mosaic stacks)
   let fxStyle = { borderRadius: cornerRadius };
   let isUnfolded = false;
 
-  if (uncropHover && (slotHovered || isRadialLocked) && slotW > 12 && slotH > 12) {
+  if (uncropHover && !isBentoStack && (slotHovered || isRadialLocked) && slotW > 12 && slotH > 12) {
     const natAsp =
       item.aspect_ratio > 0
         ? item.aspect_ratio
@@ -141,7 +157,7 @@ export default function TileInner({
         marginTop: `${-Math.round(slotH / 2)}px`,
       };
     }
-  } else if (uncropHover && slotW > 12 && slotH > 12) {
+  } else if (uncropHover && !isBentoStack && slotW > 12 && slotH > 12) {
     // Keep same positioning properties at rest so width/height/margin animate smoothly
     fxStyle = {
       borderRadius: cornerRadius,
@@ -155,9 +171,169 @@ export default function TileInner({
     };
   }
 
+  const renderBentoGrid = () => {
+    const compact = slotW > 0 && slotW < 150;
+    const bentoPad = compact ? 4 : 5;
+    const bentoGap = compact ? 3 : 4;
+    const cellRadius = cornerRadius > 0 ? Math.max(3, Math.min(8, cornerRadius - 3)) : 0;
+    const miniEdge = Math.min(240, thumbEdge);
+
+    let cols = "repeat(12, 1fr)";
+    let rows = "repeat(12, 1fr)";
+    let heroPos = { gridColumn: "1 / 9", gridRow: "1 / 10" };
+    let peerPositions = [];
+    let activePeers = bentoPeers;
+
+    if (isLandscapeHero) {
+      activePeers = bentoPeers.slice(0, 5);
+      const n = activePeers.length;
+      if (n === 1) {
+        cols = "1fr";
+        rows = "1.45fr 1fr";
+        heroPos = { gridColumn: "1 / 2", gridRow: "1 / 2" };
+        peerPositions = [{ gridColumn: "1 / 2", gridRow: "2 / 3" }];
+      } else if (n === 2) {
+        cols = "1fr 1fr";
+        rows = "1.35fr 1fr";
+        heroPos = { gridColumn: "1 / 3", gridRow: "1 / 2" };
+        peerPositions = [
+          { gridColumn: "1 / 2", gridRow: "2 / 3" },
+          { gridColumn: "2 / 3", gridRow: "2 / 3" },
+        ];
+      } else if (n === 3) {
+        cols = "repeat(3, 1fr)";
+        rows = "1.35fr 1fr";
+        heroPos = { gridColumn: "1 / 4", gridRow: "1 / 2" };
+        peerPositions = [
+          { gridColumn: "1 / 2", gridRow: "2 / 3" },
+          { gridColumn: "2 / 3", gridRow: "2 / 3" },
+          { gridColumn: "3 / 4", gridRow: "2 / 3" },
+        ];
+      } else if (n === 4) {
+        cols = "1fr 1fr";
+        rows = "1.45fr 1fr 1fr";
+        heroPos = { gridColumn: "1 / 3", gridRow: "1 / 2" };
+        peerPositions = [
+          { gridColumn: "1 / 2", gridRow: "2 / 3" },
+          { gridColumn: "2 / 3", gridRow: "2 / 3" },
+          { gridColumn: "1 / 2", gridRow: "3 / 4" },
+          { gridColumn: "2 / 3", gridRow: "3 / 4" },
+        ];
+      } else {
+        cols = "repeat(6, 1fr)";
+        rows = "1.55fr 1fr 1fr";
+        heroPos = { gridColumn: "1 / 7", gridRow: "1 / 2" };
+        peerPositions = [
+          { gridColumn: "1 / 3", gridRow: "2 / 3" },
+          { gridColumn: "3 / 5", gridRow: "2 / 3" },
+          { gridColumn: "5 / 7", gridRow: "2 / 3" },
+          { gridColumn: "1 / 4", gridRow: "3 / 4" },
+          { gridColumn: "4 / 7", gridRow: "3 / 4" },
+        ];
+      }
+    } else {
+      activePeers = bentoPeers.slice(0, 6);
+      const n = activePeers.length;
+      if (n === 1) {
+        cols = "2fr 1fr";
+        rows = "1fr";
+        heroPos = { gridColumn: "1 / 2", gridRow: "1 / 2" };
+        peerPositions = [{ gridColumn: "2 / 3", gridRow: "1 / 2" }];
+      } else if (n === 2) {
+        cols = "2fr 1fr";
+        rows = "1fr 1fr";
+        heroPos = { gridColumn: "1 / 2", gridRow: "1 / 3" };
+        peerPositions = [
+          { gridColumn: "2 / 3", gridRow: "1 / 2" },
+          { gridColumn: "2 / 3", gridRow: "2 / 3" },
+        ];
+      } else if (n === 3) {
+        cols = "1fr 1fr 0.92fr";
+        rows = "1.1fr 1fr 0.85fr";
+        heroPos = { gridColumn: "1 / 3", gridRow: "1 / 3" };
+        peerPositions = [
+          { gridColumn: "3 / 4", gridRow: "1 / 2" },
+          { gridColumn: "3 / 4", gridRow: "2 / 3" },
+          { gridColumn: "1 / 4", gridRow: "3 / 4" },
+        ];
+      } else if (n === 4) {
+        cols = "1fr 1fr 0.94fr";
+        rows = "1.1fr 1fr 0.88fr";
+        heroPos = { gridColumn: "1 / 3", gridRow: "1 / 3" };
+        peerPositions = [
+          { gridColumn: "3 / 4", gridRow: "1 / 2" },
+          { gridColumn: "3 / 4", gridRow: "2 / 3" },
+          { gridColumn: "1 / 3", gridRow: "3 / 4" },
+          { gridColumn: "3 / 4", gridRow: "3 / 4" },
+        ];
+      } else if (n === 5) {
+        cols = "repeat(12, 1fr)";
+        rows = "repeat(12, 1fr)";
+        heroPos = { gridColumn: "1 / 9", gridRow: "1 / 10" };
+        peerPositions = [
+          { gridColumn: "9 / 13", gridRow: "1 / 4" },
+          { gridColumn: "9 / 13", gridRow: "4 / 7" },
+          { gridColumn: "9 / 13", gridRow: "7 / 10" },
+          { gridColumn: "1 / 7", gridRow: "10 / 13" },
+          { gridColumn: "7 / 13", gridRow: "10 / 13" },
+        ];
+      } else {
+        cols = "repeat(12, 1fr)";
+        rows = "repeat(12, 1fr)";
+        heroPos = { gridColumn: "1 / 9", gridRow: "1 / 10" };
+        peerPositions = [
+          { gridColumn: "9 / 13", gridRow: "1 / 4" },
+          { gridColumn: "9 / 13", gridRow: "4 / 7" },
+          { gridColumn: "9 / 13", gridRow: "7 / 10" },
+          { gridColumn: "1 / 5", gridRow: "10 / 13" },
+          { gridColumn: "5 / 9", gridRow: "10 / 13" },
+          { gridColumn: "9 / 13", gridRow: "10 / 13" },
+        ];
+      }
+    }
+
+    return (
+      <div
+        className="cb-bento-grid"
+        style={{
+          padding: `${bentoPad}px`,
+          gap: `${bentoGap}px`,
+          gridTemplateColumns: cols,
+          gridTemplateRows: rows,
+        }}
+      >
+        <div
+          className="cb-bento-cell is-hero"
+          style={{ ...heroPos, borderRadius: cellRadius }}
+        >
+          <img key={thumbUrl} src={thumbUrl} alt={item.filename} loading="eager" decoding="async" draggable={false} />
+        </div>
+        {activePeers.map((peer, idx) => {
+          const peerUrl = getThumbnailUrl(peer, { maxEdge: miniEdge });
+          return (
+            <div
+              key={`${itemKey(peer)}::bento::${idx}`}
+              className={`cb-bento-cell is-mini z-tier-${(idx % 3) + 1}`}
+              style={{ ...(peerPositions[idx] || {}), borderRadius: cellRadius }}
+            >
+              <img
+                key={peerUrl}
+                src={peerUrl}
+                alt=""
+                loading="lazy"
+                decoding="async"
+                draggable={false}
+              />
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
   return (
     <div
-      className="cb-tile-slot-wrap"
+      className={`cb-tile-slot-wrap ${isBentoStack ? "is-bento-wrap" : ""}`}
       onMouseEnter={() => setSlotHovered(true)}
       onMouseMove={wantsTilt ? handleMouseMove : undefined}
       onMouseLeave={handleMouseLeave}
@@ -166,13 +342,25 @@ export default function TileInner({
         ref={fxRef}
         className={`cb-tile-fx hover-${hoverFX} ${isUnfolded ? "is-unfolded" : ""} ${
           isRadialLocked ? "is-radial-locked" : ""
-        } ${isSelected ? "is-selected" : ""}`}
+        } ${isSelected ? "is-selected" : ""} ${isBentoStack ? "is-burst-stack is-bento-stack" : ""}`}
         data-lb-key={myKey}
         style={fxStyle}
       >
-        <img src={thumbUrl} alt={item.filename} loading="eager" decoding="async" draggable={false} />
-        <div className="cb-tile-sheen" />
-        {isRadialLocked && <div className="cb-radial-lock-wash" />}
+        {isBentoStack ? (
+          <>
+            <div className="cb-bento-tray" aria-hidden="true">
+              <div className="cb-tile-sheen" />
+              {isRadialLocked && <div className="cb-radial-lock-wash" />}
+            </div>
+            {renderBentoGrid()}
+          </>
+        ) : (
+          <>
+            <img key={thumbUrl} src={thumbUrl} alt={item.filename} loading="eager" decoding="async" draggable={false} />
+            <div className="cb-tile-sheen" />
+            {isRadialLocked && <div className="cb-radial-lock-wash" />}
+          </>
+        )}
         {isSelected && (
           <span className="cb-select-check" title="Selected">
             <Check size={11} strokeWidth={3} />
@@ -202,22 +390,22 @@ export default function TileInner({
             )}
           </div>
         )}
-        {showMetadata &&
+        {(showMetadata || Boolean(stackName)) &&
           (() => {
             const alwaysSet = new Set(labelCfg.always || []);
             const hoverTopSet = new Set(labelCfg.hoverTop || []);
             const hoverBotList = labelCfg.hoverBottom || [];
 
             const folderName = getFolderBadgeName(item.subfolder);
-            const showFolderAlways = alwaysSet.has("folder");
-            const showWfAlways = alwaysSet.has("wf");
-            const showFolderHover = hoverTopSet.has("folder") && !showFolderAlways;
-            const showWfHover = hoverTopSet.has("wf") && !showWfAlways;
+            const showFolderAlways = showMetadata && !stackName && alwaysSet.has("folder");
+            const showWfAlways = showMetadata && alwaysSet.has("wf");
+            const showFolderHover = showMetadata && !stackName && hoverTopSet.has("folder") && !showFolderAlways;
+            const showWfHover = showMetadata && hoverTopSet.has("wf") && !showWfAlways;
 
-            const showResAlways = alwaysSet.has("resolution");
-            const showFileAlways = alwaysSet.has("filename");
+            const showResAlways = showMetadata && alwaysSet.has("resolution");
+            const showFileAlways = showMetadata && alwaysSet.has("filename");
             const hasAlwaysBottom = showResAlways || showFileAlways;
-            const hasAlwaysTop = showFolderAlways || showWfAlways;
+            const hasAlwaysTop = showFolderAlways || showWfAlways || Boolean(stackName);
 
             const sizeText =
               item.media_type === "video" && item.duration_sec
@@ -277,72 +465,82 @@ export default function TileInner({
               (k) => !((k === "resolution" && showResAlways) || (k === "filename" && showFileAlways))
             );
 
+            const hasTopChips =
+              Boolean(stackName) ||
+              showFolderAlways ||
+              showWfAlways ||
+              showFolderHover ||
+              showWfHover;
+
             return (
               <>
-                {(hasAlwaysTop || hasAlwaysBottom) && (
+                {hasTopChips && (
+                  <div className="cb-tile-tl is-unified-tl">
+                    {stackName && (
+                      <span className="cb-stack-name-pill" title={`Named Stack: ${stackName}`}>
+                        <Layers size={9} />
+                        <span>{stackName}</span>
+                      </span>
+                    )}
+                    {showFolderAlways && (
+                      <span className="cb-tile-badge" title={`Folder: ${item.subfolder || "Root"}`}>
+                        <Folder size={9} />
+                        <span>{folderName}</span>
+                      </span>
+                    )}
+                    {showWfAlways && (
+                      <span
+                        className={`cb-tile-wf ${item.has_workflow ? "is-yes" : "is-no"}`}
+                        title={
+                          item.has_workflow
+                            ? "Embedded workflow ready"
+                            : "No embedded workflow"
+                        }
+                      >
+                        <span>WF</span>
+                        {item.has_workflow ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
+                      </span>
+                    )}
+                    {showFolderHover && (
+                      <span className="cb-tile-badge is-hover-chip" title={`Folder: ${item.subfolder || "Root"}`}>
+                        <Folder size={9} />
+                        <span>{folderName}</span>
+                      </span>
+                    )}
+                    {showWfHover && (
+                      <span
+                        className={`cb-tile-wf is-hover-chip ${item.has_workflow ? "is-yes" : "is-no"}`}
+                        title={
+                          item.has_workflow
+                            ? "Embedded workflow ready"
+                            : "No embedded workflow"
+                        }
+                      >
+                        <span>WF</span>
+                        {item.has_workflow ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
+                      </span>
+                    )}
+                  </div>
+                )}
+
+                {hasAlwaysBottom && (
                   <div className="cb-tile-always-layer">
-                    <div className="cb-tile-tl">
-                      {showFolderAlways && (
-                        <span className="cb-tile-badge" title={`Folder: ${item.subfolder || "Root"}`}>
-                          <Folder size={9} />
-                          <span>{folderName}</span>
-                        </span>
-                      )}
-                      {showWfAlways && (
-                        <span
-                          className={`cb-tile-wf ${item.has_workflow ? "is-yes" : "is-no"}`}
-                          title={
-                            item.has_workflow
-                              ? "Embedded workflow ready"
-                              : "No embedded workflow"
-                          }
-                        >
-                          <span>WF</span>
-                          {item.has_workflow ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
-                        </span>
-                      )}
+                    <div className="cb-tile-always-bottom">
+                      {showFileAlways && renderBottomField("filename", "al")}
+                      {showResAlways && renderBottomField("resolution", "al")}
                     </div>
-                    {hasAlwaysBottom && (
-                      <div className="cb-tile-always-bottom">
-                        {showFileAlways && renderBottomField("filename", "al")}
-                        {showResAlways && renderBottomField("resolution", "al")}
-                      </div>
-                    )}
                   </div>
                 )}
 
-                {(showFolderHover || showWfHover || hoverOnlyBottom.length > 0) && (
+                {showMetadata && hoverOnlyBottom.length > 0 && (
                   <div className="cb-tile-overlay">
-                    <div className="cb-tile-tl">
-                      {showFolderHover && (
-                        <span className="cb-tile-badge" title={`Folder: ${item.subfolder || "Root"}`}>
-                          <Folder size={9} />
-                          <span>{folderName}</span>
-                        </span>
-                      )}
-                      {showWfHover && (
-                        <span
-                          className={`cb-tile-wf ${item.has_workflow ? "is-yes" : "is-no"}`}
-                          title={
-                            item.has_workflow
-                              ? "Embedded workflow ready"
-                              : "No embedded workflow"
-                          }
-                        >
-                          <span>WF</span>
-                          {item.has_workflow ? <Check size={9} strokeWidth={3} /> : <X size={9} strokeWidth={3} />}
-                        </span>
-                      )}
+                    <div className="cb-tile-meta">
+                      {hoverOnlyBottom.map((k) => renderBottomField(k, "hv"))}
                     </div>
-                    {hoverOnlyBottom.length > 0 && (
-                      <div className="cb-tile-meta">
-                        {hoverOnlyBottom.map((k) => renderBottomField(k, "hv"))}
-                      </div>
-                    )}
                   </div>
                 )}
 
-                {item.media_type === "video" && (curation?.videoBadgeMode || "always") !== "off" && (
+                {showMetadata && item.media_type === "video" && (curation?.videoBadgeMode || "always") !== "off" && (
                   <span
                     className={`cb-tile-video-pill ${
                       (curation?.videoBadgeMode || "always") === "hover" ? "is-hover-only" : ""
@@ -355,6 +553,15 @@ export default function TileInner({
               </>
             );
           })()}
+        {stackCount > 0 && (
+          <span
+            className={`cb-stack-badge ${hasVideoPill ? "has-video-pill" : ""}`}
+            title={`Burst Stack · ${stackCount} variations (click to open stack grid, Ctrl+Click to select all)`}
+          >
+            <Layers size={10} />
+            <span>×{stackCount}</span>
+          </span>
+        )}
       </div>
     </div>
   );

@@ -757,6 +757,8 @@ export function buildTileRadialItems({
   queuedTableCount = 0,
   onOpenNote,
   onDuplicateItem,
+  onKeepAndPurgeRest,
+  purgeRestCount = 0,
   onPushToTablePile,
   onSendToPurgatory,
   onRescueFromPurgatory,
@@ -810,7 +812,29 @@ export function buildTileRadialItems({
             : curation?.copyWatermarkedImage?.(item)
           : curation?.copyCleanImage?.(item),
     },
-    ...(onDuplicateItem
+    ...(onKeepAndPurgeRest && purgeRestCount > 0
+      ? [
+          {
+            id: "tile-keep-purge",
+            slot: 2,
+            label: batchCount > 1 ? `Keep ×${batchCount}` : "Keep Only",
+            hint: `Keep ${
+              batchCount > 1 ? `${batchCount} selected` : "this render"
+            } & send ${purgeRestCount} others in stack to Purgatory • Hold Shift = Duplicate`,
+            active: true,
+            icon: <ShieldCheck size={16} />,
+            shiftLabel: batchCount > 1 ? `Dup ×${batchCount}` : "Duplicate",
+            shiftHint:
+              batchCount > 1
+                ? `Create clean file copies of ${batchCount} selected items in their folders`
+                : "Create an exact clean file copy in the same folder (keeps workflow metadata)",
+            shiftIcon: <CopyPlus size={16} />,
+            shiftActive: false,
+            onSelect: (ev) =>
+              ev?.shiftKey ? onDuplicateItem?.(item) : onKeepAndPurgeRest?.(item),
+          },
+        ]
+      : onDuplicateItem
       ? [
           {
             id: "tile-duplicate",
@@ -936,6 +960,43 @@ export function buildTileRadialItems({
       active: hasNote,
       icon: <StickyNote size={16} />,
       onSelect: () => onOpenNote?.(item),
+    },
+  ];
+}
+
+/**
+ * Menu 1D — Collapsed Burst Stack Right-Click (Clean 12:00 Open / 6:00 Purge)
+ */
+export function buildBurstStackRadialItems({
+  stackItem,
+  onOpenStack,
+  onPurgeStack,
+  onBurnStack,
+}) {
+  const members = Array.isArray(stackItem?._stackItems) ? stackItem._stackItems : [];
+  const count = members.length;
+  return [
+    {
+      id: "stack-open",
+      slot: 0,
+      label: `Open ×${count}`,
+      hint: `Step inside stack of ${count} matching-prompt variations`,
+      active: true,
+      icon: <Layers size={17} />,
+      onSelect: () => onOpenStack?.(stackItem),
+    },
+    {
+      id: "stack-purge",
+      slot: 4,
+      label: `Purge ×${count}`,
+      hint: `Move all ${count} renders in stack to Purgatory (Hold Shift = Delete from SSD)`,
+      shiftLabel: `Burn ×${count}!`,
+      shiftHint: `Release to permanently Delete all ${count} files from disk!`,
+      shiftIcon: <Trash2 size={16} />,
+      shiftDanger: true,
+      danger: true,
+      icon: <Flame size={16} />,
+      onSelect: (ev) => (ev?.shiftKey ? onBurnStack?.(members) : onPurgeStack?.(members)),
     },
   ];
 }

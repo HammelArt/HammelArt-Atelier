@@ -163,7 +163,14 @@ export default function ConveyorBrick({
     if (!items.length) return { nodes: [], snakePeriod: snakeTrackSpan, lanePeriods: [] };
 
     const measureSingle = (it) => {
-      const rawAsp = it.aspect_ratio > 0 ? it.aspect_ratio : it.width && it.height ? it.width / it.height : 1;
+      const rawAsp =
+        it._stackCount > 1 && tileShape !== "cube"
+          ? 2 / 3
+          : it.aspect_ratio > 0
+          ? it.aspect_ratio
+          : it.width && it.height
+          ? it.width / it.height
+          : 1;
       const asp = clamp(rawAsp, 0.48, 2.05);
       if (tileShape === "cube") return { w: laneSize, h: laneSize };
       if (axis === "horizontal") return { w: Math.round(laneSize * asp), h: laneSize };
@@ -702,7 +709,16 @@ export default function ConveyorBrick({
         onClick={(e) => {
           if (!simRef.current.dragMoved) {
             if (onTileClick?.(e, n.item, e.currentTarget)) return;
-            onInspect?.(captureInspectPayload(e.currentTarget, n.item, items));
+            const stackList = n.item?._stackItems;
+            if (Array.isArray(stackList) && stackList.length > 1) {
+              onInspect?.(
+                captureInspectPayload(e.currentTarget, n.item, stackList, {
+                  sourceLabel: `Burst Stack (×${stackList.length})`,
+                })
+              );
+            } else {
+              onInspect?.(captureInspectPayload(e.currentTarget, n.item, items));
+            }
           }
         }}
       >
@@ -715,7 +731,11 @@ export default function ConveyorBrick({
           slotW={n.w}
           slotH={n.h}
           compactThumb={laneSize < 235}
-          isSelected={Boolean(selectedKeys?.has(itemKey(n.item)))}
+          isSelected={
+            Array.isArray(n.item?._stackItems) && n.item._stackItems.length > 1
+              ? n.item._stackItems.every((m) => selectedKeys?.has(itemKey(m)))
+              : Boolean(selectedKeys?.has(itemKey(n.item)))
+          }
           isPurgatoryView={isPurgatoryView}
         />
       </div>

@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUp, Check, Flame, Folder, Play, StickyNote, X } from "lucide-react";
+import { ArrowUp, Check, Flame, Folder, Layers, Play, StickyNote, X } from "lucide-react";
 import TileInner from "./TileInner";
 import HoldDragRing, {
   HOLD_DRAG_DELAY_MS,
@@ -79,6 +79,15 @@ function DetailListTileRow({ item, cornerRadius = 10, isSelected = false, isPurg
       <div className="cb-detail-cols">
         <span className="cb-detail-res">{item.resolution || (item.media_type === "video" ? "Video" : "—")}</span>
         <span className="cb-detail-sz">{sizeText}</span>
+        {item?._stackCount > 1 && (
+          <span
+            className="cb-detail-stack-pill"
+            title={`Burst Stack · ${item._stackCount} variations sharing this prompt`}
+          >
+            <Layers size={10} />
+            <span>×{item._stackCount}</span>
+          </span>
+        )}
         {isPurg && (
           <span className="cb-detail-purg" title="Staged in Purgatory">
             <Flame size={11} />
@@ -159,6 +168,13 @@ export default function ClassicGridEngine({
   const holdDragRef = useRef(null);
   const lastTotalVelRef = useRef(0);
   const hasSelection = Boolean(selectedKeys && selectedKeys.size > 0);
+  const isItemSelected = (it) => {
+    if (!selectedKeys || selectedKeys.size === 0 || !it) return false;
+    if (Array.isArray(it._stackItems) && it._stackItems.length > 1) {
+      return it._stackItems.every((m) => selectedKeys.has(itemKey(m)));
+    }
+    return selectedKeys.has(itemKey(it));
+  };
   const [size, setSize] = useState({ w: 1200, h: 560, measured: false });
   const [hoverItemId, setHoverItemId] = useState(null);
   const [steerPct, setSteerPct] = useState(0);
@@ -302,7 +318,9 @@ export default function ClassicGridEngine({
           const avgAsp =
             rowItems.reduce((acc, it) => {
               const a =
-                it.aspect_ratio > 0
+                it._stackCount > 1
+                  ? 2 / 3
+                  : it.aspect_ratio > 0
                   ? it.aspect_ratio
                   : it.width && it.height
                   ? it.width / it.height
@@ -336,7 +354,14 @@ export default function ClassicGridEngine({
 
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
-      const rawAsp = it.aspect_ratio > 0 ? it.aspect_ratio : it.width && it.height ? it.width / it.height : 1;
+      const rawAsp =
+        it._stackCount > 1 && tileShape !== "cube"
+          ? 2 / 3
+          : it.aspect_ratio > 0
+          ? it.aspect_ratio
+          : it.width && it.height
+          ? it.width / it.height
+          : 1;
       const baseAsp = clamp(rawAsp, 0.45, 2.1);
       const asp = Math.pow(baseAsp, 1 - tameNorm);
 
@@ -1099,7 +1124,16 @@ export default function ClassicGridEngine({
             onClick={(e) => {
               if (!simRef.current.dragMoved) {
                 if (onTileClick?.(e, c.item, e.currentTarget)) return;
-                onInspect?.(captureInspectPayload(e.currentTarget, c.item, items));
+                const stackList = c.item?._stackItems;
+                if (Array.isArray(stackList) && stackList.length > 1) {
+                  onInspect?.(
+                    captureInspectPayload(e.currentTarget, c.item, stackList, {
+                      sourceLabel: `Burst Stack (×${stackList.length})`,
+                    })
+                  );
+                } else {
+                  onInspect?.(captureInspectPayload(e.currentTarget, c.item, items));
+                }
               }
             }}
           >
@@ -1107,7 +1141,7 @@ export default function ClassicGridEngine({
               <DetailListTileRow
                 item={c.item}
                 cornerRadius={cornerRadius}
-                isSelected={Boolean(selectedKeys?.has(itemKey(c.item)))}
+                isSelected={isItemSelected(c.item)}
                 isPurgatoryView={isPurgatoryView}
               />
             ) : (
@@ -1120,7 +1154,7 @@ export default function ClassicGridEngine({
                 slotW={c.w}
                 slotH={c.h}
                 compactThumb={compactThumb}
-                isSelected={Boolean(selectedKeys?.has(itemKey(c.item)))}
+                isSelected={isItemSelected(c.item)}
                 isPurgatoryView={isPurgatoryView}
               />
             )}

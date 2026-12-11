@@ -513,9 +513,9 @@ export default function WelcomeModal({
               </svg>
             </div>
             <div>
-              <div className="hm-welcome-eyebrow">HAMMELART STUDIO · FIRST-LAUNCH GUIDE</div>
+              <div className="hm-welcome-eyebrow">HAMMELART ATELIER · DOCS, BRIDGES &amp; UPDATES</div>
               <h1 id="hm-welcome-heading" className="hm-welcome-title">
-                Welcome to HammelArt Atelier
+                The Atelier Handbook
               </h1>
             </div>
           </div>
@@ -566,6 +566,17 @@ export default function WelcomeModal({
           {activeTab === "welcome" && (
             <div className="hm-welcome-pane" data-pane="welcome">
               <div className="hm-welcome-hero-card">
+                <h2
+                  style={{
+                    margin: "0 0 8px",
+                    fontSize: 16,
+                    fontWeight: 700,
+                    color: "var(--hm-accent-bright, #c084fc)",
+                    letterSpacing: "-0.01em",
+                  }}
+                >
+                  Welcome to HammelArt Atelier
+                </h2>
                 <p className="hm-welcome-lead">
                   This little pile of code is a lot more than a simple image browser. My intention was to build
                   something fast and focused that genuinely supports visual creative work — cutting out repetitive
@@ -1603,7 +1614,7 @@ export default function WelcomeModal({
               checked={welcomeDismissed}
               onChange={(e) => onToggleDismissed && onToggleDismissed(e.target.checked)}
             />
-            <span>Don’t show this welcome guide on future launches</span>
+            <span>Don’t show this guide on future launches</span>
           </label>
 
           <div className="hm-welcome-actions">

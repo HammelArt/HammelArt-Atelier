@@ -36,6 +36,8 @@ import {
   Copy,
   ListMusic,
   Sparkles,
+  ArrowLeft,
+  Tag,
 } from "lucide-react";
 import { HAMMELART_CREST_PATH, ACCENT_SLOTS, applyThemeToDOM } from "./theme";
 import { FavMark, useCuration } from "./utils/curation";
@@ -47,6 +49,7 @@ import { captureTileFxTarget } from "./utils/deletionFx";
 import {
   buildStageRadialItems,
   buildTileRadialItems,
+  buildBurstStackRadialItems,
   buildMusicTileRadialItems,
   buildDuplicatesTileRadialItems,
   buildDuplicatesStageRadialItems,
@@ -68,6 +71,13 @@ import {
   installComfyBridgeRequest,
   openComfyFolderRequest,
 } from "./utils/comfyBridge";
+import {
+  collapseBurstStacks,
+  getBurstStackKey,
+  loadStackNames,
+  migrateMovedStackNames,
+  saveStackNames,
+} from "./utils/burstStack";
 import ConveyorBrick from "./components/ConveyorBrick";
 import ClassicGridEngine from "./components/ClassicGridEngine";
 import SlideshowEngine from "./components/SlideshowEngine";
@@ -415,6 +425,41 @@ export default function App() {
   const [selectedKeys, setSelectedKeys] = useState(() => new Set());
   const [vanishingKeys, setVanishingKeys] = useState(() => new Set());
   const [dockBurnArmed, setDockBurnArmed] = useState(false);
+  const [stackBurstsByMode, setStackBurstsByMode] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem("argon_cb_stack_bursts_by_mode_v1");
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        return {
+          classic: Boolean(parsed?.classic),
+          conveyor: Boolean(parsed?.conveyor),
+        };
+      }
+      const legacy = window.localStorage.getItem("argon_cb_stack_bursts_v1") === "1";
+      return { classic: legacy, conveyor: false };
+    } catch {
+      return { classic: false, conveyor: false };
+    }
+  });
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(
+        "argon_cb_stack_bursts_by_mode_v1",
+        JSON.stringify(stackBurstsByMode)
+      );
+    } catch {}
+  }, [stackBurstsByMode]);
+  const toggleStackBurstsForMode = useCallback((mode) => {
+    const m = mode === "conveyor" ? "conveyor" : "classic";
+    setStackBurstsByMode((prev) => ({ ...prev, [m]: !prev[m] }));
+  }, []);
+  const [stackNames, setStackNames] = useState(() => loadStackNames());
+  useEffect(() => {
+    saveStackNames(stackNames);
+  }, [stackNames]);
+  const [activeStackKey, setActiveStackKey] = useState(null);
+  const [stackRenaming, setStackRenaming] = useState(false);
+  const [stackNameDraft, setStackNameDraft] = useState("");
   const lastSelectedKeyRef = useRef("");
   const fxOverlayRef = useRef(null);
 
@@ -2705,6 +2750,112 @@ export default function App() {
     ]
   );
 
+  const isDetailListActive = appMode === "classic" && singleCfgs.classic.layoutStyle === "detail_list";
+  const isStackingActive =
+    appMode === "classic"
+      ? Boolean(stackBurstsByMode.classic) && !isDetailListActive
+      : appMode === "conveyor"
+      ? Boolean(stackBurstsByMode.conveyor)
+      : false;
+
+  const activeStackItems = useMemo(() => {
+    if (!activeStackKey) return [];
+    return singleFilteredItems.filter((it) => getBurstStackKey(it) === activeStackKey);
+  }, [activeStackKey, singleFilteredItems]);
+
+  const classicDisplayItems = useMemo(() => {
+    if (!isStackingActive || purgatoryOpen || coverPicker) return singleFilteredItems;
+    return collapseBurstStacks(singleFilteredItems, { pinSet, favSet, stackNames });
+  }, [isStackingActive, purgatoryOpen, coverPicker, singleFilteredItems, pinSet, favSet, stackNames]);
+
+  const displayStackMap = useMemo(() => {
+    const map = new Map();
+    if (!isStackingActive || activeStackKey || purgatoryOpen || coverPicker) return map;
+    for (let i = 0; i < classicDisplayItems.length; i++) {
+      const it = classicDisplayItems[i];
+      if (Array.isArray(it?._stackItems) && it._stackItems.length > 1) {
+        map.set(itemKey(it), it);
+      }
+    }
+    return map;
+  }, [classicDisplayItems, isStackingActive, activeStackKey, purgatoryOpen, coverPicker]);
+
+  useEffect(() => {
+    if (!activeStackKey) return;
+    if (
+      !isStackingActive ||
+      purgatoryOpen ||
+      duplicatesOpen ||
+      coverPicker ||
+      (appMode !== "classic" && appMode !== "conveyor") ||
+      activeStackItems.length <= 1
+    ) {
+      setActiveStackKey(null);
+      setStackRenaming(false);
+      setSelectedKeys(new Set());
+    }
+  }, [
+    activeStackKey,
+    activeStackItems.length,
+    isStackingActive,
+    purgatoryOpen,
+    duplicatesOpen,
+    coverPicker,
+    appMode,
+  ]);
+
+  const handleEnterBurstStack = useCallback(
+    (stackItem) => {
+      const sk = stackItem?._stackKey || getBurstStackKey(stackItem);
+      if (!sk) return;
+      setRadialMenu(null);
+      setSelectedKeys(new Set());
+      lastSelectedKeyRef.current = "";
+      setStackRenaming(false);
+      setStackNameDraft(stackNames?.[sk] || "");
+      setActiveStackKey(sk);
+    },
+    [stackNames]
+  );
+
+  const handleExitBurstStack = useCallback(() => {
+    setActiveStackKey(null);
+    setStackRenaming(false);
+    setSelectedKeys(new Set());
+    lastSelectedKeyRef.current = "";
+  }, []);
+
+  const handleSaveStackName = useCallback(
+    (nextRaw) => {
+      if (!activeStackKey) return;
+      const trimmed = String(nextRaw ?? stackNameDraft ?? "").trim();
+      setStackNames((prev) => {
+        const next = { ...prev };
+        if (trimmed) next[activeStackKey] = trimmed;
+        else delete next[activeStackKey];
+        return next;
+      });
+      setStackRenaming(false);
+      curation?.showToast?.(trimmed ? `Named stack "${trimmed}"` : "Cleared stack name");
+    },
+    [activeStackKey, stackNameDraft, curation]
+  );
+
+  const handleKeepAndPurgeRest = useCallback(
+    async (keepersOrOne) => {
+      if (!activeStackKey || !activeStackItems.length) return;
+      const keepers = normalizeItemsArg(keepersOrOne);
+      if (!keepers.length) return;
+      const keepKeys = new Set(keepers.map(itemKey));
+      const toPurge = activeStackItems.filter((it) => !keepKeys.has(itemKey(it)));
+      if (!toPurge.length) return;
+      setSelectedKeys(new Set());
+      lastSelectedKeyRef.current = "";
+      await handleSendToPurgatory(toPurge);
+    },
+    [activeStackKey, activeStackItems]
+  );
+
   const screensaverItems = useMemo(() => {
     const livePool = rawItems.filter((it) => {
       if (purgatorySet && purgatorySet.size > 0 && purgatorySet.has(itemKey(it))) return false;
@@ -3125,20 +3276,37 @@ export default function App() {
         return;
       }
 
+      if (
+        e.key === "Escape" &&
+        H.activeStackKey &&
+        !H.drawerOpen &&
+        !H.modalBlocked &&
+        !H.radialOpen &&
+        !e.defaultPrevented
+      ) {
+        e.preventDefault();
+        H.exitBurstStack?.();
+        return;
+      }
+
       const resolveHoveredItem = () => {
         const hoveredTileFx =
           document.querySelector(".cb-tile.is-hovered .cb-tile-fx[data-lb-key]") ||
           document.querySelector(".cb-tile:hover .cb-tile-fx[data-lb-key]");
         if (hoveredTileFx && !hoveredTileFx.closest?.(".cb-slideshow-stage")) {
           const kHover = hoveredTileFx.getAttribute?.("data-lb-key");
+          const stacked = !H.activeStackKey ? H.displayStackMap?.get(kHover) : null;
+          if (stacked) return { key: kHover, item: stacked, isCollapsedStack: true };
           const found = kHover ? H.rawItemMap?.get(kHover) || H.audioTrackMap?.get(kHover) : null;
-          if (found) return { key: kHover, item: found };
+          if (found) return { key: kHover, item: found, isCollapsedStack: false };
         }
         const hoveredDataEl = document.querySelector("[data-item-key]:hover");
         if (hoveredDataEl && !hoveredDataEl.closest?.(".cb-slideshow-stage")) {
           const kHover = hoveredDataEl.getAttribute?.("data-item-key");
+          const stacked = !H.activeStackKey ? H.displayStackMap?.get(kHover) : null;
+          if (stacked) return { key: kHover, item: stacked, isCollapsedStack: true };
           const found = kHover ? H.rawItemMap?.get(kHover) || H.audioTrackMap?.get(kHover) : null;
-          if (found) return { key: kHover, item: found };
+          if (found) return { key: kHover, item: found, isCollapsedStack: false };
         }
         return null;
       };
@@ -3153,6 +3321,11 @@ export default function App() {
           }
         }
         const hovered = resolveHoveredItem();
+        if (hovered?.isCollapsedStack) {
+          e.preventDefault();
+          curation?.showToast?.("Open stack to favorite individual shots");
+          return;
+        }
         if (hovered?.key) {
           e.preventDefault();
           curation?.toggleFavorite?.(hovered.key);
@@ -3172,12 +3345,16 @@ export default function App() {
         const hovered = resolveHoveredItem();
         if (hovered?.item) {
           e.preventDefault();
+          const targetPayload =
+            hovered.isCollapsedStack && Array.isArray(hovered.item._stackItems)
+              ? hovered.item._stackItems
+              : hovered.item;
           if (e.shiftKey) {
-            H.handlePermanentBurn?.(hovered.item);
+            H.handlePermanentBurn?.(targetPayload);
           } else if (H.purgatoryOpen) {
-            H.handleRescueFromPurgatory?.(hovered.item);
+            H.handleRescueFromPurgatory?.(targetPayload);
           } else {
-            H.handleSendToPurgatory?.(hovered.item);
+            H.handleSendToPurgatory?.(targetPayload);
           }
         }
       } else if (k === "v" && !e.repeat && !e.shiftKey) {
@@ -3925,6 +4102,10 @@ export default function App() {
     setPurgatoryOpen(false);
     setDuplicatesOpen(false);
     setCrossModePrompt(null);
+    setActiveStackKey(null);
+    setStackRenaming(false);
+    setSelectedKeys(new Set());
+    lastSelectedKeyRef.current = "";
     setAppMode(nextMode);
     setBlueprintMode(false);
     setSwapSourceId(null);
@@ -3995,6 +4176,8 @@ export default function App() {
     const prevDupTab = duplicatesTab;
     setPurgatoryOpen(false);
     setDuplicatesOpen(false);
+    setActiveStackKey(null);
+    setStackRenaming(false);
 
     let targetWorld = null;
     if (typeof nextSpec === "string" && nextSpec.includes("::")) {
@@ -4615,6 +4798,9 @@ export default function App() {
         setRawItems(remapMoved);
         setAudioTracks(remapMoved);
         curation?.migrateCurationKeys?.(movedList);
+        setStackNames((prev) =>
+          migrateMovedStackNames(prev, movable, targetRootId, cleanDst, rawItems)
+        );
         setSelectedKeys((prev) => {
           if (!prev.size) return prev;
           const next = new Set(prev);
@@ -4791,6 +4977,8 @@ export default function App() {
     const inSel = selectedKeys.size > 0 && selectedKeys.has(k);
     const dragItems = inSel
       ? pool.filter((it) => selectedKeys.has(itemKey(it)) && !purgatorySet?.has?.(itemKey(it)))
+      : !activeStackKey && Array.isArray(triggerItem._stackItems) && triggerItem._stackItems.length > 1
+      ? triggerItem._stackItems.filter((it) => !purgatorySet?.has?.(itemKey(it)))
       : [triggerItem];
     if (!dragItems.length) return;
     document.body.classList.add("hm-dragging-cards");
@@ -5177,6 +5365,9 @@ export default function App() {
     appMode,
     rawItemMap,
     audioTrackMap,
+    activeStackKey,
+    displayStackMap,
+    exitBurstStack: handleExitBurstStack,
     hasAudioLoaded: Boolean(audioPlayer.currentTrack),
     modalBlocked: anyModalOpen,
     clearSelection: () => setSelectedKeys(new Set()),
@@ -5235,6 +5426,8 @@ export default function App() {
               bypassFolderRules,
             }
           )
+        : activeStackKey && activeStackItems.length > 0
+        ? activeStackItems
         : singleFilteredItems;
       const next = new Set();
       targetItems.forEach((it) => {
@@ -5320,16 +5513,37 @@ export default function App() {
     handlePermanentBurn,
   };
 
-  const handleClassicTileClick = (e, item, scopeItems = singleFilteredItems) => {
-    if (!e.ctrlKey && !e.metaKey && !e.shiftKey) return false;
+  const handleClassicTileClick = (e, item, scopeItems) => {
+    if (!item) return false;
+    if (!e.ctrlKey && !e.metaKey && !e.shiftKey) {
+      if (!activeStackKey && Array.isArray(item._stackItems) && item._stackItems.length > 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleEnterBurstStack(item);
+        return true;
+      }
+      return false;
+    }
     const k = itemKey(item);
     if (!k) return false;
     e.preventDefault();
     e.stopPropagation();
 
-    const list = Array.isArray(scopeItems) ? scopeItems : singleFilteredItems;
+    const list = Array.isArray(scopeItems)
+      ? scopeItems
+      : activeStackKey && activeStackItems.length > 0
+      ? activeStackItems
+      : classicDisplayItems;
+    const expandKeys = (it) => {
+      if (!activeStackKey && Array.isArray(it?._stackItems) && it._stackItems.length > 1) {
+        return it._stackItems.map(itemKey).filter(Boolean);
+      }
+      const ik = itemKey(it);
+      return ik ? [ik] : [];
+    };
+
     if (e.shiftKey && selectedKeys.size > 0 && lastSelectedKeyRef.current) {
-      const idxA = list.findIndex((it) => itemKey(it) === lastSelectedKeyRef.current);
+      const idxA = list.findIndex((it) => expandKeys(it).includes(lastSelectedKeyRef.current));
       const idxB = list.findIndex((it) => itemKey(it) === k);
       if (idxA >= 0 && idxB >= 0) {
         const lo = Math.min(idxA, idxB);
@@ -5337,7 +5551,7 @@ export default function App() {
         setSelectedKeys((prev) => {
           const next = new Set(prev);
           for (let i = lo; i <= hi; i++) {
-            next.add(itemKey(list[i]));
+            expandKeys(list[i]).forEach((ek) => next.add(ek));
           }
           return next;
         });
@@ -5346,10 +5560,12 @@ export default function App() {
       }
     }
 
+    const clickedKeys = expandKeys(item);
     setSelectedKeys((prev) => {
       const next = new Set(prev);
-      if (next.has(k)) next.delete(k);
-      else next.add(k);
+      const allSel = clickedKeys.length > 0 && clickedKeys.every((ck) => next.has(ck));
+      if (allSel) clickedKeys.forEach((ck) => next.delete(ck));
+      else clickedKeys.forEach((ck) => next.add(ck));
       return next;
     });
     lastSelectedKeyRef.current = k;
@@ -5476,6 +5692,33 @@ export default function App() {
           })
         : radialMenu.item;
       const batchCount = Array.isArray(radialTargets) ? radialTargets.length : 1;
+      const isCollapsedStackTarget =
+        !inMultiSelection &&
+        !activeStackKey &&
+        !itemIsAudio &&
+        Array.isArray(radialMenu.item._stackItems) &&
+        radialMenu.item._stackItems.length > 1;
+
+      if (isCollapsedStackTarget) {
+        const stackMembers = radialMenu.item._stackItems;
+        return {
+          ...radialMenu,
+          title: radialMenu.item._stackName || `Burst Stack (×${stackMembers.length})`,
+          items: buildBurstStackRadialItems({
+            stackItem: radialMenu.item,
+            onOpenStack: (it) => handleEnterBurstStack(it),
+            onPurgeStack: (members) => handleSendToPurgatory(members),
+            onBurnStack: (members) => handlePermanentBurn(members),
+          }),
+        };
+      }
+
+      const inActiveStackView = Boolean(activeStackKey && !itemIsAudio && activeStackItems.length > 1);
+      const keepTargets = Array.isArray(radialTargets) ? radialTargets : [radialTargets];
+      const keepKeysSet = new Set(keepTargets.map(itemKey));
+      const purgeRestCount = inActiveStackView
+        ? activeStackItems.filter((it) => !keepKeysSet.has(itemKey(it))).length
+        : 0;
 
       return {
         ...radialMenu,
@@ -5520,6 +5763,9 @@ export default function App() {
               queuedTableCount: tablePileQueue.length,
               onOpenNote: (it) => setNoteTarget({ item: it, x: radialMenu.x, y: radialMenu.y }),
               onDuplicateItem: () => handleCopyItemsToFolder(radialTargets, null),
+              onKeepAndPurgeRest:
+                purgeRestCount > 0 ? () => handleKeepAndPurgeRest(keepTargets) : undefined,
+              purgeRestCount,
               onPushToTablePile:
                 !purgatoryOpen && appMode !== "slideshow"
                   ? (_, opts) => handlePushToTablePile(radialTargets, opts)
@@ -5676,7 +5922,8 @@ export default function App() {
     const key =
       tileFx?.getAttribute?.("data-lb-key") ||
       targetEl?.closest?.("[data-item-key]")?.getAttribute?.("data-item-key");
-    const item = key ? rawItemMap.get(key) || audioTrackMap.get(key) : null;
+    const stackedItem = key && !activeStackKey ? displayStackMap.get(key) : null;
+    const item = stackedItem || (key ? rawItemMap.get(key) || audioTrackMap.get(key) : null);
     if (item && !audioTrackMap.has(key)) {
       refreshComfyStatus();
     }
@@ -5742,7 +5989,7 @@ export default function App() {
   };
   const safeInspectSingle = drawerOpen ? undefined : handleInspectSingle;
 
-  const classicResetKey = `${typeof folderFilter === "string" ? folderFilter : JSON.stringify(folderFilter)}|${search}|${activeSortBy}|${shuffleSeed}|${searchFavOnly}|${searchAllFolders}`;
+  const classicResetKey = `${typeof folderFilter === "string" ? folderFilter : JSON.stringify(folderFilter)}|${search}|${activeSortBy}|${shuffleSeed}|${searchFavOnly}|${searchAllFolders}|${isStackingActive ? 1 : 0}|${activeStackKey || ""}`;
 
   const renderMainStage = () => {
     if (coverPicker) {
@@ -5907,11 +6154,155 @@ export default function App() {
         />
       );
     }
+    if ((appMode === "classic" || appMode === "conveyor") && activeStackKey && activeStackItems.length > 0) {
+      const cfg = singleCfgs.classic;
+      const stackLayoutStyle = cfg.layoutStyle === "detail_list" ? "masonry" : cfg.layoutStyle;
+      const currentStackName = stackNames?.[activeStackKey] || "";
+      const promptPeek = String(activeStackItems[0]?.raw_prompt || "").trim();
+      const stackTitleLabel = currentStackName || `Burst Stack (×${activeStackItems.length})`;
+
+      return (
+        <div className="hm-stack-view-wrap">
+          <div className="hm-stack-banner">
+            <button
+              type="button"
+              className="hm-stack-back-btn"
+              onClick={handleExitBurstStack}
+              title={`Back to ${appMode === "conveyor" ? "Conveyor" : "Classic"} gallery (Esc)`}
+            >
+              <ArrowLeft size={13} />
+              <span>Back to {appMode === "conveyor" ? "Conveyor" : "Classic"}</span>
+            </button>
+
+            <span className="hm-stack-banner-pill">
+              <Layers size={11} />
+              <span>{activeStackItems.length} variations</span>
+            </span>
+
+            {stackRenaming ? (
+              <form
+                className="hm-stack-rename-form"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleSaveStackName(stackNameDraft);
+                }}
+              >
+                <input
+                  type="text"
+                  className="hm-stack-rename-input"
+                  value={stackNameDraft}
+                  onChange={(e) => setStackNameDraft(e.target.value)}
+                  placeholder="Name this stack..."
+                  maxLength={32}
+                  autoFocus
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.stopPropagation();
+                      setStackRenaming(false);
+                    }
+                  }}
+                />
+                <button type="submit" className="hm-stack-rename-save">
+                  Save
+                </button>
+                {currentStackName && (
+                  <button
+                    type="button"
+                    className="hm-stack-rename-clear"
+                    onClick={() => handleSaveStackName("")}
+                    title="Clear custom name"
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </form>
+            ) : (
+              <button
+                type="button"
+                className={`hm-stack-name-btn ${currentStackName ? "has-name" : ""}`}
+                onClick={() => {
+                  setStackNameDraft(currentStackName);
+                  setStackRenaming(true);
+                }}
+                title={
+                  currentStackName
+                    ? `Stack name: "${currentStackName}" — click to rename or clear`
+                    : "Give this stack a custom name (replaces folder pill when stacked)"
+                }
+              >
+                <Tag size={11} />
+                <span>{currentStackName || "Name Stack"}</span>
+              </button>
+            )}
+
+            {promptPeek && (
+              <span className="hm-stack-prompt-peek" title={promptPeek}>
+                {promptPeek}
+              </span>
+            )}
+
+            <button
+              type="button"
+              className="hm-stack-inspect-btn"
+              onClick={() =>
+                safeInspectSingle?.({
+                  item: activeStackItems[0],
+                  items: activeStackItems,
+                  sourceLabel: stackTitleLabel,
+                })
+              }
+              title="Open #1 in Lightbox (or click any card directly)"
+            >
+              Inspect #1
+            </button>
+          </div>
+
+          <div className="hm-stack-view-stage">
+            <ClassicGridEngine
+              items={activeStackItems}
+              layoutStyle={stackLayoutStyle}
+              cols={cfg.cols}
+              sizeFill={cfg.sizeFill}
+              tileShape={cfg.tileShape}
+              ratioTame={cfg.ratioTame ?? 0}
+              wideSpan={cfg.wideSpan ?? false}
+              gap={cfg.gap}
+              cornerRadius={cfg.cornerRadius ?? 12}
+              autoSpeed={cfg.paused ? 0 : cfg.autoSpeed}
+              edgeFX={cfg.edgeFX}
+              cursorSteer={cfg.cursorSteer}
+              hoverBrake={cfg.hoverBrake}
+              loopWrap={cfg.loopWrap}
+              edgeFade={cfg.edgeFade}
+              showMetadata={cfg.showMetadata ?? true}
+              hoverFX={cfg.hoverFX}
+              uncropHover={cfg.uncropHover ?? false}
+              isActiveZone={!anyModalOpen}
+              resetKey={classicResetKey}
+              selectedKeys={selectedKeys}
+              vanishingKeys={vanishingKeys}
+              onTileClick={(e, it) => handleClassicTileClick(e, it, activeStackItems)}
+              onClearSelection={() => setSelectedKeys(new Set())}
+              dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
+              isDraggingFiles={Boolean(activeDrag)}
+              onBeginTileDrag={handleBeginTileDrag}
+              onInspect={(payload) =>
+                safeInspectSingle?.(
+                  payload && typeof payload === "object" && payload.item
+                    ? { ...payload, sourceLabel: stackTitleLabel }
+                    : { item: payload, items: activeStackItems, sourceLabel: stackTitleLabel }
+                )
+              }
+            />
+          </div>
+        </div>
+      );
+    }
     if (appMode === "classic") {
       const cfg = singleCfgs.classic;
       return (
         <ClassicGridEngine
-          items={singleFilteredItems}
+          items={classicDisplayItems}
           layoutStyle={cfg.layoutStyle}
           cols={cfg.cols}
           sizeFill={cfg.sizeFill}
@@ -5933,7 +6324,7 @@ export default function App() {
           resetKey={classicResetKey}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
-          onTileClick={handleClassicTileClick}
+          onTileClick={(e, it) => handleClassicTileClick(e, it, classicDisplayItems)}
           onClearSelection={() => setSelectedKeys(new Set())}
           dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
           isDraggingFiles={Boolean(activeDrag)}
@@ -5946,7 +6337,7 @@ export default function App() {
       const cfg = singleCfgs.conveyor;
       return (
         <ConveyorBrick
-          items={singleFilteredItems}
+          items={classicDisplayItems}
           axis={cfg.axis}
           flowMode={cfg.flowMode}
           turnStyle={cfg.turnStyle}
@@ -5967,7 +6358,7 @@ export default function App() {
           isActiveZone={!anyModalOpen}
           selectedKeys={selectedKeys}
           vanishingKeys={vanishingKeys}
-          onTileClick={handleClassicTileClick}
+          onTileClick={(e, it) => handleClassicTileClick(e, it, classicDisplayItems)}
           onClearSelection={() => setSelectedKeys(new Set())}
           dragToMoveEnabled={folderSidebarMode === "static" && !purgatoryOpen && !drawerOpen}
           isDraggingFiles={Boolean(activeDrag)}
@@ -6268,6 +6659,32 @@ export default function App() {
                 >
                   <Globe size={11} />
                 </button>
+
+                {(appMode === "classic" || appMode === "conveyor") && !purgatoryOpen && !duplicatesOpen && (
+                  <button
+                    type="button"
+                    className={`hm-search-chip ${isStackingActive ? "active" : ""}`}
+                    disabled={isDetailListActive}
+                    onClick={() => toggleStackBurstsForMode(appMode)}
+                    title={
+                      isDetailListActive
+                        ? "Auto-Stack Bursts is paused in Detail List view (switch to Grid or Masonry)"
+                        : isStackingActive
+                        ? `Auto-Stack Bursts ON for ${
+                            appMode === "conveyor" ? "Conveyor" : "Classic"
+                          } (${Math.max(
+                            0,
+                            singleFilteredItems.length - classicDisplayItems.length
+                          )} variations tucked into Bento ×N stacks — click to expand all)`
+                        : `Auto-Stack Bursts (${
+                            appMode === "conveyor" ? "Conveyor" : "Classic"
+                          }): collapse identical-prompt seed runs into Bento ×N stack cards`
+                    }
+                    aria-label="Toggle Auto-Stack Bursts"
+                  >
+                    <Layers size={11} />
+                  </button>
+                )}
 
                 <button
                   type="button"
@@ -6913,6 +7330,12 @@ export default function App() {
           patchSlideshow={patchSlideshow}
           patchMusic={patchMusic}
           onResetEngineDefaults={handleResetEngineDefaults}
+          stackBursts={
+            drawerEngineMode === "conveyor"
+              ? stackBurstsByMode.conveyor
+              : stackBurstsByMode.classic
+          }
+          onToggleStackBursts={() => toggleStackBurstsForMode(drawerEngineMode)}
           audioFolders={audioFolders}
           musicFolderFilter={musicFolderFilter}
           setMusicFolderFilter={setMusicFolderFilter}

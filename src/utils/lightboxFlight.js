@@ -365,9 +365,10 @@ export function getThumbnailUrl(item, { maxEdge = 640 } = {}) {
   if (!item) return "";
   const rootQ = item.root_id ? `&root_id=${encodeURIComponent(item.root_id)}` : "";
   const maxQ = maxEdge && maxEdge !== 640 ? `&max=${Math.round(maxEdge)}` : "";
+  const verQ = item.mtime ? `&v=${Math.round(Number(item.mtime) || 0)}` : "";
   return `/api/thumbnail?filename=${encodeURIComponent(item.filename)}&subfolder=${encodeURIComponent(
     item.subfolder || ""
-  )}${rootQ}${maxQ}`;
+  )}${rootQ}${maxQ}${verQ}`;
 }
 
 /**
