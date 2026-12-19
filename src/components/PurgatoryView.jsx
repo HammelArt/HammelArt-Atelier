@@ -119,6 +119,12 @@ export default function PurgatoryView({
 
   const confirmItems =
     confirmTarget === "both" ? [...sortedVisualItems, ...sortedAudioItems] : activeItems;
+
+  useEffect(() => {
+    if (confirmTarget && confirmItems.length === 0) {
+      setConfirmTarget(null);
+    }
+  }, [confirmTarget, confirmItems.length]);
   const confirmLabel =
     confirmTarget === "both"
       ? `${sortedVisualItems.length} visual + ${sortedAudioItems.length} audio files`
@@ -347,7 +353,7 @@ export default function PurgatoryView({
       </div>
 
       {confirmTarget && (
-        <div className="hm-purg-confirm-backdrop" onClick={() => setConfirmTarget(null)}>
+        <div className="hm-purg-confirm-backdrop" onClick={() => !purging && setConfirmTarget(null)}>
           <div
             className="hm-purg-confirm-modal"
             onClick={(e) => e.stopPropagation()}
@@ -365,12 +371,13 @@ export default function PurgatoryView({
               Bin). This cannot be undone — are you really sure?
             </p>
             <div className="hm-purg-confirm-actions">
-              <button type="button" className="hm-btn" onClick={() => setConfirmTarget(null)}>
+              <button type="button" className="hm-btn" disabled={purging} onClick={() => setConfirmTarget(null)}>
                 Cancel
               </button>
               <button
                 type="button"
                 className="hm-btn hm-purg-confirm-fire"
+                disabled={purging || confirmItems.length === 0}
                 onClick={() => {
                   const batch = confirmItems;
                   setConfirmTarget(null);

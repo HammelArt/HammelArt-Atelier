@@ -280,10 +280,15 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
   const storeRef = useRef(null);
   const fileInputRef = useRef(null);
   const editSeqRef = useRef(0);
+  const previewUrlRef = useRef("");
+  const confirmDeleteTimerRef = useRef(null);
   draftRef.current = draft;
   storeRef.current = store;
+  previewUrlRef.current = previewUrl;
 
-  const toast = useCallback((msg) => curation?.showToast?.(msg), [curation]);
+  const showToastRef = useRef(curation?.showToast);
+  showToastRef.current = curation?.showToast;
+  const toast = useCallback((msg) => showToastRef.current?.(msg), []);
 
   // Load presets, fonts & logo assets whenever the modal opens
   useEffect(() => {
@@ -319,11 +324,26 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
     if (isOpen) return;
     dragRef.current = null;
     setDragging(false);
+    setConfirmDelete(false);
+    clearTimeout(confirmDeleteTimerRef.current);
+    confirmDeleteTimerRef.current = null;
     setPreviewUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
+      previewUrlRef.current = "";
       return "";
     });
   }, [isOpen]);
+
+  useEffect(() => {
+    return () => {
+      clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = null;
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = "";
+      }
+    };
+  }, []);
 
   const flushSave = useCallback(async () => {
     const d = draftRef.current;
@@ -408,6 +428,14 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
       };
     });
   }, []);
+
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    const el = stageRef.current;
+    if (!el) return undefined;
+    el.addEventListener("wheel", handleStageWheel, { passive: false });
+    return () => el.removeEventListener("wheel", handleStageWheel);
+  }, [isOpen, handleStageWheel]);
 
   const handleStagePointerDown = useCallback(
     (e) => {
@@ -513,6 +541,7 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
     if (!isOpen) return undefined;
     const onKey = (e) => {
       if (e.key === "Escape") {
+        if (document.querySelector(".hm-themed-menu")) return;
         e.preventDefault();
         e.stopPropagation();
         if (renaming) {
@@ -537,6 +566,8 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
       setSaveState("saved");
       setRenaming(false);
       setConfirmDelete(false);
+      clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = null;
     },
     [selectedId]
   );
@@ -573,9 +604,15 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
     if (!draft) return;
     if (!confirmDelete) {
       setConfirmDelete(true);
-      setTimeout(() => setConfirmDelete(false), 3200);
+      clearTimeout(confirmDeleteTimerRef.current);
+      confirmDeleteTimerRef.current = setTimeout(() => {
+        confirmDeleteTimerRef.current = null;
+        setConfirmDelete(false);
+      }, 3200);
       return;
     }
+    clearTimeout(confirmDeleteTimerRef.current);
+    confirmDeleteTimerRef.current = null;
     setConfirmDelete(false);
     setBusy(true);
     try {
@@ -875,7 +912,6 @@ export function WatermarkStudioModal({ isOpen, item, onClose, curation, onSavedI
             <div
               ref={stageRef}
               className={`hm-wm-stage bg-${previewBg} ${view.scale > 1.01 ? "is-zoomed" : ""} ${dragging ? "is-dragging" : ""}`}
-              onWheel={handleStageWheel}
               onPointerDown={handleStagePointerDown}
               onPointerMove={handleStagePointerMove}
               onPointerUp={handleStagePointerUp}

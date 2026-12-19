@@ -11,7 +11,7 @@ const TOUR_STOPS = [
   },
   {
     id: "folders",
-    selectors: [".hm-folder-sidebar", ".hm-folder-source-bar"],
+    selectors: [".hm-folder-sidebar", ".hm-source-bar-wrap"],
     title: "Folder Tree & Drag-to-Sort",
     badge: "Step 2 of 5",
     body: "Filter by subfolder, build new directories, or hold-and-drag any card straight onto a folder here to organize your output cleanly.",

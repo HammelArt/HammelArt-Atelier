@@ -325,12 +325,17 @@ def sanitize_watermark_preset(raw: object, existing_id: str | None = None) -> di
     if size_basis not in SIZE_BASES:
         size_basis = "area"
 
+    try:
+        updated_at = int(raw.get("updated_at") or int(time.time() * 1000))
+    except (TypeError, ValueError):
+        updated_at = int(time.time() * 1000)
+
     return {
         "id": pid,
         "name": name,
         "strip_metadata": raw.get("strip_metadata", True) is not False,
         "size_basis": size_basis,
-        "updated_at": int(raw.get("updated_at") or int(time.time() * 1000)),
+        "updated_at": updated_at,
         "logo": {
             "enabled": raw_logo.get("enabled", True) is not False,
             "source": logo_source,
@@ -362,7 +367,8 @@ def sanitize_watermark_preset(raw: object, existing_id: str | None = None) -> di
 
 def load_watermarks_store(store_path: str) -> dict:
     with _STORE_LOCK:
-        if os.path.isfile(store_path):
+        file_existed = os.path.isfile(store_path)
+        if file_existed:
             try:
                 with open(store_path, "r", encoding="utf-8") as fh:
                     data = json.load(fh)
@@ -377,12 +383,15 @@ def load_watermarks_store(store_path: str) -> dict:
                     if not any(p["id"] == active_id for p in presets):
                         active_id = presets[0]["id"]
                     return {"version": 2, "active_id": active_id, "presets": presets}
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"[HammelArt Atelier] Warning: failed to read {store_path}, returning defaults in-memory without overwriting disk: {exc}")
 
         starters = default_starter_presets()
         initial = {"version": 2, "active_id": starters[0]["id"], "presets": starters}
-        _write_store_locked(store_path, initial)
+        if not file_existed:
+            _write_store_locked(store_path, initial)
+        else:
+            print(f"[HammelArt Atelier] Warning: existing {store_path} had no valid presets; preserving file on disk.")
         return copy.deepcopy(initial)
 
 
@@ -488,7 +497,9 @@ def _anchor_xy(
     else:
         y = (canvas_h - item_h) // 2
 
-    return max(0, min(canvas_w - item_w, x)), max(0, min(canvas_h - item_h, y))
+    cx = ((canvas_w - item_w) // 2) if item_w >= canvas_w else max(0, min(canvas_w - item_w, x))
+    cy = ((canvas_h - item_h) // 2) if item_h >= canvas_h else max(0, min(canvas_h - item_h, y))
+    return cx, cy
 
 
 def _apply_alpha_scale(rgba_img: Image.Image, opacity_pct: float) -> Image.Image:
@@ -502,10 +513,10 @@ def _apply_alpha_scale(rgba_img: Image.Image, opacity_pct: float) -> Image.Image
     return out
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=16)
 def _render_crest_cached(target_w: int, rgb: tuple[int, int, int]) -> Image.Image:
-    supersample = 2
-    hi_w = max(32, int(round(target_w * supersample)))
+    supersample = 2 if target_w < 1024 else 1
+    hi_w = min(2048, max(32, int(round(target_w * supersample))))
     hi_h = max(30, int(round(hi_w * _CREST_ASPECT)))
     sx = hi_w / 1024.0
     sy = hi_h / 960.0
@@ -540,10 +551,11 @@ def _render_crest_cached(target_w: int, rgb: tuple[int, int, int]) -> Image.Imag
         ty = int(round(band_top + (band_h - th) * 0.5 - bbox[1]))
         draw.text((tx, ty), label, font=font, fill=(rgb[0], rgb[1], rgb[2], 255))
 
-    return hi.resize(
-        (max(16, int(round(target_w))), max(15, int(round(hi_h / supersample)))),
-        Image.Resampling.LANCZOS,
-    )
+    out_w = max(16, int(round(target_w)))
+    out_h = max(15, int(round(out_w * _CREST_ASPECT)))
+    if hi.size == (out_w, out_h):
+        return hi
+    return hi.resize((out_w, out_h), Image.Resampling.LANCZOS)
 
 
 def _render_crest_logo(target_w: int, color_hex: str) -> Image.Image:
@@ -600,10 +612,13 @@ def _build_logo_image(logo_cfg: dict, ref: float, canvas_w: int, canvas_h: int, 
 
     if logo_cfg.get("source") == "file" and logo_cfg.get("filename") and assets_dir:
         cand = os.path.join(assets_dir, os.path.basename(logo_cfg["filename"]))
-        if os.path.isfile(cand):
+        if os.path.isfile(cand) and not os.path.islink(cand):
             try:
                 with Image.open(cand) as lf:
-                    lf_rgba = lf.convert("RGBA")
+                    lf_tr = ImageOps.exif_transpose(lf)
+                    lf_rgba = lf_tr.convert("RGBA") if lf_tr.mode != "RGBA" else lf_tr.copy()
+                    if lf_tr is not lf:
+                        lf_tr.close()
                 lw, lh = lf_rgba.size
                 # Normalize by visual footprint sqrt(w*h): wide wordmarks and square
                 # crests keep an equal visual weight for the same size slider value.
@@ -611,6 +626,7 @@ def _build_logo_image(logo_cfg: dict, ref: float, canvas_w: int, canvas_h: int, 
                 nw = max(4, int(round(lw * scale)))
                 nh = max(4, int(round(lh * scale)))
                 logo_img = lf_rgba.resize((nw, nh), Image.Resampling.LANCZOS)
+                lf_rgba.close()
             except Exception:
                 logo_img = None
 
@@ -618,20 +634,33 @@ def _build_logo_image(logo_cfg: dict, ref: float, canvas_w: int, canvas_h: int, 
         crest_w = footprint / math.sqrt(_CREST_ASPECT)
         logo_img = _render_crest_logo(int(round(crest_w)), logo_cfg.get("color", "#ffffff"))
 
+    rot = float(logo_cfg.get("rotation") or 0)
+    if abs(rot) >= 0.5:
+        rotated = logo_img.rotate(-rot, expand=True, resample=Image.Resampling.BICUBIC)
+        logo_img.close()
+        logo_img = rotated
+
     lw, lh = logo_img.size
     max_w = canvas_w * 0.9
     max_h = canvas_h * 0.9
     shrink = min(1.0, max_w / float(lw), max_h / float(lh))
     if shrink < 1.0:
-        logo_img = logo_img.resize(
+        shrunk = logo_img.resize(
             (max(4, int(round(lw * shrink))), max(4, int(round(lh * shrink)))),
             Image.Resampling.LANCZOS,
         )
-
-    rot = float(logo_cfg.get("rotation") or 0)
-    if abs(rot) >= 0.5:
-        logo_img = logo_img.rotate(-rot, expand=True, resample=Image.Resampling.BICUBIC)
+        logo_img.close()
+        logo_img = shrunk
     return logo_img
+
+
+def _synthesize_background(w: int, h: int, bg: str) -> Image.Image:
+    grad = Image.linear_gradient("L").resize((max(1, w), max(1, h)), Image.Resampling.BILINEAR)
+    if bg == "dark":
+        colored = ImageOps.colorize(grad, black=(8, 8, 14), white=(40, 38, 54))
+    else:
+        colored = ImageOps.colorize(grad, black=(255, 255, 255), white=(204, 207, 214))
+    return colored.convert("RGBA")
 
 
 def _apply_background(base: Image.Image, background: str) -> Image.Image:
@@ -639,12 +668,7 @@ def _apply_background(base: Image.Image, background: str) -> Image.Image:
     if bg not in ("dark", "bright"):
         return base
     w, h = base.size
-    grad = Image.linear_gradient("L").resize((w, h), Image.Resampling.BILINEAR)
-    if bg == "dark":
-        colored = ImageOps.colorize(grad, black=(8, 8, 14), white=(40, 38, 54))
-    else:
-        colored = ImageOps.colorize(grad, black=(255, 255, 255), white=(204, 207, 214))
-    return colored.convert("RGBA")
+    return _synthesize_background(w, h, bg)
 
 
 def apply_watermark_to_path(
@@ -658,22 +682,52 @@ def apply_watermark_to_path(
     background: str = "",
 ) -> bytes:
     src_info: dict = {}
-    with Image.open(src_path) as im_raw:
-        src_info = dict(getattr(im_raw, "info", {}) or {})
-        base = ImageOps.exif_transpose(im_raw)
-        base = base.convert("RGBA") if base.mode != "RGBA" else base.copy()
+    exif_bytes: bytes = b""
+    icc_profile: bytes = b""
+    bg_mode = str(background or "").strip().lower()
+    if bg_mode in ("dark", "bright"):
+        with Image.open(src_path) as im_raw:
+            src_info = dict(getattr(im_raw, "info", {}) or {})
+            w0, h0 = im_raw.size
+            try:
+                orient = im_raw.getexif().get(274)
+                if orient in (5, 6, 7, 8):
+                    w0, h0 = h0, w0
+            except Exception:
+                pass
+        if max_dim and max_dim > 0:
+            longest = max(w0, h0)
+            if longest > max_dim:
+                scale = max_dim / float(longest)
+                w0 = max(1, int(round(w0 * scale)))
+                h0 = max(1, int(round(h0 * scale)))
+        base = _synthesize_background(w0, h0, bg_mode)
+    else:
+        with Image.open(src_path) as im_raw:
+            src_info = dict(getattr(im_raw, "info", {}) or {})
+            raw_icc = src_info.get("icc_profile")
+            if isinstance(raw_icc, (bytes, bytearray)) and raw_icc:
+                icc_profile = bytes(raw_icc)
+            try:
+                ex = im_raw.getexif()
+                if ex:
+                    if 274 in ex:
+                        ex[274] = 1
+                    exif_bytes = ex.tobytes()
+            except Exception:
+                exif_bytes = b""
+            base = ImageOps.exif_transpose(im_raw)
+            base = base.convert("RGBA") if base.mode != "RGBA" else base.copy()
 
-    if max_dim and max_dim > 0:
-        w0, h0 = base.size
-        longest = max(w0, h0)
-        if longest > max_dim:
-            scale = max_dim / float(longest)
-            base = base.resize(
-                (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))),
-                Image.Resampling.LANCZOS,
-            )
-
-    base = _apply_background(base, background)
+        if max_dim and max_dim > 0:
+            w0, h0 = base.size
+            longest = max(w0, h0)
+            if longest > max_dim:
+                scale = max_dim / float(longest)
+                base = base.resize(
+                    (max(1, int(round(w0 * scale))), max(1, int(round(h0 * scale)))),
+                    Image.Resampling.LANCZOS,
+                )
     w, h = base.size
     clean_preset = sanitize_watermark_preset(preset) or default_starter_presets()[0]
     ref = _ref_dim(w, h, clean_preset.get("size_basis", "area"))
@@ -733,13 +787,37 @@ def apply_watermark_to_path(
 
     buf = io.BytesIO()
     fmt = str(out_format or "png").strip().lower()
+    keep_meta = clean_preset.get("strip_metadata", True) is False and not background
+    save_extra: dict = {}
+    if icc_profile and not background:
+        save_extra["icc_profile"] = icc_profile
+    if keep_meta and exif_bytes:
+        if fmt in ("jpg", "jpeg"):
+            if len(exif_bytes) <= 65500:
+                save_extra["exif"] = exif_bytes
+        else:
+            save_extra["exif"] = exif_bytes
+
     if fmt in ("jpg", "jpeg"):
-        base.convert("RGB").save(buf, format="JPEG", quality=max(50, min(99, int(quality))))
+        bg_rgb = Image.new("RGB", base.size, (255, 255, 255))
+        bg_rgb.paste(base, mask=base.getchannel("A"))
+        try:
+            try:
+                bg_rgb.save(buf, format="JPEG", quality=max(50, min(99, int(quality))), **save_extra)
+            except ValueError:
+                if "exif" not in save_extra:
+                    raise
+                save_extra.pop("exif", None)
+                buf.seek(0)
+                buf.truncate(0)
+                bg_rgb.save(buf, format="JPEG", quality=max(50, min(99, int(quality))), **save_extra)
+        finally:
+            bg_rgb.close()
     elif fmt == "webp":
-        base.save(buf, format="WEBP", quality=max(50, min(99, int(quality))))
+        base.save(buf, format="WEBP", quality=max(50, min(99, int(quality))), **save_extra)
     else:
         pnginfo = None
-        if clean_preset.get("strip_metadata", True) is False and not background:
+        if keep_meta:
             try:
                 from PIL.PngImagePlugin import PngInfo
 
@@ -749,5 +827,8 @@ def apply_watermark_to_path(
                         pnginfo.add_text(k, v)
             except Exception:
                 pnginfo = None
-        base.save(buf, format="PNG", optimize=False, pnginfo=pnginfo)
+        png_kwargs: dict = {"optimize": False, "pnginfo": pnginfo}
+        if icc_profile and not background:
+            png_kwargs["icc_profile"] = icc_profile
+        base.save(buf, format="PNG", **png_kwargs)
     return buf.getvalue()

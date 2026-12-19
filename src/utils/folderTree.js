@@ -408,8 +408,12 @@ function countZonesReferencingRoot(node, rootId, affectedComboIdsSet) {
   if (node.type === "zone") {
     return zoneSpecReferencesRoot(node.folderFilter, rootId, affectedComboIdsSet);
   }
-  if (node.type === "split" && Array.isArray(node.children)) {
-    return node.children.some((c) => countZonesReferencingRoot(c, rootId, affectedComboIdsSet));
+  if (node.type === "split") {
+    if (countZonesReferencingRoot(node.a, rootId, affectedComboIdsSet)) return true;
+    if (countZonesReferencingRoot(node.b, rootId, affectedComboIdsSet)) return true;
+    if (Array.isArray(node.children)) {
+      return node.children.some((c) => countZonesReferencingRoot(c, rootId, affectedComboIdsSet));
+    }
   }
   return false;
 }
@@ -501,11 +505,14 @@ function cleanZoneNodeForRootRemoval(node, rootId, deletedComboIdsSet) {
     }
     return node;
   }
-  if (node.type === "split" && Array.isArray(node.children)) {
-    return {
-      ...node,
-      children: node.children.map((c) => cleanZoneNodeForRootRemoval(c, rootId, deletedComboIdsSet)),
-    };
+  if (node.type === "split") {
+    const next = { ...node };
+    if (node.a) next.a = cleanZoneNodeForRootRemoval(node.a, rootId, deletedComboIdsSet);
+    if (node.b) next.b = cleanZoneNodeForRootRemoval(node.b, rootId, deletedComboIdsSet);
+    if (Array.isArray(node.children)) {
+      next.children = node.children.map((c) => cleanZoneNodeForRootRemoval(c, rootId, deletedComboIdsSet));
+    }
+    return next;
   }
   return node;
 }
@@ -522,11 +529,14 @@ function cleanLiveWallNodeForRootRemoval(node, rootId) {
     }
     return node;
   }
-  if (node.type === "split" && Array.isArray(node.children)) {
-    return {
-      ...node,
-      children: node.children.map((c) => cleanLiveWallNodeForRootRemoval(c, rootId)),
-    };
+  if (node.type === "split") {
+    const next = { ...node };
+    if (node.a) next.a = cleanLiveWallNodeForRootRemoval(node.a, rootId);
+    if (node.b) next.b = cleanLiveWallNodeForRootRemoval(node.b, rootId);
+    if (Array.isArray(node.children)) {
+      next.children = node.children.map((c) => cleanLiveWallNodeForRootRemoval(c, rootId));
+    }
+    return next;
   }
   return node;
 }

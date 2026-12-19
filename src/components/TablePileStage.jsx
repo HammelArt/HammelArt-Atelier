@@ -309,6 +309,21 @@ export default function TablePileStage({
     });
   }, []);
 
+  // Pause desk videos only while Lightbox covers the stage; resume cleanly on close
+  useEffect(() => {
+    videoMapRef.current.forEach((vid) => {
+      if (!vid) return;
+      try {
+        if (lightboxOpen) {
+          if (!vid.paused) vid.pause();
+        } else if (vid.paused) {
+          const p = vid.play?.();
+          if (p?.catch) p.catch(() => {});
+        }
+      } catch {}
+    });
+  }, [lightboxOpen]);
+
   const scheduleHoverAudio = useCallback(
     (uid) => {
       hoveredCardUidRef.current = uid;
@@ -1497,6 +1512,13 @@ export default function TablePileStage({
               data-pile-uid={entry.uid}
               onPointerEnter={() => {
                 if (isVideoItem(entry.item)) {
+                  const hv = videoMapRef.current.get(entry.uid);
+                  if (hv && hv.paused && !lightboxOpen) {
+                    try {
+                      const p = hv.play?.();
+                      if (p?.catch) p.catch(() => {});
+                    } catch {}
+                  }
                   scheduleHoverAudio(entry.uid);
                 } else {
                   hoveredCardUidRef.current = null;

@@ -44,6 +44,10 @@ if ($IsReady) {
     exit 0
 }
 
+if ($CheckOnly) {
+    exit 1
+}
+
 if (-not (Test-Path $PyExe)) {
     Write-Host "[HammelArt Setup] Downloading standalone Python 3.11 runtime (~10 MB)..." -ForegroundColor Cyan
     New-Item -ItemType Directory -Force -Path $RuntimeDir | Out-Null

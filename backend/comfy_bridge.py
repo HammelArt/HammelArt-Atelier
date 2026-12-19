@@ -345,7 +345,13 @@ def install_bridge_to_comfy(
 
     cn_dir = str(target_custom_nodes or "").strip()
     root_dir = str(target_root or "").strip()
-    if not cn_dir and root_dir:
+    if cn_dir:
+        abs_cn = os.path.abspath(cn_dir)
+        if os.path.basename(abs_cn).lower() != "custom_nodes":
+            sub_cn = os.path.join(abs_cn, "custom_nodes")
+            if os.path.isdir(sub_cn):
+                cn_dir = sub_cn
+    elif root_dir:
         cand_cn = os.path.join(os.path.abspath(root_dir), "custom_nodes")
         if os.path.isdir(cand_cn):
             cn_dir = cand_cn
@@ -407,7 +413,13 @@ def sync_installed_bridge_if_needed(
 
     cn_dir = str(target_custom_nodes or "").strip()
     root_dir = str(target_root or "").strip()
-    if not cn_dir and root_dir:
+    if cn_dir:
+        abs_cn = os.path.abspath(cn_dir)
+        if os.path.basename(abs_cn).lower() != "custom_nodes":
+            sub_cn = os.path.join(abs_cn, "custom_nodes")
+            if os.path.isdir(sub_cn):
+                cn_dir = sub_cn
+    elif root_dir:
         cand_cn = os.path.join(os.path.abspath(root_dir), "custom_nodes")
         if os.path.isdir(cand_cn):
             cn_dir = cand_cn
@@ -571,18 +583,22 @@ def open_comfy_folder_explorer(
         elif os.path.isdir(user_dir):
             target = user_dir
 
-    if not target or not os.path.isdir(target):
-        return {"ok": False, "error": f"ComfyUI folder not found: {clean_key}"}
+    safe_target = _is_safe_local_dir(target)
+    if not safe_target:
+        return {"ok": False, "error": f"ComfyUI folder not found or unsafe: {clean_key}"}
 
     try:
-        os.startfile(target)
-        return {"ok": True, "path": target}
+        os.startfile(safe_target)
+        return {"ok": True, "path": safe_target}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
 
 
 def inspect_picked_comfy_folder(picked_path: str, lab_root: str = "") -> Dict[str, Any]:
-    clean = os.path.abspath(str(picked_path or "").strip())
+    raw = str(picked_path or "").strip()
+    if not raw:
+        return {"ok": False, "error": "Selected directory does not exist"}
+    clean = os.path.abspath(raw)
     if not clean or not os.path.isdir(clean):
         return {"ok": False, "error": "Selected directory does not exist"}
 
@@ -735,7 +751,7 @@ def _open_windows_save_dialog_sync(
             if not os.path.isdir(target_init):
                 parent_def = os.path.dirname(target_init)
                 if os.path.isdir(parent_def):
-                    os.makedirs(target_init, exist_ok=True)
+                    target_init = parent_def
             if os.path.isdir(target_init):
                 hr_si = shell32.SHCreateItemFromParsingName(
                     target_init, None, ctypes.byref(IID_IShellItem), ctypes.byref(p_init_si)

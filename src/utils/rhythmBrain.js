@@ -634,6 +634,10 @@ export const rhythmBrain = {
     return pipes;
   },
 
+  getSmoothFreqBins() {
+    return smoothFreqBins;
+  },
+
   resetAgc() {
     agcStates.kick = makeAgcState();
     agcStates.bass = makeAgcState();
@@ -683,10 +687,10 @@ export const rhythmBrain = {
       this.resetAgc();
     }
 
-    if (lastStepAt > 0 && nowMs - lastStepAt < 1.5) {
+    if (lastStepAt > 0 && nowMs - lastStepAt < 14.5) {
       return pipes;
     }
-    const dt = lastStepAt > 0 ? Math.min(50, Math.max(1.5, nowMs - lastStepAt)) : 16.67;
+    const dt = lastStepAt > 0 ? Math.min(50, Math.max(14.5, nowMs - lastStepAt)) : 16.67;
     lastStepAt = nowMs;
     const dtFactor = dt / 16.67;
 
@@ -696,15 +700,13 @@ export const rhythmBrain = {
     if (!pState?.isPlaying || !beatAnalyser || !smoothAnalyser) {
       kickArmed = true;
       const decay = Math.pow(0.82, dtFactor);
-      pipes = {
-        kick: pipes.kick * decay < 0.005 ? 0 : pipes.kick * decay,
-        bass: pipes.bass * decay < 0.005 ? 0 : pipes.bass * decay,
-        mid: pipes.mid * decay < 0.005 ? 0 : pipes.mid * decay,
-        high: pipes.high * decay < 0.005 ? 0 : pipes.high * decay,
-        energy: pipes.energy * decay < 0.005 ? 0 : pipes.energy * decay,
-        kickTriggered: false,
-        active: false,
-      };
+      pipes.kick = pipes.kick * decay < 0.005 ? 0 : pipes.kick * decay;
+      pipes.bass = pipes.bass * decay < 0.005 ? 0 : pipes.bass * decay;
+      pipes.mid = pipes.mid * decay < 0.005 ? 0 : pipes.mid * decay;
+      pipes.high = pipes.high * decay < 0.005 ? 0 : pipes.high * decay;
+      pipes.energy = pipes.energy * decay < 0.005 ? 0 : pipes.energy * decay;
+      pipes.kickTriggered = false;
+      pipes.active = false;
       return pipes;
     }
 
@@ -766,15 +768,13 @@ export const rhythmBrain = {
     const nextHigh = pipes.high + (normHigh - pipes.high) * alpha;
     const nextEnergy = Math.min(1, nextBass * 0.35 + nextMid * 0.38 + nextHigh * 0.27);
 
-    pipes = {
-      kick: nextKick < 0.004 ? 0 : nextKick,
-      bass: nextBass < 0.004 ? 0 : nextBass,
-      mid: nextMid < 0.004 ? 0 : nextMid,
-      high: nextHigh < 0.004 ? 0 : nextHigh,
-      energy: nextEnergy < 0.004 ? 0 : nextEnergy,
-      kickTriggered,
-      active: true,
-    };
+    pipes.kick = nextKick < 0.004 ? 0 : nextKick;
+    pipes.bass = nextBass < 0.004 ? 0 : nextBass;
+    pipes.mid = nextMid < 0.004 ? 0 : nextMid;
+    pipes.high = nextHigh < 0.004 ? 0 : nextHigh;
+    pipes.energy = nextEnergy < 0.004 ? 0 : nextEnergy;
+    pipes.kickTriggered = kickTriggered;
+    pipes.active = true;
     return pipes;
   },
 
@@ -876,6 +876,10 @@ export const rhythmBrain = {
       global: patchStore.global,
       overrides: curOverrides,
     };
+    const effective = resolveEffectivePatch(activeStageMode);
+    if (!effective.enabled || !effective.themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
     saveStoredPatchStore(patchStore);
     emitConfig();
     syncVisualFxLoop();
@@ -897,6 +901,9 @@ export const rhythmBrain = {
           global: nextPatch,
           overrides: patchStore.overrides || {},
         };
+    if (!resolveEffectivePatch(activeStageMode).themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
     saveStoredPatchStore(patchStore);
     emitConfig();
     syncVisualFxLoop();
@@ -926,6 +933,9 @@ export const rhythmBrain = {
           overrides: patchStore.overrides || {},
         };
     if (!nextPatch.themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
+    if (!resolveEffectivePatch(activeStageMode).themeRotation?.enabled) {
       restoreStaticAccentTheme();
     }
     saveStoredPatchStore(patchStore);
@@ -958,6 +968,9 @@ export const rhythmBrain = {
           global: nextPatch,
           overrides: patchStore.overrides || {},
         };
+    if (!resolveEffectivePatch(activeStageMode).themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
     saveStoredPatchStore(patchStore);
     emitConfig();
     syncVisualFxLoop();
@@ -991,6 +1004,9 @@ export const rhythmBrain = {
     if (!nextPatch.themeRotation?.enabled) {
       restoreStaticAccentTheme();
     }
+    if (!resolveEffectivePatch(activeStageMode).themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
     saveStoredPatchStore(patchStore);
     emitConfig();
     syncVisualFxLoop();
@@ -1012,6 +1028,9 @@ export const rhythmBrain = {
           global: nextPatch,
           overrides: patchStore.overrides || {},
         };
+    if (!resolveEffectivePatch(activeStageMode).themeRotation?.enabled) {
+      restoreStaticAccentTheme();
+    }
     saveStoredPatchStore(patchStore);
     emitConfig();
     syncVisualFxLoop();
@@ -1278,10 +1297,10 @@ const VFX_LIVE_CSS = `
   html[data-vfx-motion="1"] .hm-music-card { translate: 0px 0px; scale: 1; rotate: 0deg; }
   html[data-vfx-motion-combo="1"]:not([data-vfx-rim-split="1"]) .cb-tile-fx::before,
   html[data-vfx-motion-combo="1"]:not([data-vfx-rim-split="1"]) .hm-music-card::before { opacity: 0; }
-  html[data-vfx-btn="1"] :is(.hm-btn, .hm-icon-btn, .hm-wm-btn, .hm-wm-tab, .hm-wm-color-btn, .hm-wm-icon-btn, .hm-mode-pill, .hm-mode-play-btn, .hm-music-play-btn, .hm-mini-play-btn, .hm-drawer-seg-btn, .hm-drawer-tab, .hm-drawer-preset-pill, .hm-drawer-power-btn, .hm-drawer-add-root-btn, .hm-drawer-toggle, .hm-vfx-scope-btn, .hm-vfx-velvet-btn, .hm-bp-play-cta, .hm-bp-head-btn, .hm-bp-close-btn, .hm-bp-kick-chip, .hm-bp-mon-tab, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-bp-time-toggle, .hm-ts-btn-primary, .hm-ts-btn-ghost, .hm-ts-action-chip, .hm-ts-adv-toggle, .hm-ts-keep-date-toggle, .hm-ts-mini-btn, .hm-ts-play-btn, .hm-ts-suno-fetch-btn, .hm-ts-suno-mode-pill, .hm-ts-icon-btn, .hm-dsp-tab, .hm-dsp-seg-btn, .hm-dsp-preset-btn, .hm-dsp-toggle-btn, .hm-dsp-center-btn, .hm-dsp-step-btn, .hm-dsp-head-btn, .hm-pq-tab, .hm-pq-mini-btn, .hm-pq-primary-btn, .hm-pq-ed-title-btn, .hm-flt-chip, .hm-flt-pill, .hm-flt-preset-pill, .hm-btn-discard, .hm-cap-zone-pill, .hm-ft-branch-btn, .hm-ft-fav-toggle, .hm-root-apply-btn, .hm-root-browse-btn, .hm-update-btn, .hm-welcome-btn-primary, .hm-welcome-btn-secondary, .hm-welcome-btn-ghost, .lb-hud-btn, .lb-nav-arrow) { box-shadow: none; scale: 1; }
-  html[data-vfx-typo="1"][data-vfx-typo-scope="headers"] :is(.hm-brand-title, .hm-brand-sub, .hm-mode-pill, .hm-drawer-title, .hm-drawer-sec-head span, .hm-vfx-patch-title, .hm-sb-title, .hm-bp-title, .hm-bp-brand, .hm-ts-header-title, .hm-ts-section-title, .hm-wm-title, .hm-dsp-zone-title, .hm-pq-wing-head, .hm-filter-modal-title, .hm-filter-title, .hm-ft-head-title, .hm-sc-card-title, .lb-hud-title) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
-  html[data-vfx-typo="1"][data-vfx-typo-scope="tracks"] :is(.hm-sb-row .hm-sb-name, .hm-sb-quick-row span, .hm-sb-root-name, .hm-sb-count, .hm-music-title, .hm-music-artist, .hm-music-dur, .cb-tile-name, .cb-tile-sub, .hm-mini-title, .hm-bp-track-title, .hm-bp-queue-title, .hm-ts-field label, .hm-wm-tab, .hm-dsp-tab, .hm-pq-tab, .hm-pq-ed-title, .hm-drawer-tab, .hm-flt-chip, .hm-flt-pill) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
-  html[data-vfx-typo="1"][data-vfx-typo-scope="all"] :is(.hm-brand-title, .hm-brand-sub, .hm-mode-pill, .hm-drawer-title, .hm-drawer-sec-head span, .hm-vfx-patch-title, .hm-sb-title, .hm-sb-row .hm-sb-name, .hm-sb-quick-row span, .hm-sb-root-name, .hm-music-title, .hm-music-artist, .hm-music-dur, .cb-tile-name, .hm-mini-title, .hm-bp-title, .hm-bp-brand, .hm-bp-track-title, .hm-bp-queue-title, .hm-ts-header-title, .hm-ts-section-title, .hm-ts-field label, .hm-wm-title, .hm-wm-tab, .hm-dsp-zone-title, .hm-dsp-tab, .hm-pq-wing-head, .hm-pq-tab, .hm-pq-ed-title, .hm-filter-modal-title, .hm-filter-title, .hm-ft-head-title, .hm-drawer-tab, .hm-flt-chip, .hm-flt-pill, .hm-sc-card-title, .lb-hud-title) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
+  html:root[data-vfx-btn="1"][data-vfx-active="1"] :is(.hm-btn, .hm-icon-btn, .hm-search-chip, .hm-wm-btn, .hm-wm-tab, .hm-wm-color-btn, .hm-wm-icon-btn, .hm-mode-pill, .hm-mode-play-btn, .hm-music-play-btn, .hm-mini-audio-play-cta, .hm-mini-audio-ico-btn, .hm-drawer-seg-btn, .hm-drawer-tab, .hm-drawer-preset-pill, .hm-drawer-power-btn, .hm-drawer-add-root-btn, .hm-drawer-toggle, .hm-vfx-scope-btn, .hm-vfx-feel-btn, .hm-bp-play-cta, .hm-bp-head-btn, .hm-bp-close-btn, .hm-bp-kick-chip, .hm-bp-mon-tab, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-bp-time-toggle, .hm-ts-btn-primary, .hm-ts-btn-ghost, .hm-ts-action-chip, .hm-ts-adv-toggle, .hm-ts-keep-date-toggle, .hm-ts-mini-btn, .hm-ts-play-btn, .hm-ts-suno-fetch-btn, .hm-ts-suno-mode-pill, .hm-ts-icon-btn, .hm-dsp-tab, .hm-dsp-seg-btn, .hm-dsp-preset-btn, .hm-dsp-toggle-btn, .hm-dsp-center-btn, .hm-dsp-step-btn, .hm-dsp-head-btn, .hm-pq-tab, .hm-pq-mini-btn, .hm-pq-primary-btn, .hm-pq-ed-title-btn, .hm-flt-chip, .hm-flt-pill, .hm-flt-preset-pill, .hm-btn-discard, .hm-cap-zone-pill, .hm-ft-branch-btn, .hm-ft-fav-toggle, .hm-root-apply-btn, .hm-root-browse-btn, .hm-update-btn, .hm-welcome-btn-primary, .hm-welcome-btn-secondary, .hm-welcome-btn-ghost, .lb-hud-btn, .lb-nav-arrow) { box-shadow: none; scale: 1; }
+  html[data-vfx-typo="1"][data-vfx-typo-scope="headers"] :is(.hm-brand-title, .hm-brand-sub, .hm-mode-pill, .hm-drawer-title, .hm-drawer-sec-head span, .hm-vfx-patch-title, .hm-sb-title, .hm-bp-title, .hm-bp-brand, .hm-ts-nav-pos, .hm-ts-suno-section-title, .hm-ts-section-title, .hm-wm-title, .hm-dsp-zone-title, .hm-pq-wing-head, .hm-filter-title, .hm-ft-head-title, .hm-sc-card-title, .lb-hud-filename) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
+  html[data-vfx-typo="1"][data-vfx-typo-scope="tracks"] :is(.hm-sb-row .hm-sb-name, .hm-sb-quick-row span, .hm-sb-root-label, .hm-sb-count, .hm-music-title, .hm-music-artist, .hm-music-dur, .cb-tile-name, .cb-tile-sub, .hm-mini-audio-title, .hm-bp-track-title, .hm-bp-q-title, .hm-ts-field label, .hm-wm-tab, .hm-dsp-tab, .hm-pq-tab, .hm-pq-ed-title, .hm-drawer-tab, .hm-flt-chip, .hm-flt-pill) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
+  html[data-vfx-typo="1"][data-vfx-typo-scope="all"] :is(.hm-brand-title, .hm-brand-sub, .hm-mode-pill, .hm-drawer-title, .hm-drawer-sec-head span, .hm-vfx-patch-title, .hm-sb-title, .hm-sb-row .hm-sb-name, .hm-sb-quick-row span, .hm-sb-root-label, .hm-music-title, .hm-music-artist, .hm-music-dur, .cb-tile-name, .hm-mini-audio-title, .hm-bp-title, .hm-bp-brand, .hm-bp-track-title, .hm-bp-q-title, .hm-ts-nav-pos, .hm-ts-suno-section-title, .hm-ts-section-title, .hm-ts-field label, .hm-wm-title, .hm-wm-tab, .hm-dsp-zone-title, .hm-dsp-tab, .hm-pq-wing-head, .hm-pq-tab, .hm-pq-ed-title, .hm-filter-title, .hm-ft-head-title, .hm-drawer-tab, .hm-flt-chip, .hm-flt-pill, .hm-sc-card-title, .lb-hud-filename) { text-shadow: none; color: inherit; transition-property: opacity, background-color; }
   html[data-vfx-backdrop="1"] .hm-folder-sidebar > .hm-vfx-drawer-bg { opacity: 0; transform: scale(1); }
   html[data-vfx-backdrop="1"] .hm-drawer > .hm-vfx-drawer-bg { opacity: 0; transform: scale(1); }
   html[data-vfx-backdrop="1"] :is(.hm-sb-row.active, .hm-sb-quick-row.active, .hm-sb-root-head.active) { box-shadow: none; }
@@ -1934,6 +1953,7 @@ function stepVisualFxFrame(nowTs) {
         nowTs,
         dtFactor,
         accentRgb: activeAccentRgb,
+        freqBins: smoothFreqBins,
       });
     }
   } else {

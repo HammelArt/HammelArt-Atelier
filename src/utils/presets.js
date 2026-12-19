@@ -225,6 +225,7 @@ export const BUILTIN_PRESETS = [
 export function getBaseDefaults(mode) {
   if (mode === "classic") return DEFAULT_CLASSIC;
   if (mode === "slideshow") return DEFAULT_SLIDESHOW;
+  if (mode === "music") return DEFAULT_MUSIC;
   return DEFAULT_CONVEYOR;
 }
 
@@ -241,12 +242,17 @@ function shallowOrNestedEqual(a, b) {
   return true;
 }
 
-export function isPresetMatched(preset, engineMode, conveyorCfg, classicCfg, slideshowCfg) {
+export function isPresetMatched(preset, engineMode, conveyorCfg, classicCfg, slideshowCfg, musicCfg) {
   if (!preset || preset.engineMode !== engineMode) return false;
   if (engineMode === "slideshow") {
     const cur = normalizeSlideshowCfg(slideshowCfg);
     const snap = normalizeSlideshowCfg(preset.cfg);
     return Object.keys(DEFAULT_SLIDESHOW).every((k) => shallowOrNestedEqual(cur[k], snap[k]));
+  }
+  if (engineMode === "music") {
+    const cur = normalizeMusicCfg(musicCfg);
+    const snap = normalizeMusicCfg(preset.cfg);
+    return Object.keys(DEFAULT_MUSIC).every((k) => shallowOrNestedEqual(cur[k], snap[k]));
   }
   const base = getBaseDefaults(engineMode);
   const activeCfg = engineMode === "classic" ? classicCfg : conveyorCfg;
@@ -263,10 +269,21 @@ export function isPresetMatched(preset, engineMode, conveyorCfg, classicCfg, sli
  * - Leading `-` exclusions: `-cartoon`, `-"low quality"`
  * - `|` or standalone uppercase `OR` alternatives: `flux | sdxl`
  */
-export function matchesSearchQuery(blob, query) {
+function _shuffleHash32(str, seed) {
+  let h = (2166136261 ^ ((Number(seed) || 0) >>> 0)) >>> 0;
+  for (let i = 0; i < str.length; i += 1) {
+    h ^= str.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  h ^= h >>> 16;
+  h = Math.imul(h, 0x85ebca6b);
+  h ^= h >>> 13;
+  return h >>> 0;
+}
+
+export function compileSearchQuery(query) {
   const raw = String(query || "").trim();
-  if (!raw) return true;
-  const hay = String(blob || "").toLowerCase();
+  if (!raw) return null;
 
   // Tokenize into { type: 'term'|'exclude'|'or', value: string }
   const isDigit = (ch) => Boolean(ch && ch >= "0" && ch <= "9");
@@ -336,7 +353,13 @@ export function matchesSearchQuery(blob, query) {
       pendingOr = false;
     }
   }
+  return excludes.length === 0 && groups.length === 0 ? null : { excludes, groups };
+}
 
+export function matchesCompiledSearchQuery(blob, compiled) {
+  if (!compiled) return true;
+  const hay = String(blob || "").toLowerCase();
+  const { excludes, groups } = compiled;
   for (let e = 0; e < excludes.length; e += 1) {
     if (hay.includes(excludes[e])) return false;
   }
@@ -352,6 +375,12 @@ export function matchesSearchQuery(blob, query) {
     if (!hit) return false;
   }
   return true;
+}
+
+export function matchesSearchQuery(blob, query) {
+  const compiled = compileSearchQuery(query);
+  if (!compiled) return true;
+  return matchesCompiledSearchQuery(blob, compiled);
 }
 
 export function filterAndSortItems(
@@ -375,13 +404,13 @@ export function filterAndSortItems(
     bypassFolderRules = false,
   } = curationOpts;
 
-  const q = (search || "").trim();
+  const compiledQ = compileSearchQuery(search);
   const effectiveSpec = searchAllFolders ? "ALL" : folderFilter;
   const wantsPurgatory = effectiveSpec === "__PURGATORY__";
   const hasAdv = Boolean(advancedFilter && countActiveAdvancedFilters(advancedFilter) > 0);
   const nowSec = hasAdv ? Date.now() / 1000 : 0;
 
-  let list = rawItems.filter((it) => {
+  const list = rawItems.filter((it) => {
     const key = itemKey(it);
     const isFav = Boolean(favSet && favSet.has(key));
     const isPurg = Boolean(purgatorySet && purgatorySet.has(key));
@@ -406,28 +435,28 @@ export function filterAndSortItems(
     if (hasAdv && !matchesAdvancedFilter(it, advancedFilter, { key, pinSet, notesMap }, nowSec)) {
       return false;
     }
-    if (q) {
+    if (compiledQ) {
       const note = notesMap?.[key] || "";
       const blob = `${it.filename} ${it.search_blob || ""} ${it.raw_prompt || ""} ${
         it.model || ""
       } ${it.model_short || ""} ${it.seed || ""} ${note}`;
-      if (!matchesSearchQuery(blob, q)) return false;
+      if (!matchesCompiledSearchQuery(blob, compiledQ)) return false;
     }
     return true;
   });
 
-  list = [...list];
   if (sortBy === "newest") list.sort((a, b) => (b.mtime || 0) - (a.mtime || 0));
   else if (sortBy === "oldest") list.sort((a, b) => (a.mtime || 0) - (b.mtime || 0));
   else if (sortBy === "size") list.sort((a, b) => (b.file_size_bytes || 0) - (a.file_size_bytes || 0));
   else if (sortBy === "aspect") list.sort((a, b) => (a.aspect_ratio || 1) - (b.aspect_ratio || 1));
   else if (sortBy === "name") list.sort((a, b) => (a.filename || "").localeCompare(b.filename || ""));
   else if (sortBy === "shuffle") {
-    list.sort((a, b) => {
-      const ha = Math.sin((a.filename || "").length * 91.7 + shuffleSeed * 13.3);
-      const hb = Math.sin((b.filename || "").length * 91.7 + shuffleSeed * 13.3);
-      return ha - hb;
-    });
+    const hashMap = new Map();
+    for (let i = 0; i < list.length; i += 1) {
+      const it = list[i];
+      hashMap.set(it, _shuffleHash32(`${it.filename || ""}#${it.subfolder || ""}`, shuffleSeed));
+    }
+    list.sort((a, b) => hashMap.get(a) - hashMap.get(b));
   }
 
   // Float pinned items cleanly to the top regardless of active sort
@@ -489,7 +518,7 @@ export function filterAndSortAudioTracks(tracks = [], opts = {}) {
     folderRules = null,
     bypassFolderRules = false,
   } = opts;
-  const q = (searchQuery || "").trim();
+  const compiledQ = compileSearchQuery(searchQuery);
   const hasAdv = Boolean(!isPurgatoryView && advancedFilter && countActiveAdvancedFilters(advancedFilter) > 0);
   const nowSec = hasAdv ? Date.now() / 1000 : 0;
   const filtered = tracks.filter((t) => {
@@ -524,13 +553,13 @@ export function filterAndSortAudioTracks(tracks = [], opts = {}) {
         return false;
       }
     }
-    if (q) {
+    if (compiledQ) {
       const note = notesMap?.[k] || "";
       const baseBlob =
         t.search_blob ||
         `${t.filename || ""} ${t.title || ""} ${t.artist || ""} ${t.album || ""} ${t.genre || ""} ${t.style_prompt || ""}`;
       const fullBlob = note ? `${baseBlob} ${note}` : baseBlob;
-      if (!matchesSearchQuery(fullBlob, q)) return false;
+      if (!matchesCompiledSearchQuery(fullBlob, compiledQ)) return false;
     }
     return true;
   });

@@ -223,16 +223,22 @@ export function BigAudioPlayerModal({
   const rawLyricsText = detail?.synced_lyrics || detail?.lyrics || "";
   const parsedLyrics = useMemo(() => parseLrcLyrics(rawLyricsText), [rawLyricsText]);
 
-  // High-precision audio clock (~30fps) ONLY while word/line synced lyrics are visible & playing
+  // Keep fallback time synced cleanly only when rAF live-lyrics clock is inactive
   useEffect(() => {
     if (!isOpen || monitorMode !== "lyrics" || !parsedLyrics.synced || !isPlaying) {
       setLiveLyricTime(currentTime);
+    }
+  }, [isOpen, monitorMode, parsedLyrics.synced, isPlaying, currentTime]);
+
+  // High-precision audio clock (~30fps) ONLY while word/line synced lyrics are visible & playing
+  useEffect(() => {
+    if (!isOpen || monitorMode !== "lyrics" || !parsedLyrics.synced || !isPlaying) {
       return undefined;
     }
     let rafId = 0;
     let lastUpdate = 0;
     const tick = (now) => {
-      if (now - lastUpdate >= 16) {
+      if (now - lastUpdate >= 33) {
         lastUpdate = now;
         setLiveLyricTime(audioController.getLiveCurrentTime());
       }
@@ -241,7 +247,7 @@ export function BigAudioPlayerModal({
     setLiveLyricTime(audioController.getLiveCurrentTime());
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, [isOpen, monitorMode, parsedLyrics.synced, isPlaying, currentTime]);
+  }, [isOpen, monitorMode, parsedLyrics.synced, isPlaying]);
 
   const effectiveLyricTime =
     isOpen && monitorMode === "lyrics" && parsedLyrics.synced && isPlaying
@@ -472,6 +478,7 @@ export function BigAudioPlayerModal({
         return;
       }
       if (e.key === "Escape") {
+        if (document.querySelector(".hm-themed-menu")) return;
         e.preventDefault();
         e.stopPropagation();
         onClose?.();

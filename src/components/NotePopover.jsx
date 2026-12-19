@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "framer-motion";
 import { StickyNote, X, Check } from "lucide-react";
 import { useCuration } from "../utils/curation";
+import { itemKey } from "../utils/lightboxFlight";
 
 /**
  * Compact frosted inline Personal Note editor opened directly from
@@ -10,18 +11,27 @@ import { useCuration } from "../utils/curation";
 export default function NotePopover({ target, onClose }) {
   const curation = useCuration();
   const item = target?.item || null;
+  const curItemKey = item ? itemKey(item) : "";
   const [draft, setDraft] = useState("");
+  const lastInitKeyRef = useRef("");
 
   useEffect(() => {
-    if (!item || !curation) return;
-    setDraft(curation.getNote(item));
-  }, [item, curation]);
+    if (!curItemKey || !curation) {
+      lastInitKeyRef.current = "";
+      return;
+    }
+    if (lastInitKeyRef.current !== curItemKey) {
+      lastInitKeyRef.current = curItemKey;
+      setDraft(curation.getNote(item));
+    }
+  }, [curItemKey, item, curation]);
 
   useEffect(() => {
     if (!target) return;
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.preventDefault();
+        e.stopPropagation();
         onClose?.();
       }
     };

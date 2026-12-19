@@ -34,6 +34,10 @@ function getSmokeSprite(accentRgb) {
     sctx.fillStyle = grad;
     sctx.fillRect(0, 0, sz, sz);
   }
+  if (smokeSpriteCache.size >= 24) {
+    const oldestKey = smokeSpriteCache.keys().next().value;
+    if (oldestKey !== undefined) smokeSpriteCache.delete(oldestKey);
+  }
   smokeSpriteCache.set(accentRgb, c);
   return c;
 }
@@ -607,6 +611,8 @@ const DeletionFxOverlay = forwardRef(function DeletionFxOverlay(_, ref) {
         if (canvas) {
           const ctx = canvas.getContext("2d");
           ctx?.clearRect(0, 0, canvas.width, canvas.height);
+          canvas.width = 0;
+          canvas.height = 0;
         }
         rafRef.current = 0;
         return;
@@ -657,6 +663,8 @@ const DeletionFxOverlay = forwardRef(function DeletionFxOverlay(_, ref) {
         rafRef.current = requestAnimationFrame(tick);
       } else {
         ctx.clearRect(0, 0, vw, vh);
+        canvas.width = 0;
+        canvas.height = 0;
         rafRef.current = 0;
       }
     };

@@ -294,11 +294,14 @@ export default function SlideshowEngine({
     }
   };
 
-  // Master 120fps rAF loop (re-arms cleanly whenever leaving stack mode like Table Pile)
+  const armLoopRef = useRef(null);
+
+  // Master rAF loop (stops cleanly when paused, single-item, or hidden; re-arms on state/visibility change)
   useEffect(() => {
     if (isStackMode) {
       clockRef.current.holdElapsedMs = 0;
       clockRef.current.transElapsedMs = 0;
+      armLoopRef.current = null;
       setSlideState((prev) => (prev.transition ? { ...prev, transition: null } : prev));
       return undefined;
     }
@@ -307,6 +310,8 @@ export default function SlideshowEngine({
     let lastTs = performance.now();
 
     const tick = (now) => {
+      rafId = 0;
+      if (typeof document !== "undefined" && document.hidden) return;
       const dt = Math.min(80, Math.max(0, now - lastTs));
       lastTs = now;
 
@@ -372,6 +377,9 @@ export default function SlideshowEngine({
               : prev
           );
         }
+        if (progress < 1 && L.paused) {
+          return;
+        }
       } else {
         const currentItem = L.playlist[L.slideState.currentIdx] || null;
         if (currentItem) {
@@ -421,15 +429,49 @@ export default function SlideshowEngine({
               });
             }
           }
+          if (L.paused || L.playlistLen <= 1) {
+            return;
+          }
+        } else {
+          return;
         }
       }
 
       rafId = requestAnimationFrame(tick);
     };
 
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    const armLoop = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (!rafId) {
+        lastTs = performance.now();
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    armLoopRef.current = armLoop;
+
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (rafId) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        armLoop();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    armLoop();
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (rafId) cancelAnimationFrame(rafId);
+      armLoopRef.current = null;
+    };
   }, [isStackMode]);
+
+  const loopPaused = Boolean(cfg.paused) || localPaused || lightboxOpen;
+  useEffect(() => {
+    armLoopRef.current?.();
+  }, [isStackMode, loopPaused, playlistLen, slideState.currentIdx, Boolean(slideState.transition), activeStyle.id]);
 
   // Gentle auto-fading ghost controls when cursor moves
   const wakeHud = useCallback(() => {

@@ -4,11 +4,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
+import uuid
 import zipfile
 from typing import Any
 
@@ -19,15 +23,39 @@ GITHUB_RELEASES_API = f"https://api.github.com/repos/{REPO_SLUG}/releases?per_pa
 GITHUB_TAGS_API = f"https://api.github.com/repos/{REPO_SLUG}/tags?per_page=15"
 _CACHE_TTL_SEC = 6 * 3600
 _PROTECTED_TOP_DIRS = frozenset({"userdata", "python_runtime", "node_modules", ".git"})
-_ALLOWED_ZIP_HOSTS = (
-    "https://github.com/",
-    "https://api.github.com/",
-    "https://objects.githubusercontent.com/",
-    "https://codeload.github.com/",
-    "https://release-assets.githubusercontent.com/",
+_ALLOWED_ZIP_PREFIXES = (
+    f"https://github.com/{REPO_SLUG}/".lower(),
+    f"https://api.github.com/repos/{REPO_SLUG}/".lower(),
+    f"https://codeload.github.com/{REPO_SLUG}/".lower(),
 )
+_MAX_ZIP_DOWNLOAD_BYTES = 256 * 1024 * 1024
+_MAX_ZIP_MEMBER_BYTES = 128 * 1024 * 1024
+_MAX_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 
 _SUBPROCESS_FLAGS = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+_UPDATE_LOCK = threading.Lock()
+
+
+class _StrictGitHubRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urllib.parse.urlparse(str(newurl or ""))
+        host = (parsed.hostname or "").lower()
+        decoded_path = urllib.parse.unquote(parsed.path or "")
+        allowed_host = (
+            host == "github.com"
+            or host.endswith(".github.com")
+            or host.endswith(".githubusercontent.com")
+        )
+        if (
+            parsed.scheme.lower() != "https"
+            or bool(parsed.username or parsed.password)
+            or "\\" in newurl
+            or "\\" in decoded_path
+            or ".." in decoded_path.split("/")
+            or not allowed_host
+        ):
+            raise RuntimeError("Blocked untrusted redirect destination.")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def normalize_version(raw: str | None) -> str:
@@ -37,22 +65,23 @@ def normalize_version(raw: str | None) -> str:
     return txt
 
 
-def parse_version_tuple(raw: str | None) -> tuple[int, int, int, int, str, int]:
-    """Converts semver strings like `0.9.1-beta` or `v1.0.0` into a sortable tuple."""
+def parse_version_tuple(raw: str | None) -> tuple[int, int, int, int, int, str, int]:
+    """Converts semver strings like `0.9.1-beta` or `0.9.6.1` into a sortable tuple."""
     clean = normalize_version(raw)
-    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?", clean)
+    m = re.match(r"^(\d+)(?:\.(\d+))?(?:\.(\d+))?(?:\.(\d+))?(?:-([0-9A-Za-z.-]+))?", clean)
     if not m:
-        return (0, 0, 0, 0, "", 0)
+        return (0, 0, 0, 0, 0, "", 0)
     maj = int(m.group(1) or 0)
     minor = int(m.group(2) or 0)
     patch = int(m.group(3) or 0)
-    pre = (m.group(4) or "").lower()
+    build = int(m.group(4) or 0)
+    pre = (m.group(5) or "").lower()
     if not pre:
-        return (maj, minor, patch, 1, "", 0)
-    pre_m = re.match(r"^([a-z-]+)\.?(\d+)?", pre)
+        return (maj, minor, patch, build, 1, "", 0)
+    pre_m = re.match(r"^([a-z]+)(?:[.-](\d+))?", pre)
     pre_label = pre_m.group(1) if pre_m else pre
     pre_num = int(pre_m.group(2) or 0) if pre_m and pre_m.group(2) else 0
-    return (maj, minor, patch, 0, pre_label, pre_num)
+    return (maj, minor, patch, build, 0, pre_label, pre_num)
 
 
 def is_newer_version(candidate: str | None, current: str | None) -> bool:
@@ -405,28 +434,57 @@ def _apply_zip_update(app_root: str, userdata_dir: str, zip_url: str | None) -> 
     if not target_url:
         status = check_updates(app_root, userdata_dir, force=True)
         target_url = str(status.get("zipUrl") or "")
-    if not target_url.startswith(_ALLOWED_ZIP_HOSTS):
+    parsed_url = urllib.parse.urlparse(target_url)
+    decoded_path = urllib.parse.unquote(parsed_url.path or "")
+    url_invalid = (
+        parsed_url.scheme.lower() != "https"
+        or bool(parsed_url.username or parsed_url.password)
+        or "\\" in target_url
+        or "\\" in decoded_path
+        or ".." in decoded_path.split("/")
+        or not target_url.lower().startswith(_ALLOWED_ZIP_PREFIXES)
+    )
+    if url_invalid:
         return {
             "ok": False,
             "mode": "zip",
             "updated": False,
-            "message": "Blocked non-GitHub update archive URL.",
+            "message": "Blocked untrusted update archive URL.",
             "log": target_url,
         }
 
     os.makedirs(userdata_dir, exist_ok=True)
-    tmp_zip = os.path.join(userdata_dir, "_update_pkg.zip")
+    tmp_zip = os.path.join(userdata_dir, f"_update_pkg_{uuid.uuid4().hex[:8]}.zip")
+    stage_dir = os.path.join(userdata_dir, f"_update_stage_{uuid.uuid4().hex[:8]}")
     req = urllib.request.Request(target_url, headers={"User-Agent": "HammelArt-Atelier-Updater"})
+    opener = urllib.request.build_opener(_StrictGitHubRedirectHandler())
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp, open(tmp_zip, "wb") as out_f:
-            while True:
-                chunk = resp.read(65536)
-                if not chunk:
-                    break
-                out_f.write(chunk)
+        downloaded = 0
+        with opener.open(req, timeout=90) as resp:
+            final_parsed = urllib.parse.urlparse(resp.geturl())
+            final_host = (final_parsed.hostname or "").lower()
+            allowed_host = (
+                final_host == "github.com"
+                or final_host.endswith(".github.com")
+                or final_host.endswith(".githubusercontent.com")
+            )
+            if final_parsed.scheme.lower() != "https" or not allowed_host:
+                raise RuntimeError("Blocked untrusted redirect destination.")
+            with open(tmp_zip, "wb") as out_f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    downloaded += len(chunk)
+                    if downloaded > _MAX_ZIP_DOWNLOAD_BYTES:
+                        raise RuntimeError("Update archive exceeds 256 MB safety limit.")
+                    out_f.write(chunk)
 
         app_real = os.path.realpath(app_root)
         extracted_count = 0
+        total_extracted = 0
+        staged_pairs: list[tuple[str, str]] = []
+        os.makedirs(stage_dir, exist_ok=True)
         with zipfile.ZipFile(tmp_zip, "r") as zf:
             names = [n for n in zf.namelist() if n and not n.endswith("/")]
             first_segments = {n.split("/", 1)[0] for n in names if "/" in n}
@@ -438,15 +496,53 @@ def _apply_zip_update(app_root: str, userdata_dir: str, zip_url: str | None) -> 
                 if not rel:
                     continue
                 parts = [p for p in re.split(r"[/\\]+", rel) if p]
-                if not parts or ".." in parts or parts[0] in _PROTECTED_TOP_DIRS:
+                if not parts or ".." in parts or parts[0].lower() in _PROTECTED_TOP_DIRS:
                     continue
                 dest = os.path.abspath(os.path.join(app_real, *parts))
+                if os.path.islink(dest):
+                    continue
                 if os.path.commonpath([app_real, os.path.realpath(os.path.dirname(dest))]) != app_real:
                     continue
-                os.makedirs(os.path.dirname(dest), exist_ok=True)
-                with zf.open(member, "r") as src_f, open(dest, "wb") as dst_f:
-                    dst_f.write(src_f.read())
+                staged_dest = os.path.abspath(os.path.join(stage_dir, *parts))
+                os.makedirs(os.path.dirname(staged_dest), exist_ok=True)
+                member_bytes = 0
+                with zf.open(member, "r") as src_f, open(staged_dest, "wb") as dst_f:
+                    while True:
+                        buf = src_f.read(65536)
+                        if not buf:
+                            break
+                        member_bytes += len(buf)
+                        total_extracted += len(buf)
+                        if member_bytes > _MAX_ZIP_MEMBER_BYTES or total_extracted > _MAX_ZIP_TOTAL_BYTES:
+                            raise RuntimeError("Update archive exceeds extracted size safety limit.")
+                        dst_f.write(buf)
+                staged_pairs.append((staged_dest, dest))
+
+        # Promote staged files atomically only after full ZIP validation & extraction succeeded
+        for staged_src, dest in staged_pairs:
+            dest_parent = os.path.dirname(dest)
+            os.makedirs(dest_parent, exist_ok=True)
+            promote_tmp = f"{dest}.{os.getpid()}.{uuid.uuid4().hex[:6]}.hm_tmp_upd"
+            try:
+                shutil.copyfile(staged_src, promote_tmp)
+                last_err: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        os.replace(promote_tmp, dest)
+                        last_err = None
+                        break
+                    except PermissionError as exc:
+                        last_err = exc
+                        time.sleep(0.15 * (attempt + 1))
+                if last_err is not None:
+                    raise last_err
                 extracted_count += 1
+            finally:
+                if os.path.exists(promote_tmp):
+                    try:
+                        os.remove(promote_tmp)
+                    except Exception:
+                        pass
 
         dep_out = _refresh_python_deps(app_root).strip()
         _clear_cache(userdata_dir)
@@ -475,6 +571,11 @@ def _apply_zip_update(app_root: str, userdata_dir: str, zip_url: str | None) -> 
                 os.remove(tmp_zip)
         except Exception:
             pass
+        try:
+            if os.path.isdir(stage_dir):
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        except Exception:
+            pass
 
 
 def _sync_comfy_bridge_after_update(app_root: str, userdata_dir: str) -> dict[str, Any]:
@@ -492,7 +593,10 @@ def _sync_comfy_bridge_after_update(app_root: str, userdata_dir: str) -> dict[st
         try:
             with open(session_file, "r", encoding="utf-8") as f:
                 sess = json.load(f)
-            raw_cfg = sess.get("argon_cb_comfy_cfg_v1") if isinstance(sess, dict) else None
+            raw_cfg = None
+            if isinstance(sess, dict):
+                storage_obj = sess.get("storage") if isinstance(sess.get("storage"), dict) else sess
+                raw_cfg = storage_obj.get("argon_cb_comfy_cfg_v1")
             if isinstance(raw_cfg, str) and raw_cfg.strip():
                 cfg = json.loads(raw_cfg)
                 if isinstance(cfg, dict):
@@ -516,21 +620,26 @@ def _sync_comfy_bridge_after_update(app_root: str, userdata_dir: str) -> dict[st
 
 
 def apply_update(app_root: str, userdata_dir: str, zip_url: str | None = None) -> dict[str, Any]:
-    if get_install_mode(app_root) == "git":
-        res = _apply_git_update(app_root, userdata_dir)
-    else:
-        res = _apply_zip_update(app_root, userdata_dir, zip_url)
+    if not _UPDATE_LOCK.acquire(blocking=False):
+        return {"ok": False, "updated": False, "message": "An update is already in progress."}
+    try:
+        if get_install_mode(app_root) == "git":
+            res = _apply_git_update(app_root, userdata_dir)
+        else:
+            res = _apply_zip_update(app_root, userdata_dir, zip_url)
 
-    if res.get("ok") and res.get("updated"):
-        bridge_sync = _sync_comfy_bridge_after_update(app_root, userdata_dir)
-        if bridge_sync.get("updated"):
-            to_ver = bridge_sync.get("to_version") or ""
-            from_ver = bridge_sync.get("from_version") or ""
-            ver_tag = f"v{from_ver} → v{to_ver}" if from_ver else f"v{to_ver}"
-            res["bridgeUpdated"] = True
-            res["bridgeVersion"] = to_ver
-            res["message"] = (
-                f"{res.get('message', '')} ComfyUI-Atelier-Bridge also updated ({ver_tag}) — "
-                "restart ComfyUI once if running."
-            ).strip()
-    return res
+        if res.get("ok") and res.get("updated"):
+            bridge_sync = _sync_comfy_bridge_after_update(app_root, userdata_dir)
+            if bridge_sync.get("updated"):
+                to_ver = bridge_sync.get("to_version") or ""
+                from_ver = bridge_sync.get("from_version") or ""
+                ver_tag = f"v{from_ver} → v{to_ver}" if from_ver else f"v{to_ver}"
+                res["bridgeUpdated"] = True
+                res["bridgeVersion"] = to_ver
+                res["message"] = (
+                    f"{res.get('message', '')} ComfyUI-Atelier-Bridge also updated ({ver_tag}) — "
+                    "restart ComfyUI once if running."
+                ).strip()
+        return res
+    finally:
+        _UPDATE_LOCK.release()

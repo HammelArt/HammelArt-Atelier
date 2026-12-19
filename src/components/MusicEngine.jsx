@@ -33,6 +33,7 @@ import { FavMark, useCuration } from "../utils/curation";
 import { matchesFolderSpec } from "../utils/folderTree";
 import { itemKey } from "../utils/lightboxFlight";
 import { filterAndSortAudioTracks } from "../utils/presets";
+import { rhythmBrain } from "../utils/rhythmBrain";
 
 const EMPTY_LIST = [];
 const EMPTY_OBJ = {};
@@ -212,6 +213,7 @@ const SvgWaveform = React.memo(function SvgWaveform({
   const clipId = `hmWaveClip_${uid}`;
   const gradId = `hmWaveGrad_${uid}`;
   const playedGroupRef = useRef(null);
+  const draggingRef = useRef(false);
 
   const pathData = useMemo(() => {
     const src =
@@ -246,17 +248,17 @@ const SvgWaveform = React.memo(function SvgWaveform({
       return undefined;
     }
     let rafId = 0;
-    const tick = () => {
+    let lastDrawAt = 0;
+    const tick = (now) => {
       rafId = requestAnimationFrame(tick);
-      const e = audioController.getAudioEnergy();
-      const boost = e.active ? e.bass * 0.14 + e.peak * 0.08 : 0;
+      if (typeof document !== "undefined" && document.hidden) return;
+      if (lastDrawAt > 0 && now - lastDrawAt < 32) return;
+      lastDrawAt = now;
+      const livePipes = rhythmBrain.getPipes();
+      const e = livePipes?.active ? livePipes : rhythmBrain.step(now);
+      const boost = e?.active ? (e.bass || 0) * 0.14 + (e.energy || 0) * 0.08 : 0;
       const sy = 1 + boost;
       el.style.transform = `scaleY(${sy.toFixed(3)})`;
-      if (e.active && boost > 0.05) {
-        el.style.filter = `drop-shadow(0 0 ${(2 + boost * 14).toFixed(1)}px var(--hm-accent-glow))`;
-      } else {
-        el.style.filter = "";
-      }
     };
     rafId = requestAnimationFrame(tick);
     return () => {
@@ -268,11 +270,38 @@ const SvgWaveform = React.memo(function SvgWaveform({
     };
   }, [isCurrent, isPlaying]);
 
-  const handleClick = (e) => {
-    e.stopPropagation();
-    const rect = e.currentTarget.getBoundingClientRect();
+  const seekAtClientX = (el, clientX) => {
+    const rect = el.getBoundingClientRect();
     if (!rect.width) return;
-    onSeekRatio?.(Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)));
+    onSeekRatio?.(Math.max(0, Math.min(1, (clientX - rect.left) / rect.width)));
+  };
+
+  const handlePointerDown = (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    draggingRef.current = true;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    seekAtClientX(e.currentTarget, e.clientX);
+  };
+
+  const handlePointerMove = (e) => {
+    if (!draggingRef.current) return;
+    e.stopPropagation();
+    seekAtClientX(e.currentTarget, e.clientX);
+  };
+
+  const handlePointerUp = (e) => {
+    if (!draggingRef.current) return;
+    e.stopPropagation();
+    draggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {}
+  };
+
+  const stopBubble = (e) => {
+    e.stopPropagation();
   };
 
   return (
@@ -280,8 +309,14 @@ const SvgWaveform = React.memo(function SvgWaveform({
       viewBox="0 0 160 22"
       preserveAspectRatio="none"
       className={`hm-music-wave-svg ${isCurrent ? "is-current" : ""} ${isCurrent && isPlaying ? "is-playing" : ""}`}
-      onClick={handleClick}
-      title="Click waveform to seek"
+      onPointerDown={handlePointerDown}
+      onPointerMove={handlePointerMove}
+      onPointerUp={handlePointerUp}
+      onPointerCancel={handlePointerUp}
+      onClick={stopBubble}
+      onDoubleClick={stopBubble}
+      style={{ touchAction: "none" }}
+      title="Click or drag waveform to scrub"
     >
       <defs>
         <linearGradient id={gradId} x1="0" y1="0" x2="0" y2="1">
@@ -867,34 +902,20 @@ export function MusicEngine({
     };
   }, []);
 
-  // Hold-to-Drag into FolderSidebar loop (identical UX to ClassicGridEngine)
-  useEffect(() => {
-    if (!dragToMoveEnabled) {
-      holdDragRef.current = null;
-      setDragRing(null);
-      return undefined;
+  // Hold-to-Drag into FolderSidebar loop (on-demand only while pointer is held down)
+  const holdDragRafRef = useRef(0);
+  const stopHoldDrag = useCallback(() => {
+    if (holdDragRafRef.current) {
+      cancelAnimationFrame(holdDragRafRef.current);
+      holdDragRafRef.current = 0;
     }
-    let rafId = null;
-    const tick = () => {
-      const hd = holdDragRef.current;
-      if (hd && !hd.triggered) {
-        const elapsed = performance.now() - hd.startTime;
-        if (elapsed >= HOLD_DRAG_DELAY_MS) {
-          const pct = Math.min(1, (elapsed - HOLD_DRAG_DELAY_MS) / HOLD_DRAG_FILL_MS);
-          setDragRing({ x: hd.curX, y: hd.curY, progress: pct });
-          if (pct >= 1) {
-            hd.triggered = true;
-            setDragRing(null);
-            onBeginTileDragRef.current?.(hd.item, hd.curX, hd.curY);
-            holdDragRef.current = null;
-          }
-        }
-      }
-      rafId = requestAnimationFrame(tick);
-    };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, [dragToMoveEnabled]);
+    holdDragRef.current = null;
+    setDragRing(null);
+  }, []);
+
+  useEffect(() => {
+    if (!dragToMoveEnabled) stopHoldDrag();
+  }, [dragToMoveEnabled, stopHoldDrag]);
 
   useEffect(() => {
     const onMove = (e) => {
@@ -906,29 +927,31 @@ export function MusicEngine({
         performance.now() - hd.startTime < HOLD_DRAG_DELAY_MS &&
         Math.hypot(e.clientX - hd.startX, e.clientY - hd.startY) > HOLD_DRAG_MOVE_PX
       ) {
-        holdDragRef.current = null;
-        setDragRing(null);
+        stopHoldDrag();
       }
     };
     const onUp = () => {
       if (holdDragRef.current) {
-        holdDragRef.current = null;
-        setDragRing(null);
+        stopHoldDrag();
       }
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", onUp);
     window.addEventListener("pointercancel", onUp);
+    window.addEventListener("blur", onUp);
     return () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointercancel", onUp);
+      window.removeEventListener("blur", onUp);
+      stopHoldDrag();
     };
-  }, []);
+  }, [stopHoldDrag]);
 
   const handlePointerHoldStart = useCallback(
     (e, track) => {
       if (!dragToMoveEnabled || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey) return;
+      stopHoldDrag();
       holdDragRef.current = {
         item: track,
         startX: e.clientX,
@@ -938,8 +961,30 @@ export function MusicEngine({
         startTime: performance.now(),
         triggered: false,
       };
+      const tickHold = () => {
+        const hd = holdDragRef.current;
+        if (!hd || hd.triggered) {
+          holdDragRafRef.current = 0;
+          return;
+        }
+        const elapsed = performance.now() - hd.startTime;
+        if (elapsed >= HOLD_DRAG_DELAY_MS) {
+          const pct = Math.min(1, (elapsed - HOLD_DRAG_DELAY_MS) / HOLD_DRAG_FILL_MS);
+          setDragRing({ x: hd.curX, y: hd.curY, progress: pct });
+          if (pct >= 1) {
+            hd.triggered = true;
+            holdDragRafRef.current = 0;
+            holdDragRef.current = null;
+            setDragRing(null);
+            onBeginTileDragRef.current?.(hd.item, hd.curX, hd.curY);
+            return;
+          }
+        }
+        holdDragRafRef.current = requestAnimationFrame(tickHold);
+      };
+      holdDragRafRef.current = requestAnimationFrame(tickHold);
     },
-    [dragToMoveEnabled]
+    [dragToMoveEnabled, stopHoldDrag]
   );
 
   const availableFormats = useMemo(() => {

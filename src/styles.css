@@ -510,16 +510,17 @@ select {
   left: 0;
   top: 0;
   z-index: 5;
-  will-change: transform, opacity;
   cursor: pointer;
 }
 
 .cb-tile.is-hovered {
   z-index: 30;
+  will-change: transform;
 }
 
 .cb-tile.is-radial-locked {
   z-index: 28;
+  will-change: transform;
 }
 
 .cb-tile-fx {
@@ -12601,6 +12602,10 @@ html[data-stage="light"] .hm-music-empty-badge {
 .hm-music-card.fx-tilt,
 .hm-music-card.fx-pop_tilt {
   transition: transform 0.12s ease-out, box-shadow 0.24s ease, border-color 0.24s ease;
+}
+
+.hm-music-card.fx-tilt:hover,
+.hm-music-card.fx-pop_tilt:hover {
   will-change: transform;
 }
 
@@ -13940,13 +13945,6 @@ html[data-stage="light"] .hm-music-bpm-tag {
   justify-content: flex-end;
   gap: 8px;
   flex-shrink: 0;
-}
-
-.hm-music-dur {
-  font-size: 11px;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--stage-text-muted);
 }
 
 .hm-detail-ico {
@@ -21309,7 +21307,7 @@ html[data-vfx-motion="1"] :is(.cb-tile-fx, .hm-music-card) {
 }
 
 /* Prevent CSS transition: all from spawning 60Hz overlapping animations on live VFX buttons & text */
-html[data-vfx-btn="1"] :is(.hm-btn, .hm-icon-btn, .hm-wm-btn, .hm-wm-tab, .hm-wm-color-btn, .hm-wm-icon-btn, .hm-mode-pill, .hm-mode-play-btn, .hm-music-play-btn, .hm-mini-play-btn, .hm-drawer-seg-btn, .hm-drawer-tab, .hm-drawer-preset-pill, .hm-drawer-power-btn, .hm-drawer-add-root-btn, .hm-drawer-toggle, .hm-vfx-scope-btn, .hm-vfx-feel-btn, .hm-bp-play-cta, .hm-bp-head-btn, .hm-bp-close-btn, .hm-bp-kick-chip, .hm-bp-mon-tab, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-bp-time-toggle, .hm-ts-btn-primary, .hm-ts-btn-ghost, .hm-ts-action-chip, .hm-ts-adv-toggle, .hm-ts-keep-date-toggle, .hm-ts-mini-btn, .hm-ts-play-btn, .hm-ts-suno-fetch-btn, .hm-ts-suno-mode-pill, .hm-ts-icon-btn, .hm-dsp-tab, .hm-dsp-seg-btn, .hm-dsp-preset-btn, .hm-dsp-toggle-btn, .hm-dsp-center-btn, .hm-dsp-step-btn, .hm-dsp-head-btn, .hm-pq-tab, .hm-pq-mini-btn, .hm-pq-primary-btn, .hm-pq-ed-title-btn, .hm-flt-chip, .hm-flt-pill, .hm-flt-preset-pill, .hm-btn-discard, .hm-cap-zone-pill, .hm-ft-branch-btn, .hm-ft-fav-toggle, .hm-root-apply-btn, .hm-root-browse-btn, .hm-update-btn, .hm-welcome-btn-primary, .hm-welcome-btn-secondary, .hm-welcome-btn-ghost, .lb-hud-btn, .lb-nav-arrow),
+html:root[data-vfx-btn="1"][data-vfx-active="1"] :is(.hm-btn, .hm-icon-btn, .hm-search-chip, .hm-wm-btn, .hm-wm-tab, .hm-wm-color-btn, .hm-wm-icon-btn, .hm-mode-pill, .hm-mode-play-btn, .hm-music-play-btn, .hm-mini-audio-play-cta, .hm-mini-audio-ico-btn, .hm-drawer-seg-btn, .hm-drawer-tab, .hm-drawer-preset-pill, .hm-drawer-power-btn, .hm-drawer-add-root-btn, .hm-drawer-toggle, .hm-vfx-scope-btn, .hm-vfx-feel-btn, .hm-bp-play-cta, .hm-bp-head-btn, .hm-bp-close-btn, .hm-bp-kick-chip, .hm-bp-mon-tab, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-bp-time-toggle, .hm-ts-btn-primary, .hm-ts-btn-ghost, .hm-ts-action-chip, .hm-ts-adv-toggle, .hm-ts-keep-date-toggle, .hm-ts-mini-btn, .hm-ts-play-btn, .hm-ts-suno-fetch-btn, .hm-ts-suno-mode-pill, .hm-ts-icon-btn, .hm-dsp-tab, .hm-dsp-seg-btn, .hm-dsp-preset-btn, .hm-dsp-toggle-btn, .hm-dsp-center-btn, .hm-dsp-step-btn, .hm-dsp-head-btn, .hm-pq-tab, .hm-pq-mini-btn, .hm-pq-primary-btn, .hm-pq-ed-title-btn, .hm-flt-chip, .hm-flt-pill, .hm-flt-preset-pill, .hm-btn-discard, .hm-cap-zone-pill, .hm-ft-branch-btn, .hm-ft-fav-toggle, .hm-root-apply-btn, .hm-root-browse-btn, .hm-update-btn, .hm-welcome-btn-primary, .hm-welcome-btn-secondary, .hm-welcome-btn-ghost, .lb-hud-btn, .lb-nav-arrow),
 html[data-vfx-theme-rot="1"] :is(.hm-bp-head-btn, .hm-bp-mon-tab, .hm-bp-pill-btn, .hm-bp-ico-btn, .hm-pq-tab, .hm-pq-mini-btn, .hm-pq-row, .hm-dsp-tab, .hm-dsp-seg-btn, .hm-dsp-preset-btn) {
   transition-property: background-color, border-color, color, opacity;
   transition-duration: 0.12s;
@@ -21329,7 +21327,23 @@ html[data-vfx-motion-combo="1"]:not([data-vfx-rim-split="1"]) .hm-music-card::be
 }
 
 /* Bypass heavy full-chrome backdrop blur passes while live VisualFX is running */
-html[data-vfx-active="1"] :is(.hm-topbar, .hm-drawer, .hm-folder-sidebar, .hm-mini-audio-bar, .hm-vfx-fps-pill) {
+html[data-vfx-active="1"] :is(
+  .hm-topbar,
+  .hm-drawer,
+  .hm-folder-sidebar,
+  .hm-mini-audio-bar,
+  .hm-vfx-fps-pill,
+  .hm-music-toolbar,
+  .hm-purg-bar,
+  .hm-filter-drawer,
+  .hm-stack-banner,
+  .hm-select-dock,
+  .hm-back-to-top,
+  .cb-slideshow-hud,
+  .cb-zone-corner-tag,
+  .cb-zone-solo-exit,
+  .hm-sb-glow-edge
+) {
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
 }
@@ -21837,9 +21851,7 @@ html[data-vfx-wave="1"][data-vfx-wave-var="wave_bottom_up"] .hm-music-wave-svg:n
   height: 21px;
   padding: 0 7px;
   border-radius: 999px;
-  background: rgba(10, 12, 18, 0.88);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(10, 12, 18, 0.92);
   border: 1px solid rgba(var(--hm-accent-rgb, 168, 85, 247), 0.62);
   color: var(--hm-accent-bright);
   font-size: 10.5px;
@@ -21913,9 +21925,7 @@ html[data-vfx-wave="1"][data-vfx-wave-var="wave_bottom_up"] .hm-music-wave-svg:n
   height: 19px;
   padding: 0 7px;
   border-radius: 999px;
-  background: rgba(10, 12, 18, 0.86);
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+  background: rgba(10, 12, 18, 0.92);
   border: 1px solid rgba(var(--hm-accent-rgb, 168, 85, 247), 0.56);
   color: var(--hm-accent-bright);
   font-size: 10px;

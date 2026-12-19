@@ -17,7 +17,7 @@ function getFolderBadgeName(subfolder) {
  * Also supports `uncropHover`: unfolds cropped tiles to full natural aspect ratio
  * on hover while preserving the exact parent hitbox (`slotW × slotH`).
  */
-export default function TileInner({
+function TileInner({
   item,
   hoverFX = "pop_tilt",
   showMetadata = true,
@@ -566,3 +566,5 @@ export default function TileInner({
     </div>
   );
 }
+
+export default React.memo(TileInner);

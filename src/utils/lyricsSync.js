@@ -5,7 +5,7 @@
 const LRC_LINE_TAG_RE = /\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/g;
 const LRC_WORD_TAG_RE = /<(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?>/g;
 const LRC_META_TAG_RE = /^\[(ti|ar|al|au|by|re|ve|length|id|la):(.*)\]$/i;
-const LRC_OFFSET_RE = /^\[offset:([+-]?\d+)\]$/i;
+const LRC_OFFSET_RE = /^\[offset\s*:\s*([+-]?\d+)\s*\]$/i;
 const SECTION_HEADER_RE = /^\[[^\]]+\]$/;
 
 /**
@@ -46,6 +46,7 @@ export function formatOffsetSec(offsetMs) {
 }
 
 const _offsetSaveTimers = new Map();
+const _offsetSaveSeq = new Map();
 
 /**
  * Debounced per-track LRC [offset:ms] persistence so rapid taps stay smooth and never drop on modal switches.
@@ -58,6 +59,8 @@ export function scheduleTrackLrcOffsetSave(track, offsetMs, { onSaved, onError, 
   const tid = track.id || `${track.root_id || ""}::${track.subfolder || ""}::${track.filename}`;
   const prevTimer = _offsetSaveTimers.get(tid);
   if (prevTimer) window.clearTimeout(prevTimer);
+  const seq = (_offsetSaveSeq.get(tid) || 0) + 1;
+  _offsetSaveSeq.set(tid, seq);
   const clamped = Math.max(-15000, Math.min(15000, Math.round(Number(offsetMs) || 0)));
   const snapTrack = {
     id: track.id,
@@ -79,12 +82,14 @@ export function scheduleTrackLrcOffsetSave(track, offsetMs, { onSaved, onError, 
         }),
       });
       const data = await res.json();
+      if (_offsetSaveSeq.get(tid) !== seq) return;
       if (data?.ok && data.detail) {
         onSaved?.(snapTrack, data.detail, data.offset_ms ?? clamped);
       } else {
         onError?.(data?.error || "Failed to save lyric offset");
       }
     } catch {
+      if (_offsetSaveSeq.get(tid) !== seq) return;
       onError?.("Failed to save lyric offset");
     }
   }, delayMs);
@@ -192,6 +197,16 @@ export function parseLrcLyrics(rawText) {
 
   const rawLines = src.split("\n");
   let offsetMs = 0;
+  for (const rawLine of rawLines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const offsetMatch = trimmed.match(LRC_OFFSET_RE);
+    if (offsetMatch) {
+      const parsedOff = Number(offsetMatch[1]);
+      if (Number.isFinite(parsedOff)) offsetMs = parsedOff;
+    }
+  }
+
   const timedEntries = [];
   let hasWordTiming = false;
 
@@ -199,10 +214,7 @@ export function parseLrcLyrics(rawText) {
     const trimmed = rawLine.trim();
     if (!trimmed) continue;
 
-    const offsetMatch = trimmed.match(LRC_OFFSET_RE);
-    if (offsetMatch) {
-      const parsedOff = Number(offsetMatch[1]);
-      if (Number.isFinite(parsedOff)) offsetMs = parsedOff;
+    if (LRC_OFFSET_RE.test(trimmed)) {
       continue;
     }
 

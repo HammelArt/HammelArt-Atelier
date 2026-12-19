@@ -87,12 +87,22 @@ function compileShader(gl, type, src) {
 function createProgram(gl) {
   const vs = compileShader(gl, gl.VERTEX_SHADER, VS_SOURCE);
   const fs = compileShader(gl, gl.FRAGMENT_SHADER, FS_SOURCE);
-  if (!vs || !fs) return null;
+  if (!vs || !fs) {
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    return null;
+  }
   const prog = gl.createProgram();
-  if (!prog) return null;
+  if (!prog) {
+    gl.deleteShader(vs);
+    gl.deleteShader(fs);
+    return null;
+  }
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
   gl.linkProgram(prog);
+  gl.deleteShader(vs);
+  gl.deleteShader(fs);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
     gl.deleteProgram(prog);
     return null;
@@ -139,6 +149,8 @@ export function startWebGLMembraneFlight({
 
   let cancelled = false;
   let rafId = 0;
+  let imgTimer = 0;
+  const img = new Image();
 
   const vw = window.innerWidth;
   const vh = window.innerHeight;
@@ -240,15 +252,34 @@ export function startWebGLMembraneFlight({
   const cleanup = () => {
     cancelled = true;
     cancelAnimationFrame(rafId);
-    gl.clearColor(0, 0, 0, 0);
-    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (imgTimer) {
+      clearTimeout(imgTimer);
+      imgTimer = 0;
+    }
+    img.onload = null;
+    img.onerror = null;
     try {
-      gl.deleteBuffer(vbo);
-      gl.deleteBuffer(ibo);
-      gl.deleteTexture(tex);
-      gl.deleteProgram(prog);
+      canvas.removeEventListener("webglcontextlost", onContextLost, false);
+    } catch {}
+    try {
+      if (!gl.isContextLost?.()) {
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.deleteBuffer(vbo);
+        gl.deleteBuffer(ibo);
+        gl.deleteTexture(tex);
+        gl.deleteProgram(prog);
+      }
     } catch {}
   };
+
+  function onContextLost(e) {
+    if (e && typeof e.preventDefault === "function") e.preventDefault();
+    cleanup();
+    if (backdropEl) backdropEl.style.opacity = "1";
+    onComplete?.();
+  }
+  canvas.addEventListener("webglcontextlost", onContextLost, false);
 
   const renderFrame = (raw) => {
     if (cancelled) return;
@@ -419,16 +450,34 @@ export function startWebGLMembraneFlight({
   const startWithImage = () => {
     if (started || cancelled) return;
     started = true;
-    gl.bindTexture(gl.TEXTURE_2D, tex);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    if (imgTimer) {
+      clearTimeout(imgTimer);
+      imgTimer = 0;
+    }
+    try {
+      if (!gl.isContextLost?.()) {
+        gl.bindTexture(gl.TEXTURE_2D, tex);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+      }
+    } catch {}
     beginAnimation();
   };
 
-  const img = new Image();
+  imgTimer = setTimeout(() => {
+    imgTimer = 0;
+    if (started || cancelled) return;
+    started = true;
+    beginAnimation();
+  }, 2500);
+
   img.onload = startWithImage;
   img.onerror = () => {
     if (started || cancelled) return;
     started = true;
+    if (imgTimer) {
+      clearTimeout(imgTimer);
+      imgTimer = 0;
+    }
     beginAnimation();
   };
   img.src = thumbUrl;

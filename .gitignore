@@ -29,3 +29,6 @@ desktop_window_state.json
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Uncompressed source art assets (kept local, excluded from git & dist)
+art_src/

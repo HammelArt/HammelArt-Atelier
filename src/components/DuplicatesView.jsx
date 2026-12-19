@@ -865,7 +865,7 @@ export default function DuplicatesView({
 
       {/* 2-Stage Permanent Drive Deletion Confirmation Modal */}
       {burnConfirm && (
-        <div className="hm-purg-confirm-backdrop" onClick={() => setBurnConfirm(null)}>
+        <div className="hm-purg-confirm-backdrop" onClick={() => !busy && setBurnConfirm(null)}>
           <div
             className="hm-purg-confirm-modal hm-dup-confirm-modal"
             onClick={(e) => e.stopPropagation()}
@@ -927,7 +927,7 @@ export default function DuplicatesView({
             </ul>
 
             <div className="hm-purg-confirm-actions">
-              <button type="button" className="hm-btn" onClick={() => setBurnConfirm(null)}>
+              <button type="button" className="hm-btn" disabled={busy} onClick={() => setBurnConfirm(null)}>
                 Cancel
               </button>
               {burnConfirm.stage === 1 ? (
@@ -945,6 +945,7 @@ export default function DuplicatesView({
                 <button
                   type="button"
                   className="hm-btn hm-purg-confirm-fire"
+                  disabled={busy}
                   onClick={handleConfirmBurnFinal}
                 >
                   <Trash2 size={14} />

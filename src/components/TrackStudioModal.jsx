@@ -13,13 +13,12 @@ import {
   FolderOpen,
   Link2,
   Lock,
+  Maximize2,
   Mic2,
   Pause,
   Pencil,
   Pin,
   Play,
-  Repeat,
-  Repeat1,
   RotateCcw,
   Save,
   ShieldCheck,
@@ -135,6 +134,7 @@ export function TrackStudioModal({
   onPrioritizeTrack,
   onOpenSunoGuide,
   onOpenMonitorLyrics,
+  onOpenBigPlayer,
 }) {
   const audioPlayer = useAudioPlayer();
   const [advancedMode, setAdvancedMode] = useState(() => loadAdvancedLock());
@@ -169,6 +169,7 @@ export function TrackStudioModal({
   const [rawOpen, setRawOpen] = useState(true);
 
   const waveRef = useRef(null);
+  const waveDraggingRef = useRef(false);
 
   const toggleAdvancedMode = useCallback(() => {
     setAdvancedMode((prev) => {
@@ -283,8 +284,13 @@ export function TrackStudioModal({
     [curation]
   );
 
+  const activeTrackIdRef = useRef(track?.id || "");
+  activeTrackIdRef.current = track?.id || "";
+
   const handleSaveTags = useCallback(async () => {
     if (!track?.filename || savingTags) return;
+    const reqTrackId = track.id;
+    const snapTrack = track;
     if (String(noteDraft ?? "") !== String(baselineNote ?? "")) {
       curation?.setNote?.(trackKey, noteDraft);
       setBaselineNote(noteDraft);
@@ -338,7 +344,9 @@ export function TrackStudioModal({
         }
         latestDetail = covData.detail || latestDetail;
         latestTrack = covData.track || latestTrack;
-        setPendingCover(null);
+        if (activeTrackIdRef.current === reqTrackId) {
+          setPendingCover(null);
+        }
       }
 
       if (hasTagEdits) {
@@ -346,9 +354,9 @@ export function TrackStudioModal({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            root_id: track.root_id || "",
-            subfolder: track.subfolder || "",
-            filename: track.filename || "",
+            root_id: snapTrack.root_id || "",
+            subfolder: snapTrack.subfolder || "",
+            filename: snapTrack.filename || "",
             updates: dirtyUpdates,
             preserve_mtime: keepFileDate,
           }),
@@ -363,13 +371,15 @@ export function TrackStudioModal({
         latestTrack = data.track || latestTrack;
       }
 
-      if (latestDetail) {
-        setDetail(latestDetail);
-        const synced = makeDraftFromDetail(latestDetail, latestTrack || track);
-        setDraft(synced);
-        setBaselineDraft(synced);
-      } else {
-        setBaselineDraft({ ...draft });
+      if (activeTrackIdRef.current === reqTrackId) {
+        if (latestDetail) {
+          setDetail(latestDetail);
+          const synced = makeDraftFromDetail(latestDetail, latestTrack || snapTrack);
+          setDraft(synced);
+          setBaselineDraft(synced);
+        } else {
+          setBaselineDraft({ ...draft });
+        }
       }
       if (latestTrack) {
         finalTrackForResume = latestTrack;
@@ -483,8 +493,10 @@ export function TrackStudioModal({
         curation?.showToast?.(data?.error || "Rename failed");
         return;
       }
-      setRenaming(false);
-      if (data.detail) setDetail(data.detail);
+      if (activeTrackIdRef.current === track.id) {
+        setRenaming(false);
+        if (data.detail) setDetail(data.detail);
+      }
       if (data.track) {
         renamedTrack = data.track;
         onTrackUpdated?.(data.track, data.old_id || track.id, data.detail || null);
@@ -529,6 +541,7 @@ export function TrackStudioModal({
         curation?.showToast?.("Paste a valid suno.com song link or UUID first");
         return;
       }
+      const reqTrackId = track.id;
       setSunoBusy(true);
       try {
         const res = await fetch("/api/audio/suno-complete", {
@@ -540,6 +553,7 @@ export function TrackStudioModal({
           }),
         });
         const data = await res.json();
+        if (activeTrackIdRef.current !== reqTrackId) return;
         if (!data?.ok || !data.suno) {
           curation?.showToast?.(data?.error || "Could not fetch Suno metadata");
           return;
@@ -635,7 +649,7 @@ export function TrackStudioModal({
           onTrackUpdated?.(track, track.id, optimisticDetail);
         },
         onSaved: (snapTrack, savedDetail) => {
-          setDetail((prev) => (prev && track?.id === snapTrack.id ? savedDetail : prev));
+          setDetail((prev) => (prev && activeTrackIdRef.current === snapTrack.id ? savedDetail : prev));
           onTrackUpdated?.(snapTrack, snapTrack.id, savedDetail);
         },
         onError: (msg) => curation?.showToast?.(msg),
@@ -646,25 +660,29 @@ export function TrackStudioModal({
 
   const runFetchSunoWordSync = useCallback(async () => {
     if (!track || lrcBusy) return;
+    const snapTrack = track;
+    const reqTrackId = snapTrack.id;
     setLrcBusy(true);
     try {
       const res = await fetch("/api/audio/suno-lrc-fetch", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          root_id: track.root_id || "",
-          subfolder: track.subfolder || "",
-          filename: track.filename || "",
+          root_id: snapTrack.root_id || "",
+          subfolder: snapTrack.subfolder || "",
+          filename: snapTrack.filename || "",
           url: String(draft.source_url || "").trim(),
         }),
       });
       const data = await res.json();
       if (data?.needs_auth) {
         setSunoAuth((prev) => ({ ...prev, connected: false }));
-        if (sunoAuth.desktop) {
-          setLrcConsentOpen(true);
-        } else {
-          curation?.showToast?.(data?.error || "Suno sign-in requires the Desktop App");
+        if (activeTrackIdRef.current === reqTrackId) {
+          if (sunoAuth.desktop) {
+            setLrcConsentOpen(true);
+          } else {
+            curation?.showToast?.(data?.error || "Suno sign-in requires the Desktop App");
+          }
         }
         return;
       }
@@ -673,8 +691,10 @@ export function TrackStudioModal({
         return;
       }
       if (data.detail) {
-        setDetail(data.detail);
-        onTrackUpdated?.(track, track.id, data.detail);
+        if (activeTrackIdRef.current === reqTrackId) {
+          setDetail(data.detail);
+        }
+        onTrackUpdated?.(snapTrack, snapTrack.id, data.detail);
       }
       curation?.showToast?.(
         `Saved ${data.lrc_filename || ".lrc"} (${data.word_count || 0} synced words)`
@@ -757,6 +777,8 @@ export function TrackStudioModal({
   const handleImportLrcFile = useCallback(
     async (file) => {
       if (!file || !track || lrcBusy) return;
+      const snapTrack = track;
+      const reqTrackId = snapTrack.id;
       setLrcBusy(true);
       try {
         const text = await file.text();
@@ -764,9 +786,9 @@ export function TrackStudioModal({
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            root_id: track.root_id || "",
-            subfolder: track.subfolder || "",
-            filename: track.filename || "",
+            root_id: snapTrack.root_id || "",
+            subfolder: snapTrack.subfolder || "",
+            filename: snapTrack.filename || "",
             lrc_text: text,
           }),
         });
@@ -776,8 +798,10 @@ export function TrackStudioModal({
           return;
         }
         if (data.detail) {
-          setDetail(data.detail);
-          onTrackUpdated?.(track, track.id, data.detail);
+          if (activeTrackIdRef.current === reqTrackId) {
+            setDetail(data.detail);
+          }
+          onTrackUpdated?.(snapTrack, snapTrack.id, data.detail);
         }
         curation?.showToast?.(`Imported ${data.lrc_filename || ".lrc"}`);
       } catch {
@@ -791,21 +815,25 @@ export function TrackStudioModal({
 
   const handleDeleteSidecarLrc = useCallback(async () => {
     if (!track || lrcBusy) return;
+    const snapTrack = track;
+    const reqTrackId = snapTrack.id;
     setLrcBusy(true);
     try {
       const res = await fetch("/api/audio/lrc/delete", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          root_id: track.root_id || "",
-          subfolder: track.subfolder || "",
-          filename: track.filename || "",
+          root_id: snapTrack.root_id || "",
+          subfolder: snapTrack.subfolder || "",
+          filename: snapTrack.filename || "",
         }),
       });
       const data = await res.json();
       if (data?.ok && data.detail) {
-        setDetail(data.detail);
-        onTrackUpdated?.(track, track.id, data.detail);
+        if (activeTrackIdRef.current === reqTrackId) {
+          setDetail(data.detail);
+        }
+        onTrackUpdated?.(snapTrack, snapTrack.id, data.detail);
         curation?.showToast?.("Removed companion .lrc file");
       }
     } catch {
@@ -861,7 +889,7 @@ export function TrackStudioModal({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isOpen, hidden, stagedCover, track, renaming, onClearStagedCover, onClose, handleSaveTags, prevTrack, nextTrack, onSelectTrack, tracksList]);
+  }, [isOpen, hidden, lrcConsentOpen, stagedCover, track, renaming, onClearStagedCover, onClose, handleSaveTags, prevTrack, nextTrack, onSelectTrack, tracksList]);
 
   if (!isOpen || !track) return null;
 
@@ -893,12 +921,33 @@ export function TrackStudioModal({
   const isPin = curation?.isPinned?.(track);
   const inPurgatory = curation?.isInPurgatory?.(track);
 
-  const handleWaveScrub = (e) => {
+  const scrubWaveAtClientX = (clientX) => {
     const el = waveRef.current;
-    if (!el) return;
+    if (!el || !track) return;
     const rect = el.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / Math.max(1, rect.width)));
+    const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / Math.max(1, rect.width)));
     audioController.playTrackAtRatio(track, ratio, tracksList);
+  };
+
+  const handleWavePointerDown = (e) => {
+    if (e.button !== 0 || !track) return;
+    e.preventDefault();
+    waveDraggingRef.current = true;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    scrubWaveAtClientX(e.clientX);
+  };
+
+  const handleWavePointerMove = (e) => {
+    if (!waveDraggingRef.current) return;
+    scrubWaveAtClientX(e.clientX);
+  };
+
+  const handleWavePointerUp = (e) => {
+    if (!waveDraggingRef.current) return;
+    waveDraggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {}
   };
 
   const patchField = (field, val) => setDraft((prev) => ({ ...prev, [field]: val }));
@@ -1385,7 +1434,12 @@ export function TrackStudioModal({
                   <div
                     ref={waveRef}
                     className="hm-ts-wave"
-                    onClick={handleWaveScrub}
+                    onPointerDown={handleWavePointerDown}
+                    onPointerMove={handleWavePointerMove}
+                    onPointerUp={handleWavePointerUp}
+                    onPointerCancel={handleWavePointerUp}
+                    style={{ touchAction: "none" }}
+                    title="Click or drag waveform to scrub"
                     role="slider"
                     aria-label="Audio scrub waveform"
                     aria-valuemin={0}
@@ -1411,17 +1465,12 @@ export function TrackStudioModal({
 
                   <button
                     type="button"
-                    className={`hm-ts-icon-btn sm ${audioPlayer.loopMode !== "off" ? "is-active" : ""}`}
-                    onClick={() => audioController.cycleLoop()}
-                    title={
-                      audioPlayer.loopMode === "one"
-                        ? "Repeat One"
-                        : audioPlayer.loopMode === "all"
-                        ? "Repeat Queue"
-                        : "Repeat Off"
-                    }
+                    className="hm-ts-icon-btn sm"
+                    onClick={() => onOpenBigPlayer?.()}
+                    title="Switch to Atelier Big Player (keeps current playback uninterrupted)"
+                    aria-label="Switch to Atelier Big Player"
                   >
-                    {audioPlayer.loopMode === "one" ? <Repeat1 size={12} /> : <Repeat size={12} />}
+                    <Maximize2 size={12} />
                   </button>
                 </div>
               </div>
@@ -2044,7 +2093,7 @@ export function TrackStudioModal({
               type="button"
               className="hm-ts-btn-primary"
               onClick={handleSaveTags}
-              disabled={savingTags || (!isDirty && editableSupported) || !editableSupported}
+              disabled={savingTags || !isDirty}
               title="Save tags & cover art into file (Ctrl+S)"
             >
               <Save size={14} />

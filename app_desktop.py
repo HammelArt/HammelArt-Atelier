@@ -455,6 +455,7 @@ def _ensure_accent_ico(accent_id: str) -> str:
 
     tr, tg, tb = _ACCENT_RGB[safe_id]
     is_stealth = safe_id == "stealth_obsidian"
+    tmp_path = ""
     try:
         os.makedirs(THEME_ICON_DIR, exist_ok=True)
         with Image.open(SOURCE_ICON_PNG) as src:
@@ -503,6 +504,11 @@ def _ensure_accent_ico(accent_id: str) -> str:
             os.replace(tmp_path, out_path)
             return out_path
     except Exception:
+        if tmp_path and os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
         return ICON_PATH
 
 
@@ -831,20 +837,24 @@ def _read_suno_connected_flag() -> bool:
         return False
 
 
+_SUNO_FLAG_LOCK = threading.Lock()
+
+
 def _write_suno_connected_flag(val: bool) -> None:
     path = _suno_session_path()
-    tmp = f"{path}.{os.getpid()}.tmp"
-    try:
-        os.makedirs(USERDATA_DIR, exist_ok=True)
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump({"connected": bool(val), "updated_at": time.time()}, f, indent=2)
-        os.replace(tmp, path)
-    except Exception:
-        if os.path.exists(tmp):
-            try:
-                os.remove(tmp)
-            except Exception:
-                pass
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    with _SUNO_FLAG_LOCK:
+        try:
+            os.makedirs(USERDATA_DIR, exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"connected": bool(val), "updated_at": time.time()}, f, indent=2)
+            os.replace(tmp, path)
+        except Exception:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
 
 
 def _is_suno_app_url(url: str) -> bool:
@@ -1164,7 +1174,7 @@ def _run_suno_auth_worker(action: str, out_path: str | None, center_pos: tuple[i
                     swin.destroy()
                 except Exception:
                     pass
-            threading.Timer(0.4, lambda: os._exit(0 if res.get("ok") else 1)).start()
+            threading.Timer(3.0, lambda: os._exit(0 if res.get("ok") else 1)).start()
 
     try:
         webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
@@ -1226,12 +1236,12 @@ def main() -> None:
             pass
         # Single-instance check via named Win32 Mutex (never collides with File Explorer windows)
         try:
-            k32 = ctypes.windll.kernel32
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
             k32.CreateMutexW.restype = wintypes.HANDLE
             _instance_mutex = k32.CreateMutexW(None, False, "Local\\HammelArt_Atelier_Desktop_Instance")
             ERROR_ALREADY_EXISTS = 183
-            if _instance_mutex and k32.GetLastError() == ERROR_ALREADY_EXISTS:
+            if _instance_mutex and ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
                 existing_hwnd = ctypes.windll.user32.FindWindowW(None, "HammelArt Atelier")
                 if existing_hwnd:
                     sw_cmd = 9 if ctypes.windll.user32.IsIconic(existing_hwnd) else 5
@@ -1756,12 +1766,20 @@ def main() -> None:
         cur_pid = os.getpid()
         helper = (
             "import ctypes, subprocess, time, sys\n"
+            "from ctypes import wintypes\n"
             f"pid = {cur_pid}\n"
             "if sys.platform == 'win32':\n"
-            "    h = ctypes.windll.kernel32.OpenProcess(0x00100000, False, pid)\n"
+            "    k32 = ctypes.windll.kernel32\n"
+            "    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]\n"
+            "    k32.OpenProcess.restype = wintypes.HANDLE\n"
+            "    k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]\n"
+            "    k32.WaitForSingleObject.restype = wintypes.DWORD\n"
+            "    k32.CloseHandle.argtypes = [wintypes.HANDLE]\n"
+            "    k32.CloseHandle.restype = wintypes.BOOL\n"
+            "    h = k32.OpenProcess(0x00100000, False, pid)\n"
             "    if h:\n"
-            "        ctypes.windll.kernel32.WaitForSingleObject(h, 10000)\n"
-            "        ctypes.windll.kernel32.CloseHandle(h)\n"
+            "        k32.WaitForSingleObject(h, 10000)\n"
+            "        k32.CloseHandle(h)\n"
             "    time.sleep(0.25)\n"
             "else:\n"
             "    time.sleep(2.5)\n"
@@ -1897,6 +1915,8 @@ def main() -> None:
 
     suno_auth_state: dict = {
         "lock": threading.Lock(),
+        "subproc_lock": threading.Lock(),
+        "active_proc": None,
         "token": "",
         "expires_at": 0.0,
         "running_connect": False,
@@ -1916,15 +1936,18 @@ def main() -> None:
         if center_pos is not None:
             cmd.extend(["--suno-pos", f"{int(center_pos[0])},{int(center_pos[1])}"])
         cflags = 0x08000000 if sys.platform == "win32" else 0
+        proc = None
         try:
-            subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=LAB_ROOT,
-                timeout=timeout_sec,
                 creationflags=cflags,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
+            with suno_auth_state["lock"]:
+                suno_auth_state["active_proc"] = proc
+            proc.communicate(timeout=timeout_sec)
             if os.path.isfile(out_path):
                 with open(out_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
@@ -1932,10 +1955,19 @@ def main() -> None:
                     return data
             return {"ok": False, "error": "Suno sign-in window closed unexpectedly"}
         except subprocess.TimeoutExpired:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
             return {"ok": False, "error": "Suno sign-in timed out"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
         finally:
+            with suno_auth_state["lock"]:
+                if suno_auth_state.get("active_proc") is proc:
+                    suno_auth_state["active_proc"] = None
             if os.path.exists(out_path):
                 try:
                     os.remove(out_path)
@@ -1959,8 +1991,8 @@ def main() -> None:
 
         if action == "connect":
             with suno_auth_state["lock"]:
-                if suno_auth_state["running_connect"]:
-                    return {"ok": False, "desktop": True, "error": "Suno sign-in window is already open"}
+                if suno_auth_state["running_connect"] or suno_auth_state["running_disconnect"]:
+                    return {"ok": False, "desktop": True, "error": "Suno sign-in window is already active"}
                 suno_auth_state["running_connect"] = True
             center_pos = None
             try:
@@ -1978,7 +2010,8 @@ def main() -> None:
             except Exception:
                 center_pos = None
             try:
-                res = _run_suno_subprocess("connect", timeout_sec=315.0, center_pos=center_pos)
+                with suno_auth_state["subproc_lock"]:
+                    res = _run_suno_subprocess("connect", timeout_sec=315.0, center_pos=center_pos)
             finally:
                 with suno_auth_state["lock"]:
                     suno_auth_state["running_connect"] = False
@@ -2000,7 +2033,11 @@ def main() -> None:
             if not _read_suno_connected_flag():
                 return {"ok": False, "desktop": True, "needs_auth": True, "error": "Suno account not connected"}
 
-            res = _run_suno_subprocess("token", timeout_sec=18.0)
+            with suno_auth_state["subproc_lock"]:
+                with suno_auth_state["lock"]:
+                    if suno_auth_state["token"] and time.time() < suno_auth_state["expires_at"]:
+                        return {"ok": True, "desktop": True, "token": suno_auth_state["token"]}
+                res = _run_suno_subprocess("token", timeout_sec=18.0)
             tok = str(res.get("token") or "") if isinstance(res, dict) else ""
             if res.get("ok") and len(tok) > 20:
                 with suno_auth_state["lock"]:
@@ -2021,7 +2058,8 @@ def main() -> None:
                 suno_auth_state["expires_at"] = 0.0
             _write_suno_connected_flag(False)
             try:
-                _run_suno_subprocess("disconnect", timeout_sec=12.0)
+                with suno_auth_state["subproc_lock"]:
+                    _run_suno_subprocess("disconnect", timeout_sec=12.0)
             finally:
                 with suno_auth_state["lock"]:
                     suno_auth_state["running_disconnect"] = False
@@ -2156,6 +2194,13 @@ def main() -> None:
             icon=ICON_PATH if os.path.isfile(ICON_PATH) else None,
         )
     finally:
+        with suno_auth_state["lock"]:
+            active_suno_proc = suno_auth_state.get("active_proc")
+        if active_suno_proc is not None and active_suno_proc.poll() is None:
+            try:
+                active_suno_proc.terminate()
+            except Exception:
+                pass
         with win_state["save_lock"]:
             old = win_state.get("save_timer")
             if old is not None:

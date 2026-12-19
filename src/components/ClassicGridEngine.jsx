@@ -777,7 +777,7 @@ export default function ClassicGridEngine({
       const trackEl = scrollTrackRef.current;
       const thumbEl = scrollThumbRef.current;
       if (trackEl && thumbEl && contentHeight > size.h + 16) {
-        const trackH = trackEl.clientHeight || Math.max(40, size.h - 20);
+        const trackH = Math.max(40, size.h - 20);
         const totalSpan = canWrap ? wrapPeriod : contentHeight;
         const thumbH = clamp((size.h / Math.max(size.h, totalSpan)) * trackH, 28, Math.max(36, trackH * 0.85));
         const maxRange = canWrap ? wrapPeriod : Math.max(1, maxBounded);

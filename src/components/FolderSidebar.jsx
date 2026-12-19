@@ -736,7 +736,7 @@ export default function FolderSidebar({
         const el = owners[i];
         const r = el.getBoundingClientRect();
         const label =
-          el.querySelector(".hm-sb-name, .hm-sb-root-name")?.textContent?.trim() ||
+          el.querySelector(".hm-sb-name, .hm-sb-root-label")?.textContent?.trim() ||
           "Matching folder";
         if (r.bottom <= box.top + 8) {
           if (!nextAbove) nextAbove = { label, idx: i };

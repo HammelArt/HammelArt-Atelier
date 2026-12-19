@@ -171,41 +171,45 @@ export const playlistStore = {
 
   async remove(playlistId) {
     if (!playlistId) return { ok: false, error: "Missing playlist id" };
-    try {
-      const res = await fetch(`/api/audio/playlists/${encodeURIComponent(playlistId)}`, {
-        method: "DELETE",
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) {
-        return { ok: false, error: data?.error || "Could not delete playlist" };
+    return serializeMutation(async () => {
+      try {
+        const res = await fetch(`/api/audio/playlists/${encodeURIComponent(playlistId)}`, {
+          method: "DELETE",
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) {
+          return { ok: false, error: data?.error || "Could not delete playlist" };
+        }
+        setState({
+          playlists: Array.isArray(data.playlists) ? data.playlists : storeState.playlists,
+          error: null,
+        });
+        return { ok: true, deletedId: data.deleted_id, playlists: data.playlists };
+      } catch {
+        return { ok: false, error: "Network error deleting playlist" };
       }
-      setState({
-        playlists: Array.isArray(data.playlists) ? data.playlists : storeState.playlists,
-        error: null,
-      });
-      return { ok: true, deletedId: data.deleted_id, playlists: data.playlists };
-    } catch {
-      return { ok: false, error: "Network error deleting playlist" };
-    }
+    });
   },
 
   async migrateTrackIds(moves) {
     if (!Array.isArray(moves) || moves.length === 0) return { ok: true, updated: 0 };
-    try {
-      const res = await fetch("/api/audio/playlists/migrate-ids", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ moves }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.ok) return { ok: false, error: data?.error || "Migrate failed" };
-      if (Array.isArray(data.playlists)) {
-        setState({ playlists: data.playlists });
+    return serializeMutation(async () => {
+      try {
+        const res = await fetch("/api/audio/playlists/migrate-ids", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ moves }),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data?.ok) return { ok: false, error: data?.error || "Migrate failed" };
+        if (Array.isArray(data.playlists)) {
+          setState({ playlists: data.playlists });
+        }
+        return { ok: true, updated: data.updated || 0 };
+      } catch {
+        return { ok: false, error: "Network error migrating track ids" };
       }
-      return { ok: true, updated: data.updated || 0 };
-    } catch {
-      return { ok: false, error: "Network error migrating track ids" };
-    }
+    });
   },
 
   exportPlaylist(playlist, tracksById, format = "m3u8") {

@@ -159,6 +159,7 @@ def _resolve_pixaroma_text_node(
     prompt: Dict[str, Any],
     visited: set,
     depth: int,
+    workflow: Optional[Dict[str, Any]] = None,
 ) -> Optional[str]:
     if "PauseState" in inputs or "PixaromaPauseText" in ctype:
         pst = _parse_json_input(inputs.get("PauseState"))
@@ -168,7 +169,7 @@ def _resolve_pixaroma_text_node(
             return pause_text
         t_link = inputs.get("text")
         if isinstance(t_link, list) and len(t_link) >= 1:
-            traced = trace_fn(str(t_link[0]), prompt, visited, depth + 1)
+            traced = trace_fn(str(t_link[0]), prompt, visited, depth + 1, workflow)
             if traced:
                 return traced
         elif isinstance(t_link, str) and t_link.strip():
@@ -183,7 +184,7 @@ def _resolve_pixaroma_text_node(
         wired_text = ""
         t_in = inputs.get("text_in")
         if isinstance(t_in, list) and len(t_in) >= 1:
-            wired_text = trace_fn(str(t_in[0]), prompt, visited, depth + 1)
+            wired_text = trace_fn(str(t_in[0]), prompt, visited, depth + 1, workflow)
         elif isinstance(t_in, str) and t_in.strip():
             wired_text = t_in.strip()
         parts = [local_text, wired_text] if order == "mine" else [wired_text, local_text]
@@ -199,7 +200,7 @@ def _resolve_pixaroma_text_node(
     if "SwitchState" in inputs or "Switch" in ctype:
         sw = _resolve_switch_link(inputs)
         if isinstance(sw, list) and len(sw) >= 1:
-            return trace_fn(str(sw[0]), prompt, visited, depth + 1)
+            return trace_fn(str(sw[0]), prompt, visited, depth + 1, workflow)
         if isinstance(sw, str) and sw.strip():
             return sw.strip()
 
@@ -306,7 +307,7 @@ def _trace_text_from_node(
             return p_pos
         pos_in = inputs.get("positive_in")
         if isinstance(pos_in, list) and len(pos_in) >= 1:
-            traced = _trace_text_from_node(str(pos_in[0]), prompt, visited, depth + 1)
+            traced = _trace_text_from_node(str(pos_in[0]), prompt, visited, depth + 1, workflow)
             if traced:
                 return traced
         elif isinstance(pos_in, str) and pos_in.strip():
@@ -322,7 +323,7 @@ def _trace_text_from_node(
                 return val
 
     # 2.5 Pixaroma Prompt / Switch / PauseText / AIPrompt nodes
-    pixa_res = _resolve_pixaroma_text_node(ctype, inputs, _trace_text_from_node, prompt, visited, depth)
+    pixa_res = _resolve_pixaroma_text_node(ctype, inputs, _trace_text_from_node, prompt, visited, depth, workflow)
     if pixa_res is not None:
         return pixa_res
 
@@ -414,11 +415,18 @@ def _trace_conditioning_upstream(
     is_negative: bool = False,
     depth: int = 0,
     workflow: Optional[Dict[str, Any]] = None,
+    visited: Optional[set] = None,
 ) -> str:
     if depth > 14 or not isinstance(cond_link, list) or len(cond_link) < 1:
         return ""
 
+    if visited is None:
+        visited = set()
     node_id = str(cond_link[0])
+    if node_id in visited:
+        return ""
+    visited.add(node_id)
+
     node = prompt.get(node_id)
     if not isinstance(node, dict):
         return ""
@@ -435,25 +443,25 @@ def _trace_conditioning_upstream(
     if "Switch" in ctype and ("on_true" in inputs or "on_false" in inputs):
         sw_key = "on_true" if bool(inputs.get("switch")) else "on_false"
         if sw_key in inputs and isinstance(inputs[sw_key], list):
-            return _trace_conditioning_upstream(inputs[sw_key], prompt, is_negative, depth + 1, workflow)
+            return _trace_conditioning_upstream(inputs[sw_key], prompt, is_negative, depth + 1, workflow, visited)
 
     # Guider nodes (CFGGuider, BasicGuider, DualCFGGuider)
     if "Guider" in ctype:
         if is_negative:
             if "negative" in inputs:
-                return _trace_conditioning_upstream(inputs["negative"], prompt, True, depth + 1, workflow)
+                return _trace_conditioning_upstream(inputs["negative"], prompt, True, depth + 1, workflow, visited)
             return ""
         else:
             for k in ("positive", "conditioning", "cond"):
                 if k in inputs:
-                    res = _trace_conditioning_upstream(inputs[k], prompt, False, depth + 1, workflow)
+                    res = _trace_conditioning_upstream(inputs[k], prompt, False, depth + 1, workflow, visited)
                     if res:
                         return res
 
     # Conditioning modifiers
     for c_key in ("conditioning", "conditioning_to", "conditioning_from", "conditioning_1", "positive"):
         if c_key in inputs and isinstance(inputs[c_key], list):
-            res = _trace_conditioning_upstream(inputs[c_key], prompt, is_negative, depth + 1, workflow)
+            res = _trace_conditioning_upstream(inputs[c_key], prompt, is_negative, depth + 1, workflow, visited)
             if res:
                 return res
 
@@ -482,7 +490,10 @@ def _clean_asset_name(raw: Any) -> str:
 def _format_num(val: Any, digits: int = 2) -> Any:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return "Unknown"
-    rounded = round(float(val), digits)
+    fval = float(val)
+    if not math.isfinite(fval):
+        return "Unknown"
+    rounded = round(fval, digits)
     return int(rounded) if rounded.is_integer() else rounded
 
 
@@ -490,7 +501,8 @@ def _resolve_seed_val(val: Any, prompt: Dict[str, Any], depth: int = 0) -> str:
     if depth > 6 or val is None:
         return "Unknown"
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return str(int(val))
+        fval = float(val)
+        return str(int(fval)) if math.isfinite(fval) else "Unknown"
     if isinstance(val, str):
         txt = val.strip()
         if txt and txt.lstrip("-").isdigit():
@@ -512,10 +524,11 @@ def _resolve_scalar_num(val: Any, prompt: Dict[str, Any], depth: int = 0) -> Any
     if depth > 6 or val is None:
         return "Unknown"
     if isinstance(val, (int, float)) and not isinstance(val, bool):
-        return val
+        return val if math.isfinite(float(val)) else "Unknown"
     if isinstance(val, str):
         try:
-            return float(val.strip())
+            fval = float(val.strip())
+            return fval if math.isfinite(fval) else "Unknown"
         except Exception:
             return "Unknown"
     if isinstance(val, list) and len(val) >= 1:
@@ -528,6 +541,20 @@ def _resolve_scalar_num(val: Any, prompt: Dict[str, Any], depth: int = 0) -> Any
                     if r != "Unknown":
                         return r
     return "Unknown"
+
+
+def _safe_lora_float(raw: Any, prompt: Optional[Dict[str, Any]] = None, default: float = 1.0) -> float:
+    if prompt is not None and isinstance(raw, list):
+        resolved = _resolve_scalar_num(raw, prompt)
+        if resolved != "Unknown":
+            raw = resolved
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        fval = float(raw)
+        return fval if math.isfinite(fval) else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _find_active_decode_and_sampler(prompt: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], Optional[Tuple[str, Dict[str, Any]]]]:
@@ -544,7 +571,8 @@ def _find_active_decode_and_sampler(prompt: Dict[str, Any]) -> Tuple[Optional[Di
             if isinstance(img_link, list) and len(img_link) >= 1:
                 dec_node = prompt.get(str(img_link[0]), {})
                 if isinstance(dec_node, dict):
-                    d_inputs = dec_node.get("inputs", {})
+                    raw_d_in = dec_node.get("inputs")
+                    d_inputs = raw_d_in if isinstance(raw_d_in, dict) else {}
                     samples_link = d_inputs.get("samples") or d_inputs.get("latent")
                     if isinstance(samples_link, list) and len(samples_link) >= 1:
                         s_id = str(samples_link[0])
@@ -587,7 +615,7 @@ def _append_lora_entry(out: List[Dict[str, Any]], raw_lora: Any, sm: float, sc: 
     )
 
 
-def _extract_loras_from_node(up_ctype: str, up_in: Dict[str, Any]) -> List[Dict[str, Any]]:
+def _extract_loras_from_node(up_ctype: str, up_in: Dict[str, Any], prompt: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
     # 1. HammelartLoraLoadout (mirrors solo -> active -> bypassed rules in lora_loadout.py)
     if "LoraLoadout" in up_ctype:
@@ -601,8 +629,8 @@ def _extract_loras_from_node(up_ctype: str, up_in: Dict[str, Any]) -> List[Dict[
                     if (bool(item.get("solo", False)) if has_solo else bool(item.get("active", True)))
                 ]
                 for item in active_items:
-                    sm = float(item.get("strength_model", item.get("strength", 1.0)))
-                    sc = float(item.get("strength_clip", item.get("strength", sm)))
+                    sm = _safe_lora_float(item.get("strength_model", item.get("strength", 1.0)), prompt, 1.0)
+                    sc = _safe_lora_float(item.get("strength_clip", item.get("strength", sm)), prompt, sm)
                     _append_lora_entry(found, item.get("lora"), sm, sc)
         except Exception:
             pass
@@ -618,8 +646,8 @@ def _extract_loras_from_node(up_ctype: str, up_in: Dict[str, Any]) -> List[Dict[
                 raw_name = item.get("name") or item.get("lora")
                 if not raw_name:
                     continue
-                sm = float(item.get("sm", item.get("strength_model", item.get("strength", 1.0))))
-                sc = float(item.get("sc", item.get("strength_clip", sm)))
+                sm = _safe_lora_float(item.get("sm", item.get("strength_model", item.get("strength", 1.0))), prompt, 1.0)
+                sc = _safe_lora_float(item.get("sc", item.get("strength_clip", sm)), prompt, sm)
                 _append_lora_entry(found, raw_name, sm, sc)
         except Exception:
             pass
@@ -634,15 +662,15 @@ def _extract_loras_from_node(up_ctype: str, up_in: Dict[str, Any]) -> List[Dict[
         for k in sorted(rg_keys, key=lambda x: [int(p) if p.isdigit() else p for p in re.split(r"(\d+)", x)]):
             val = up_in[k]
             if val.get("on", False) is True and val.get("lora"):
-                sm = float(val.get("strength", 1.0))
-                sc = float(val.get("strengthTwo", sm) if val.get("strengthTwo") is not None else sm)
+                sm = _safe_lora_float(val.get("strength", 1.0), prompt, 1.0)
+                sc = _safe_lora_float(val.get("strengthTwo", sm) if val.get("strengthTwo") is not None else sm, prompt, sm)
                 _append_lora_entry(found, val.get("lora"), sm, sc)
         return found
 
     # 3. Standard ComfyUI LoraLoader / LoraLoaderModelOnly
     if "lora_name" in up_in:
-        sm = float(up_in.get("strength_model", up_in.get("strength", 1.0)))
-        sc = float(up_in.get("strength_clip", sm))
+        sm = _safe_lora_float(up_in.get("strength_model", up_in.get("strength", 1.0)), prompt, 1.0)
+        sc = _safe_lora_float(up_in.get("strength_clip", sm), prompt, sm)
         _append_lora_entry(found, up_in.get("lora_name"), sm, sc)
 
     return found
@@ -671,7 +699,7 @@ def _trace_model_chain(start_link: Any, prompt: Dict[str, Any]) -> Tuple[str, Li
         if not isinstance(up_in, dict):
             break
 
-        node_loras = _extract_loras_from_node(up_ctype, up_in)
+        node_loras = _extract_loras_from_node(up_ctype, up_in, prompt)
         if node_loras:
             # Keep node internal top-to-bottom order when reversing outer chain
             loras_rev.extend(reversed(node_loras))
@@ -895,7 +923,8 @@ def parse_comfy_graph(prompt: Any, workflow: Optional[Dict[str, Any]] = None) ->
         if seed == "Unknown" and "noise" in s_inputs and isinstance(s_inputs["noise"], list) and len(s_inputs["noise"]) >= 1:
             noise_node = prompt.get(str(s_inputs["noise"][0]), {})
             if isinstance(noise_node, dict):
-                n_in = noise_node.get("inputs", {})
+                raw_n_in = noise_node.get("inputs")
+                n_in = raw_n_in if isinstance(raw_n_in, dict) else {}
                 for sk in ("noise_seed", "seed", "seed_a"):
                     if sk in n_in:
                         seed = _resolve_seed_val(n_in[sk], prompt)
@@ -916,38 +945,40 @@ def parse_comfy_graph(prompt: Any, workflow: Optional[Dict[str, Any]] = None) ->
                 break
             sig_link = c_in.get("sigmas")
 
+        sched_inputs = (sched_node.get("inputs") if isinstance(sched_node, dict) and isinstance(sched_node.get("inputs"), dict) else {})
         if "steps" in s_inputs:
             st_num = _resolve_scalar_num(s_inputs["steps"], prompt)
-            if st_num != "Unknown":
+            if isinstance(st_num, (int, float)) and math.isfinite(float(st_num)):
                 steps = int(st_num)
         elif sched_node:
-            st_num = _resolve_scalar_num(sched_node.get("inputs", {}).get("steps"), prompt)
-            if st_num != "Unknown":
+            st_num = _resolve_scalar_num(sched_inputs.get("steps"), prompt)
+            if isinstance(st_num, (int, float)) and math.isfinite(float(st_num)):
                 steps = int(st_num)
 
         if "scheduler" in s_inputs and isinstance(s_inputs["scheduler"], str) and s_inputs["scheduler"]:
             scheduler = s_inputs["scheduler"]
         elif sched_node:
-            sc_val = sched_node.get("inputs", {}).get("scheduler")
+            sc_val = sched_inputs.get("scheduler")
             if isinstance(sc_val, str) and sc_val:
                 scheduler = sc_val
 
         d_raw = s_inputs.get("denoise")
         if d_raw is None and sched_node:
-            d_raw = sched_node.get("inputs", {}).get("denoise")
+            d_raw = sched_inputs.get("denoise")
         d_num = _resolve_scalar_num(d_raw, prompt)
         if d_num != "Unknown":
             denoise = _format_num(d_num, 2)
 
         if "cfg" in s_inputs:
             c_num = _resolve_scalar_num(s_inputs["cfg"], prompt)
-            if c_num != "Unknown":
+            if isinstance(c_num, (int, float)) and math.isfinite(float(c_num)):
                 cfg = round(float(c_num), 1)
         elif "guider" in s_inputs and isinstance(s_inputs["guider"], list) and len(s_inputs["guider"]) >= 1:
             g_node = prompt.get(str(s_inputs["guider"][0]), {})
             if isinstance(g_node, dict):
-                c_num = _resolve_scalar_num(g_node.get("inputs", {}).get("cfg"), prompt)
-                if c_num != "Unknown":
+                g_in = g_node.get("inputs") if isinstance(g_node.get("inputs"), dict) else {}
+                c_num = _resolve_scalar_num(g_in.get("cfg"), prompt)
+                if isinstance(c_num, (int, float)) and math.isfinite(float(c_num)):
                     cfg = round(float(c_num), 1)
 
         if "sampler_name" in s_inputs and isinstance(s_inputs["sampler_name"], str):
@@ -955,13 +986,15 @@ def parse_comfy_graph(prompt: Any, workflow: Optional[Dict[str, Any]] = None) ->
         elif "sampler_name" in s_inputs and isinstance(s_inputs["sampler_name"], list) and len(s_inputs["sampler_name"]) >= 1:
             sp_node = prompt.get(str(s_inputs["sampler_name"][0]), {})
             if isinstance(sp_node, dict) and "TASamplerPreset" in str(sp_node.get("class_type", "")):
-                p_lbl = str(sp_node.get("inputs", {}).get("preset") or "").strip()
+                sp_in = sp_node.get("inputs") if isinstance(sp_node.get("inputs"), dict) else {}
+                p_lbl = str(sp_in.get("preset") or "").strip()
                 if p_lbl:
                     sampler = f"{p_lbl} (Preset)"
         elif "sampler" in s_inputs and isinstance(s_inputs["sampler"], list) and len(s_inputs["sampler"]) >= 1:
             samp_node = prompt.get(str(s_inputs["sampler"][0]), {})
             if isinstance(samp_node, dict):
-                s_name = samp_node.get("inputs", {}).get("sampler_name")
+                samp_in = samp_node.get("inputs") if isinstance(samp_node.get("inputs"), dict) else {}
+                s_name = samp_in.get("sampler_name")
                 sampler = s_name if (isinstance(s_name, str) and s_name) else str(samp_node.get("class_type", sampler))
 
         # Trace model, active LoRAs & sampling shift upstream
@@ -969,7 +1002,8 @@ def parse_comfy_graph(prompt: Any, workflow: Optional[Dict[str, Any]] = None) ->
         if not model_wire and "guider" in s_inputs and isinstance(s_inputs["guider"], list) and len(s_inputs["guider"]) >= 1:
             g_node = prompt.get(str(s_inputs["guider"][0]), {})
             if isinstance(g_node, dict):
-                model_wire = g_node.get("inputs", {}).get("model")
+                g_in = g_node.get("inputs") if isinstance(g_node.get("inputs"), dict) else {}
+                model_wire = g_in.get("model")
 
         if model_wire:
             model_name, loras, shift = _trace_model_chain(model_wire, prompt)
@@ -1202,19 +1236,31 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
                 creationflags=creation_flags,
             )
             probe = json.loads(out)
+            def _safe_duration(raw_val: Any) -> Optional[float]:
+                if raw_val is None or isinstance(raw_val, bool):
+                    return None
+                try:
+                    d = float(raw_val)
+                    return round(d, 2) if math.isfinite(d) and d > 0.0 else None
+                except (TypeError, ValueError):
+                    return None
+
             for stream in probe.get("streams", []):
                 stype = stream.get("codec_type")
                 if stype == "video" and width == 0:
                     width = int(stream.get("width") or 0)
                     height = int(stream.get("height") or 0)
-                    if stream.get("duration"):
-                        duration_sec = round(float(stream["duration"]), 2)
+                    parsed_dur = _safe_duration(stream.get("duration"))
+                    if parsed_dur is not None:
+                        duration_sec = parsed_dur
                 elif stype == "audio":
                     has_audio = True
 
             fmt = probe.get("format", {})
-            if not duration_sec and fmt.get("duration"):
-                duration_sec = round(float(fmt["duration"]), 2)
+            if not duration_sec:
+                parsed_fmt_dur = _safe_duration(fmt.get("duration"))
+                if parsed_fmt_dur is not None:
+                    duration_sec = parsed_fmt_dur
 
             tags_obj = fmt.get("tags", {}) or {}
             for k, v in tags_obj.items():
@@ -1264,7 +1310,10 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
                         pass
 
         if prompt_dict:
-            _merge_graph_meta(parse_comfy_graph(prompt_dict))
+            try:
+                _merge_graph_meta(parse_comfy_graph(prompt_dict, workflow))
+            except Exception:
+                pass
 
         if model_name == "Unknown":
             model_name = "Video Render"
@@ -1274,6 +1323,40 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
             with Image.open(file_path) as img:
                 width, height = img.size
                 info = getattr(img, "info", {}) or {}
+                exif_prompt_str = ""
+                exif_workflow_str = ""
+                exif_user_comment = ""
+                try:
+                    exif = img.getexif()
+                    if exif:
+                        if exif.get(274) in (5, 6, 7, 8):
+                            width, height = height, width
+                        for tag_id in (0x010f, 0x010e):
+                            val = exif.get(tag_id)
+                            if isinstance(val, str):
+                                stripped = val.strip()
+                                low = stripped.lower()
+                                if low.startswith("prompt:") and not exif_prompt_str:
+                                    exif_prompt_str = stripped[7:].strip()
+                                elif low.startswith("workflow:") and not exif_workflow_str:
+                                    exif_workflow_str = stripped[9:].strip()
+                        sub_ifd = exif.get_ifd(0x8769)
+                        raw_uc = sub_ifd.get(0x9286) if isinstance(sub_ifd, dict) else None
+                        if isinstance(raw_uc, bytes):
+                            if raw_uc.startswith(b"ASCII\x00\x00\x00"):
+                                exif_user_comment = raw_uc[8:].decode("utf-8", errors="replace").strip()
+                            elif raw_uc.startswith(b"UNICODE\x00"):
+                                uc_body = raw_uc[8:]
+                                try:
+                                    exif_user_comment = uc_body.decode("utf-16-be", errors="replace").strip()
+                                except Exception:
+                                    exif_user_comment = uc_body.decode("utf-8", errors="replace").strip()
+                            else:
+                                exif_user_comment = raw_uc.decode("utf-8", errors="replace").strip()
+                        elif isinstance(raw_uc, str):
+                            exif_user_comment = raw_uc.strip()
+                except Exception:
+                    pass
 
                 extra_tags_str = str(info.get("hammelart_tags") or info.get("tags") or "")
 
@@ -1300,21 +1383,24 @@ def extract_media_metadata(file_path: str) -> Dict[str, Any]:
                 param_str = (
                     info.get("hammelart_parameters")
                     or info.get("parameters")
+                    or exif_user_comment
                     or ""
                 )
                 if param_str and isinstance(param_str, str):
                     _merge_graph_meta(parse_a1111_string(param_str))
 
-                # 3. ComfyUI workflow & prompt JSON chunks
-                if "workflow" in info:
+                # 3. ComfyUI workflow & prompt JSON chunks (PNG chunks or WebP EXIF tags)
+                wf_raw = info["workflow"] if "workflow" in info else exif_workflow_str
+                if wf_raw:
                     try:
-                        workflow = json.loads(info["workflow"]) if isinstance(info["workflow"], str) else info["workflow"]
+                        workflow = json.loads(wf_raw) if isinstance(wf_raw, str) else wf_raw
                     except Exception:
                         workflow = {}
 
-                if "prompt" in info:
+                pr_raw = info["prompt"] if "prompt" in info else exif_prompt_str
+                if pr_raw:
                     try:
-                        prompt_dict = json.loads(info["prompt"]) if isinstance(info["prompt"], str) else info["prompt"]
+                        prompt_dict = json.loads(pr_raw) if isinstance(pr_raw, str) else pr_raw
                     except Exception:
                         prompt_dict = {}
 

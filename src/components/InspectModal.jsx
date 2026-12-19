@@ -915,6 +915,7 @@ export default function InspectModal({
       setZoomSmooth(false);
       setVPlaying(true);
       setVTime(0);
+      setVDur(0);
       setVideoDims({ w: 0, h: 0 });
       setVideoSizeMode(cfg.videoDefault1to1 !== false ? "native" : "fit");
     },
@@ -1096,9 +1097,14 @@ export default function InspectModal({
   const handleRescueInsideLightbox = useCallback(
     async (target) => {
       if (!target || !onRescueFromPurgatory || stageDeletingRef.current) return;
+      stageDeletingRef.current = true;
       const idx = scopedItems.findIndex((it) => itemKey(it) === itemKey(target));
-      await onRescueFromPurgatory(target);
-      advanceAfterRemoval(target, idx);
+      try {
+        await onRescueFromPurgatory(target);
+        advanceAfterRemoval(target, idx);
+      } finally {
+        stageDeletingRef.current = false;
+      }
     },
     [scopedItems, onRescueFromPurgatory, advanceAfterRemoval]
   );
@@ -1129,13 +1135,13 @@ export default function InspectModal({
     const onKey = (e) => {
       const tag = e.target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (document.querySelector(".hm-wm-backdrop, .cb-screensaver-overlay")) return;
       if (closingRef.current) {
         e.stopImmediatePropagation();
         return;
       }
       // Let open dropdown portals handle Esc / Arrows without closing lightbox or moving background
-      if (document.querySelector(".hm-select-menu")) {
-        e.stopPropagation();
+      if (document.querySelector(".hm-themed-menu")) {
         return;
       }
 
@@ -1607,7 +1613,7 @@ export default function InspectModal({
                   type="button"
                   className={`lb-hud-btn text ${videoSizeMode === "native" && !isLbFullscreen ? "active" : ""}`}
                   onClick={() => {
-                    if (isLbFullscreen) document.exitFullscreen?.().catch(() => {});
+                    if (isLbFullscreen) exitAllFullscreen();
                     setVideoSizeMode("native");
                   }}
                   title="Native 1:1 Pixels (1) — avoids stretching small videos"

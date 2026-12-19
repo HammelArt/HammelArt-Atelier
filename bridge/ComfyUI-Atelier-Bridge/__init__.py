@@ -30,9 +30,26 @@ NODE_CLASS_MAPPINGS: Dict[str, Any] = {}
 NODE_DISPLAY_NAME_MAPPINGS: Dict[str, str] = {}
 WEB_DIRECTORY = "./web"
 
-_PENDING_TTL_SECONDS = 30.0
+_PENDING_TTL_SECONDS = 120.0
 _last_active_sid: Optional[str] = None
 _pending_workflow: Optional[Dict[str, Any]] = None
+
+
+def _is_valid_local_post(request: web.Request) -> bool:
+    import urllib.parse
+
+    origin = (request.headers.get("Origin") or "").strip()
+    if origin:
+        try:
+            host = (urllib.parse.urlparse(origin).hostname or "").lower()
+        except Exception:
+            return False
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+    ctype = (request.content_type or "").strip().lower()
+    if ctype != "application/json":
+        return False
+    return True
 
 
 def _get_sockets(ps: Any) -> Dict[str, Any]:
@@ -81,6 +98,8 @@ def _register_routes() -> None:
     @routes.post("/atelier/heartbeat")
     async def atelier_heartbeat(request: web.Request) -> web.Response:
         global _last_active_sid
+        if not _is_valid_local_post(request):
+            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
         try:
             body = await request.json()
         except Exception:
@@ -94,6 +113,8 @@ def _register_routes() -> None:
     @routes.post("/atelier/open-workflow")
     async def atelier_open_workflow(request: web.Request) -> web.Response:
         global _pending_workflow
+        if not _is_valid_local_post(request):
+            return web.json_response({"ok": False, "error": "Forbidden"}, status=403)
         try:
             body = await request.json()
         except Exception:
@@ -122,16 +143,19 @@ def _register_routes() -> None:
         sockets = _get_sockets(instance)
         target_sid = _get_target_sid(instance)
         if target_sid is not None:
-            instance.send_sync("atelier.open_workflow", payload, sid=target_sid)
-            return web.json_response(
-                {
-                    "ok": True,
-                    "delivered": True,
-                    "queued_for_open": False,
-                    "sid": target_sid,
-                    "clients": len(sockets),
-                }
-            )
+            try:
+                instance.send_sync("atelier.open_workflow", payload, sid=target_sid)
+                return web.json_response(
+                    {
+                        "ok": True,
+                        "delivered": True,
+                        "queued_for_open": False,
+                        "sid": target_sid,
+                        "clients": len(sockets),
+                    }
+                )
+            except Exception:
+                pass
 
         _pending_workflow = {
             "payload": payload,

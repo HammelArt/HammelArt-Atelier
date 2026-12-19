@@ -24,7 +24,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional, Set, Tuple
-from PIL import Image
+from PIL import Image, ImageOps
 
 from .metadata_engine import extract_media_metadata
 
@@ -55,6 +55,8 @@ class GalleryIndexer:
         self._last_live_thumb_ts = 0.0
         self._thumb_lock_guard = threading.Lock()
         self._thumb_locks: Dict[str, threading.Lock] = {}
+        self._state_lock = getattr(self, "_state_lock", None) or threading.RLock()
+        self._scan_gen = getattr(self, "_scan_gen", 0) + 1
 
         dir_hash = hashlib.md5(self.output_dir.lower().encode("utf-8")).hexdigest()[:10]
         self.storage_dir = os.path.join(CACHE_ROOT, f"workspace_{dir_hash}")
@@ -105,10 +107,12 @@ class GalleryIndexer:
                     pass
 
     def set_output_dir(self, new_dir: str, sandbox_readonly: Optional[bool] = None) -> None:
-        self.close()
-        if sandbox_readonly is not None:
-            self.sandbox_readonly = sandbox_readonly
-        self.__init__(new_dir, self.sandbox_readonly)
+        with self._state_lock:
+            self._scan_gen += 1
+            self.close()
+            if sandbox_readonly is not None:
+                self.sandbox_readonly = sandbox_readonly
+            self.__init__(new_dir, self.sandbox_readonly)
 
     def resolve_safe_path(
         self, subfolder: str, filename: str, require_supported_ext: bool = False
@@ -131,9 +135,7 @@ class GalleryIndexer:
         if any(p in (".", "..") or ":" in p or "\x00" in p for p in parts):
             return None
 
-        cur = os.path.abspath(self.output_dir)
-        if os.path.islink(cur):
-            return None
+        cur = os.path.realpath(self.output_dir)
         for p in parts:
             cur = os.path.join(cur, p)
             if os.path.islink(cur):
@@ -156,45 +158,61 @@ class GalleryIndexer:
         clean_sub = (subfolder or "").replace("\\", "/").strip("/")
         return f"{clean_sub}/{filename}" if clean_sub else filename
 
-    def _scan_directory_fast(self) -> Tuple[List[Tuple[str, str, str, float, int]], List[str]]:
+    def _scan_directory_fast(self, output_dir: Optional[str] = None) -> Tuple[List[Tuple[str, str, str, float, int]], List[str]]:
         """
-        Recursively scans `self.output_dir` using `os.scandir` for zero-overhead `DirEntry.stat()`.
+        Recursively scans `output_dir` using `os.scandir` for zero-overhead `DirEntry.stat()`.
         Returns (entries, folder_list) where each entry is (rel_key, subfolder, filename, mtime, size_bytes).
         """
+        root_dir = output_dir or self.output_dir
         results: List[Tuple[str, str, str, float, int]] = []
         folders_set: Set[str] = set()
 
-        if not os.path.exists(self.output_dir):
+        if not os.path.exists(root_dir):
             return results, []
 
         def _walk(current_dir: str, rel_prefix: str) -> None:
             try:
                 with os.scandir(current_dir) as it:
                     for entry in it:
-                        name = entry.name
-                        if name.startswith("."):
+                        try:
+                            name = entry.name
+                            if name.startswith("."):
+                                continue
+                            if entry.is_dir(follow_symlinks=False):
+                                sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                                folders_set.add(sub_rel)
+                                _walk(entry.path, sub_rel)
+                            elif entry.is_file(follow_symlinks=False):
+                                ext = os.path.splitext(name)[1].lower()
+                                if ext in SUPPORTED_EXTS:
+                                    st = entry.stat(follow_symlinks=False)
+                                    rel_key = f"{rel_prefix}/{name}" if rel_prefix else name
+                                    results.append((rel_key, rel_prefix, name, round(st.st_mtime, 3), st.st_size))
+                        except OSError:
                             continue
-                        if entry.is_dir(follow_symlinks=False):
-                            sub_rel = f"{rel_prefix}/{name}" if rel_prefix else name
-                            folders_set.add(sub_rel)
-                            _walk(entry.path, sub_rel)
-                        elif entry.is_file(follow_symlinks=False):
-                            ext = os.path.splitext(name)[1].lower()
-                            if ext in SUPPORTED_EXTS:
-                                st = entry.stat(follow_symlinks=False)
-                                rel_key = f"{rel_prefix}/{name}" if rel_prefix else name
-                                results.append((rel_key, rel_prefix, name, round(st.st_mtime, 3), st.st_size))
             except Exception as exc:
                 print(f"[HammelArt Atelier] Scandir warning in {current_dir}: {exc}")
 
-        _walk(self.output_dir, "")
+        _walk(root_dir, "")
         return results, sorted(folders_set)
 
     def scan_and_index_sync(self, progress_cb=None) -> Dict[str, Any]:
         t0 = time.perf_counter()
-        raw_entries, all_folders = self._scan_directory_fast()
+        with self._state_lock:
+            gen = self._scan_gen
+            output_dir = self.output_dir
+            index_file = self.index_file
+            thumb_dir = self.thumb_dir
+            sandbox_ro = self.sandbox_readonly
+            index_snap = dict(self._index)
+            fav_snap = set(self._favorites)
+            hidden_snap = set(self._hidden)
+            muted_fallback = list(self._muted_folders)
+
+        raw_entries, all_folders = self._scan_directory_fast(output_dir)
         dirty = False
         seen_keys: Set[str] = set()
+        new_records: Dict[str, Dict[str, Any]] = {}
         items: List[Dict[str, Any]] = []
         total_entries = len(raw_entries)
 
@@ -203,7 +221,7 @@ class GalleryIndexer:
 
         for idx_num, (rel_key, subfolder, filename, mtime, size_bytes) in enumerate(raw_entries):
             seen_keys.add(rel_key)
-            cached = self._index.get(rel_key)
+            cached = index_snap.get(rel_key)
             if (
                 cached
                 and cached.get("mtime") == mtime
@@ -213,7 +231,7 @@ class GalleryIndexer:
             ):
                 record = dict(cached)
             else:
-                full_path = os.path.join(self.output_dir, subfolder.replace("/", os.sep), filename)
+                full_path = os.path.join(output_dir, subfolder.replace("/", os.sep), filename)
                 meta = extract_media_metadata(full_path)
                 # Omit full heavy workflow/prompt graphs from the list index payload to keep JSON ultra-compact
                 meta_light = {k: v for k, v in meta.items() if k not in ("workflow", "prompt_graph")}
@@ -246,28 +264,58 @@ class GalleryIndexer:
                     "prompt_snippet": prompt_snip,
                     "search_blob": search_blob,
                 }
-                self._index[rel_key] = record
+                new_records[rel_key] = record
                 dirty = True
                 if progress_cb and ((idx_num + 1) % 8 == 0 or idx_num + 1 == total_entries):
                     progress_cb(idx_num + 1, total_entries)
 
-            record["is_favorite"] = rel_key in self._favorites
-            record["is_hidden"] = rel_key in self._hidden
+            record["is_favorite"] = rel_key in fav_snap
+            record["is_hidden"] = rel_key in hidden_snap
             items.append(record)
 
         if progress_cb:
             progress_cb(total_entries, total_entries)
 
-        # Prune deleted files from index cache
-        stale_keys = [k for k in self._index if k not in seen_keys]
-        if stale_keys:
-            for k in stale_keys:
-                del self._index[k]
-            dirty = True
+        save_snap: Optional[Dict[str, Any]] = None
+        thumb_index_snap: Optional[Dict[str, Any]] = None
+        aborted_stale = False
+        muted_snap = muted_fallback
+        with self._state_lock:
+            if self._scan_gen != gen:
+                aborted_stale = True
+            else:
+                if new_records:
+                    self._index.update(new_records)
+                stale_keys = [k for k in self._index if k not in seen_keys]
+                if stale_keys:
+                    for k in stale_keys:
+                        del self._index[k]
+                    dirty = True
+                live_favs = set(self._favorites)
+                live_hidden = set(self._hidden)
+                for item in items:
+                    rk = item["file_key"]
+                    item["is_favorite"] = rk in live_favs
+                    item["is_hidden"] = rk in live_hidden
+                muted_snap = list(self._muted_folders)
+                if dirty:
+                    save_snap = dict(self._index)
+                    thumb_index_snap = save_snap
 
-        if dirty:
-            self._save_json(self.index_file, self._index)
-            self._prune_orphan_thumbnails(seen_keys)
+        if aborted_stale:
+            return {
+                "images": items,
+                "folders": all_folders,
+                "folder_counts": {"all": len(items), "root": 0},
+                "muted_folders": muted_snap,
+                "output_dir": output_dir,
+                "sandbox_readonly": sandbox_ro,
+                "scan_ms": round((time.perf_counter() - t0) * 1000, 2),
+            }
+
+        if save_snap is not None:
+            self._save_json(index_file, save_snap)
+            self._prune_orphan_thumbnails(seen_keys, index_map=thumb_index_snap, thumb_dir=thumb_dir)
 
         items.sort(key=lambda x: x["mtime"], reverse=True)
         elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
@@ -290,9 +338,9 @@ class GalleryIndexer:
             "images": items,
             "folders": all_folders,
             "folder_counts": folder_counts,
-            "muted_folders": self._muted_folders,
-            "output_dir": self.output_dir,
-            "sandbox_readonly": self.sandbox_readonly,
+            "muted_folders": muted_snap,
+            "output_dir": output_dir,
+            "sandbox_readonly": sandbox_ro,
             "scan_ms": elapsed_ms,
         }
 
@@ -300,11 +348,18 @@ class GalleryIndexer:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, self.scan_and_index_sync, progress_cb)
 
-    def _prune_orphan_thumbnails(self, seen_keys: Set[str]) -> int:
+    def _prune_orphan_thumbnails(
+        self,
+        seen_keys: Set[str],
+        index_map: Optional[Dict[str, Dict[str, Any]]] = None,
+        thumb_dir: Optional[str] = None,
+    ) -> int:
         """Removes cached thumbnails whose source file was deleted, moved, or modified."""
+        idx_src = index_map if index_map is not None else self._index
+        t_dir = thumb_dir or self.thumb_dir
         valid_prefixes: Set[str] = set()
         for rel_key in seen_keys:
-            rec = self._index.get(rel_key)
+            rec = idx_src.get(rel_key)
             if not rec:
                 continue
             mtime_int = int(rec.get("mtime") or 0)
@@ -313,7 +368,7 @@ class GalleryIndexer:
 
         removed = 0
         try:
-            with os.scandir(self.thumb_dir) as it:
+            with os.scandir(t_dir) as it:
                 for entry in it:
                     name = entry.name
                     if not name.endswith(".jpg"):
@@ -349,7 +404,7 @@ class GalleryIndexer:
         try:
             return os.path.exists(self._thumb_cache_path(subfolder, filename, int(mtime), max_edge=max_edge))
         except Exception:
-            return True
+            return False
 
     def _get_thumb_lock(self, thumb_path: str) -> threading.Lock:
         with self._thumb_lock_guard:
@@ -410,6 +465,7 @@ class GalleryIndexer:
                 img: Optional[Image.Image] = None
                 if is_video:
                     # 1. Try OpenCV fast first-frame grab
+                    cap = None
                     try:
                         import cv2
                         cap = cv2.VideoCapture(full_path)
@@ -417,49 +473,88 @@ class GalleryIndexer:
                         if total_frames > 10:
                             cap.set(cv2.CAP_PROP_POS_FRAMES, min(5, total_frames // 4))
                         ok, frame = cap.read()
-                        cap.release()
                         if ok and frame is not None:
                             frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
                             img = Image.fromarray(frame_rgb)
                     except Exception:
                         img = None
+                    finally:
+                        if cap is not None:
+                            try:
+                                cap.release()
+                            except Exception:
+                                pass
 
-                    # 2. Fallback to ffmpeg single frame extraction
+                    # 2. Fallback to ffmpeg single frame extraction (0.2s then 0s for ultra-short clips)
                     if img is None:
-                        try:
-                            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                            subprocess.run(
-                                [
-                                    "ffmpeg", "-y", "-ss", "0.2", "-i", full_path,
-                                    "-vframes", "1", "-vf", f"scale={tier}:{tier}:force_original_aspect_ratio=decrease",
-                                    "-q:v", "4" if tier < 640 else "3", "-f", "image2", tmp_path,
-                                ],
-                                stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL,
-                                timeout=6,
-                                check=True,
-                                creationflags=creation_flags,
-                            )
-                            if os.path.exists(tmp_path):
-                                return self._safe_replace_thumb(tmp_path, thumb_path)
-                        except Exception:
-                            if os.path.exists(tmp_path):
-                                try:
-                                    os.remove(tmp_path)
-                                except Exception:
-                                    pass
+                        creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                        for seek_pos in ("0.2", "0"):
+                            try:
+                                subprocess.run(
+                                    [
+                                        "ffmpeg", "-y", "-ss", seek_pos, "-i", full_path,
+                                        "-vframes", "1", "-vf", f"scale={tier}:{tier}:force_original_aspect_ratio=decrease",
+                                        "-q:v", "4" if tier < 640 else "3", "-f", "image2", tmp_path,
+                                    ],
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                    timeout=6,
+                                    check=True,
+                                    creationflags=creation_flags,
+                                )
+                                if os.path.exists(tmp_path) and os.path.getsize(tmp_path) > 0:
+                                    return self._safe_replace_thumb(tmp_path, thumb_path)
+                            except Exception:
+                                if os.path.exists(tmp_path):
+                                    try:
+                                        os.remove(tmp_path)
+                                    except Exception:
+                                        pass
 
                     if img is None:
-                        img = Image.new("RGB", (tier, int(tier * 9 / 16)), color=(24, 24, 30))
+                        return None
                 else:
                     img = Image.open(full_path)
+                    if ext in (".jpg", ".jpeg"):
+                        try:
+                            img.draft("RGB", (tier, tier))
+                        except Exception:
+                            pass
+                    try:
+                        transposed = ImageOps.exif_transpose(img)
+                        if transposed is not img:
+                            img.close()
+                            img = transposed
+                    except Exception:
+                        pass
 
-                resample = getattr(Image, "Resampling", Image).LANCZOS
-                img.thumbnail((tier, tier), resample)
-                if img.mode != "RGB":
-                    img = img.convert("RGB")
-                img.save(tmp_path, format="JPEG", quality=(82 if tier < 640 else 88), optimize=True)
-                img.close()
+                try:
+                    resample = getattr(Image, "Resampling", Image).LANCZOS
+                    img.thumbnail((tier, tier), resample)
+                    if img.mode != "RGB":
+                        has_alpha = img.mode in ("RGBA", "LA", "PA") or (
+                            img.mode == "P" and "transparency" in (getattr(img, "info", {}) or {})
+                        )
+                        if img.mode.startswith("I"):
+                            u8 = img.point(lambda x: x >> 8).convert("L")
+                            converted = u8.convert("RGB")
+                            u8.close()
+                        elif has_alpha:
+                            rgba = img.convert("RGBA")
+                            bg = Image.new("RGB", rgba.size, (20, 20, 26))
+                            bg.paste(rgba, mask=rgba.getchannel("A"))
+                            rgba.close()
+                            converted = bg
+                        else:
+                            converted = img.convert("RGB")
+                        img.close()
+                        img = converted
+                    img.save(tmp_path, format="JPEG", quality=(82 if tier < 640 else 88), optimize=True)
+                finally:
+                    try:
+                        img.close()
+                    except Exception:
+                        pass
                 return self._safe_replace_thumb(tmp_path, thumb_path)
             except Exception as exc:
                 if os.path.exists(tmp_path):
@@ -510,38 +605,74 @@ class GalleryIndexer:
         ext = os.path.splitext(filename)[1].lower()
         if ext in SUPPORTED_VIDEO_EXTS:
             return None
-        with Image.open(full_path) as img:
-            clean = Image.new(img.mode, img.size)
-            clean.paste(img)
-            buf = io.BytesIO()
-            clean.save(buf, format="PNG")
-            return buf.getvalue()
+        try:
+            with Image.open(full_path) as img_raw:
+                norm = None
+                clean = None
+                try:
+                    transposed = ImageOps.exif_transpose(img_raw)
+                    src_im = transposed
+                    has_alpha = src_im.mode in ("RGBA", "LA", "PA") or (
+                        src_im.mode == "P" and "transparency" in (getattr(src_im, "info", {}) or {})
+                    )
+                    if has_alpha:
+                        norm = src_im.convert("RGBA") if src_im.mode != "RGBA" else src_im
+                    elif src_im.mode.startswith("I"):
+                        u8 = src_im.point(lambda x: x >> 8).convert("L")
+                        norm = u8.convert("RGB")
+                        u8.close()
+                    elif src_im.mode != "RGB":
+                        norm = src_im.convert("RGB")
+                    else:
+                        norm = src_im
+                    clean = Image.frombytes(norm.mode, norm.size, norm.tobytes())
+                    buf = io.BytesIO()
+                    clean.save(buf, format="PNG")
+                    return buf.getvalue()
+                finally:
+                    for tmp_im in (clean, norm):
+                        if tmp_im is not None and tmp_im is not img_raw:
+                            try:
+                                tmp_im.close()
+                            except Exception:
+                                pass
+        except Exception:
+            return None
 
     async def get_clean_png_bytes(self, subfolder: str, filename: str) -> Optional[bytes]:
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(self.executor, self.get_clean_png_bytes_sync, subfolder, filename)
 
     def toggle_favorite(self, file_key: str) -> bool:
-        if file_key in self._favorites:
-            self._favorites.remove(file_key)
-            state = False
-        else:
-            self._favorites.add(file_key)
-            state = True
-        self._save_json(self.favorites_file, sorted(self._favorites))
+        with self._state_lock:
+            if file_key in self._favorites:
+                self._favorites.remove(file_key)
+                state = False
+            else:
+                self._favorites.add(file_key)
+                state = True
+            snap = sorted(self._favorites)
+            fav_file = self.favorites_file
+        self._save_json(fav_file, snap)
         return state
 
     def toggle_hidden(self, file_key: str) -> bool:
-        if file_key in self._hidden:
-            self._hidden.remove(file_key)
-            state = False
-        else:
-            self._hidden.add(file_key)
-            state = True
-        self._save_json(self.hidden_file, sorted(self._hidden))
+        with self._state_lock:
+            if file_key in self._hidden:
+                self._hidden.remove(file_key)
+                state = False
+            else:
+                self._hidden.add(file_key)
+                state = True
+            snap = sorted(self._hidden)
+            hidden_file = self.hidden_file
+        self._save_json(hidden_file, snap)
         return state
 
     def set_muted_folders(self, folders: List[str]) -> List[str]:
-        self._muted_folders = sorted(set(folders))
-        self._save_json(self.muted_folders_file, self._muted_folders)
-        return self._muted_folders
+        with self._state_lock:
+            self._muted_folders = sorted(set(folders))
+            snap = list(self._muted_folders)
+            muted_file = self.muted_folders_file
+        self._save_json(muted_file, snap)
+        return snap

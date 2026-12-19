@@ -58,12 +58,13 @@ export function AddRootModal({ isOpen, defaultKind = "visual", onClose, onRootAd
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        if (adding) return;
         onClose();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [isOpen, onClose]);
+  }, [isOpen, adding, onClose]);
 
   if (!isOpen) return null;
 
@@ -142,7 +143,7 @@ export function AddRootModal({ isOpen, defaultKind = "visual", onClose, onRootAd
       aria-modal="true"
       aria-labelledby="hm-add-root-title"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
+        if (!adding && e.target === e.currentTarget) onClose();
       }}
     >
       <div className="hm-root-modal" onClick={(e) => e.stopPropagation()}>
@@ -156,7 +157,7 @@ export function AddRootModal({ isOpen, defaultKind = "visual", onClose, onRootAd
               <p>Mount another folder or SSD library cleanly alongside your existing roots.</p>
             </div>
           </div>
-          <button type="button" className="hm-icon-btn sm" onClick={onClose} aria-label="Close">
+          <button type="button" className="hm-icon-btn sm" onClick={onClose} disabled={adding} aria-label="Close">
             <X size={14} />
           </button>
         </div>
@@ -281,7 +282,7 @@ export function AddRootModal({ isOpen, defaultKind = "visual", onClose, onRootAd
           )}
 
           <div className="hm-root-modal-actions">
-            <button type="button" className="hm-btn" onClick={onClose}>
+            <button type="button" className="hm-btn" onClick={onClose} disabled={adding}>
               Cancel
             </button>
             <button
@@ -341,12 +342,13 @@ export function RemoveRootConfirmModal({
     const onKey = (e) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        if (removing) return;
         onCancel();
       }
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [root, onCancel]);
+  }, [root, removing, onCancel]);
 
   if (!root) return null;
 
@@ -364,7 +366,7 @@ export function RemoveRootConfirmModal({
       aria-modal="true"
       aria-labelledby="hm-remove-root-title"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onCancel();
+        if (!removing && e.target === e.currentTarget) onCancel();
       }}
     >
       <div className="hm-root-modal is-warn" onClick={(e) => e.stopPropagation()}>
@@ -390,7 +392,7 @@ export function RemoveRootConfirmModal({
               </p>
             </div>
           </div>
-          <button type="button" className="hm-icon-btn sm" onClick={onCancel} aria-label="Cancel">
+          <button type="button" className="hm-icon-btn sm" onClick={onCancel} disabled={removing} aria-label="Cancel">
             <X size={14} />
           </button>
         </div>
@@ -499,8 +501,11 @@ export function RemoveRootConfirmModal({
               disabled={removing}
               onClick={async () => {
                 setRemoving(true);
-                await onConfirm?.(root, mixedPolicy);
-                setRemoving(false);
+                try {
+                  await onConfirm?.(root, mixedPolicy);
+                } finally {
+                  setRemoving(false);
+                }
               }}
             >
               <Trash2 size={12} /> {removing ? "Removing…" : "Remove Root Folder"}

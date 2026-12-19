@@ -31,8 +31,48 @@ const scatterSlots = [
 ];
 let lastScatterPopAt = 0;
 
+const sizeCache = new WeakMap();
+const observedCanvases = new WeakSet();
+const canvasRO =
+  typeof ResizeObserver !== "undefined"
+    ? new ResizeObserver((entries) => {
+        for (let i = 0; i < entries.length; i += 1) {
+          const el = entries[i].target;
+          const cr = entries[i].contentRect;
+          const w = Math.round(cr ? cr.width : el.clientWidth || 0);
+          const h = Math.round(cr ? cr.height : el.clientHeight || 0);
+          if (w > 0 && h > 0) sizeCache.set(el, { w, h });
+        }
+      })
+    : null;
+
+function ensureObservedSize(el) {
+  if (!el) return null;
+  if (!observedCanvases.has(el)) {
+    observedCanvases.add(el);
+    if (canvasRO) {
+      try {
+        canvasRO.observe(el);
+      } catch {}
+    }
+    const w = el.clientWidth || el.parentElement?.clientWidth || 0;
+    const h = el.clientHeight || el.parentElement?.clientHeight || 0;
+    if (w > 0 && h > 0) sizeCache.set(el, { w, h });
+  }
+  return sizeCache.get(el) || null;
+}
+
 const canvasCache = {
   stage: null,
+  sidebar: null,
+  drawer: null,
+};
+const ctxCache = {
+  stage: null,
+  sidebar: null,
+  drawer: null,
+};
+const sideEdgeCache = {
   sidebar: null,
   drawer: null,
 };
@@ -52,12 +92,13 @@ function readAccentRgb() {
 
 function syncCanvasAspect(c, zone, hiRes = false) {
   if (!c) return;
-  const targetW = zone === "stage" ? (hiRes ? 360 : 240) : (hiRes ? 160 : 120);
-  const fallbackH = zone === "stage" ? (hiRes ? 180 : 110) : (hiRes ? 360 : 260);
-  const cw = c.clientWidth || c.parentElement?.clientWidth || 0;
-  const ch = c.clientHeight || c.parentElement?.clientHeight || 0;
+  const targetW = zone === "stage" ? (hiRes ? 360 : 120) : (hiRes ? 160 : 64);
+  const fallbackH = zone === "stage" ? (hiRes ? 180 : 68) : (hiRes ? 360 : 240);
+  const sz = ensureObservedSize(c);
+  const cw = sz?.w || 0;
+  const ch = sz?.h || 0;
   const rawH = cw > 24 && ch > 24 ? Math.round(targetW * (ch / cw)) : fallbackH;
-  const targetH = Math.max(72, Math.min(zone === "stage" ? 480 : 760, rawH));
+  const targetH = Math.max(48, Math.min(zone === "stage" ? 480 : 760, rawH));
   if (c.width !== targetW) c.width = targetW;
   if (Math.abs(c.height - targetH) > 2) c.height = targetH;
 }
@@ -65,18 +106,19 @@ function syncCanvasAspect(c, zone, hiRes = false) {
 function getZoneCanvas(zone, hiRes = false) {
   if (typeof document === "undefined") return null;
   let c = canvasCache[zone];
-  const wantW = zone === "stage" ? (hiRes ? 360 : 240) : (hiRes ? 160 : 120);
+  const wantW = zone === "stage" ? (hiRes ? 360 : 120) : (hiRes ? 160 : 64);
   if (zone === "stage" && (!c || !c.isConnected || aspectCheckFrame % 16 === 0)) {
     const preferred =
       document.querySelector(".cb-screensaver-overlay > .hm-vfx-aura-layer .hm-vfx-stage-canvas") ||
       document.querySelector(".hm-vfx-aura-layer .hm-vfx-stage-canvas");
     if (preferred !== c) {
       if (c && c.isConnected) {
-        const oldCtx = c.getContext("2d");
+        const oldCtx = ctxCache[zone] || c.getContext("2d");
         oldCtx?.clearRect(0, 0, c.width, c.height);
       }
       c = preferred || null;
       canvasCache[zone] = c;
+      ctxCache[zone] = c ? c.getContext("2d") : null;
       if (c) syncCanvasAspect(c, zone, hiRes);
       return c;
     }
@@ -92,6 +134,8 @@ function getZoneCanvas(zone, hiRes = false) {
       c = document.querySelector(".hm-drawer .hm-vfx-drawer-canvas");
     }
     canvasCache[zone] = c || null;
+    ctxCache[zone] = c ? c.getContext("2d") : null;
+    if (zone === "sidebar" || zone === "drawer") sideEdgeCache[zone] = null;
     if (c) syncCanvasAspect(c, zone, hiRes);
   } else if (c.width !== wantW || aspectCheckFrame % 16 === 0) {
     syncCanvasAspect(c, zone, hiRes);
@@ -102,7 +146,8 @@ function getZoneCanvas(zone, hiRes = false) {
 function getCanvasCtx(zone, hiRes = false) {
   const c = getZoneCanvas(zone, hiRes);
   if (!c) return null;
-  const ctx = c.getContext("2d");
+  const ctx = ctxCache[zone] || c.getContext("2d");
+  if (ctx && !ctxCache[zone]) ctxCache[zone] = ctx;
   return ctx ? { c, ctx, w: c.width, h: c.height } : null;
 }
 
@@ -111,9 +156,10 @@ function clearZone(zone) {
   if (!c) return;
   if (!c.isConnected) {
     canvasCache[zone] = null;
+    ctxCache[zone] = null;
     return;
   }
-  const ctx = c.getContext("2d");
+  const ctx = ctxCache[zone] || c.getContext("2d");
   if (ctx) ctx.clearRect(0, 0, c.width, c.height);
 }
 
@@ -132,13 +178,16 @@ export function clearBackdropCanvases() {
 
 function getSideEdgeDirection(zone, canvasEl = null) {
   if (typeof document === "undefined") return zone === "sidebar" ? "left" : "right";
+  if (sideEdgeCache[zone] && aspectCheckFrame % 64 !== 1) return sideEdgeCache[zone];
   const c = canvasEl || canvasCache[zone];
   if (zone === "sidebar") {
     const el = c?.closest?.(".hm-folder-sidebar") || document.querySelector(".hm-folder-sidebar");
-    return el?.classList.contains("side-right") ? "right" : "left";
+    sideEdgeCache[zone] = el?.classList.contains("side-right") ? "right" : "left";
+    return sideEdgeCache[zone];
   }
   const el = c?.closest?.(".hm-drawer") || document.querySelector(".hm-drawer");
-  return el?.classList.contains("dock-left") ? "left" : "right";
+  sideEdgeCache[zone] = el?.classList.contains("dock-left") ? "left" : "right";
+  return sideEdgeCache[zone];
 }
 
 function drawCrestShape(ctx, cx, cy, sizePx, rot = 0) {
@@ -166,9 +215,7 @@ function drawWaveToCtx(ctx, w, h, rgb, level, spread, dir, isDrawer) {
     { freq: 3.6, speed: 1.7, phaseOff: 4.3, scaleH: 0.64, alpha: 0.12 + level * 0.42 },
   ];
 
-  // Blur inside the tiny canvas buffer instead of a 4MP viewport CSS blur filter
-  ctx.save();
-  ctx.filter = isDrawer ? "blur(2.6px)" : "blur(1.8px)";
+  // Soft gradient fills inside half-res buffers blur naturally via GPU CSS upscaling (0ms CPU filter cost)
   const padX = 6;
   const baseEdgeY = fromTop ? -6 : h + 6;
   const steps = isDrawer ? 16 : 24;
@@ -197,7 +244,6 @@ function drawWaveToCtx(ctx, w, h, rgb, level, spread, dir, isDrawer) {
     ctx.fillStyle = g;
     ctx.fill();
   }
-  ctx.restore();
 }
 
 function drawCrestVariant(variant, rgb, level, spread, kickTriggered, nowTs, dtFactor) {
@@ -341,35 +387,43 @@ function drawCrestVariant(variant, rgb, level, spread, kickTriggered, nowTs, dtF
   }
 }
 
-function updateSmoothedSpectrum(level, dtFactor) {
-  const analyser = audioController.getAnalyser?.();
-  if (!analyser || level <= 0.005) {
+function updateSmoothedSpectrum(level, dtFactor, sharedFreqBins = null) {
+  let activeBins = sharedFreqBins;
+  if (!activeBins || !activeBins.length) {
+    const analyser = audioController.getAnalyser?.();
+    if (!analyser || level <= 0.005) {
+      const decay = Math.pow(0.84, dtFactor);
+      for (let i = 0; i < BIN_COUNT; i += 1) smoothBins[i] *= decay;
+      return;
+    }
+    if (!freqBins || freqBins.length !== analyser.frequencyBinCount) {
+      freqBins = new Uint8Array(analyser.frequencyBinCount);
+    }
+    try {
+      analyser.getByteFrequencyData(freqBins);
+      activeBins = freqBins;
+    } catch {
+      return;
+    }
+  } else if (level <= 0.005) {
     const decay = Math.pow(0.84, dtFactor);
     for (let i = 0; i < BIN_COUNT; i += 1) smoothBins[i] *= decay;
     return;
   }
-  if (!freqBins || freqBins.length !== analyser.frequencyBinCount) {
-    freqBins = new Uint8Array(analyser.frequencyBinCount);
-  }
-  try {
-    analyser.getByteFrequencyData(freqBins);
-  } catch {
-    return;
-  }
-  const maxUseful = Math.max(BIN_COUNT, Math.floor(freqBins.length * 0.66));
+  const maxUseful = Math.max(BIN_COUNT, Math.floor(activeBins.length * 0.66));
   const lerp = Math.min(1, 0.28 * dtFactor);
   for (let i = 0; i < BIN_COUNT; i += 1) {
     const lo = Math.floor(Math.pow(i / BIN_COUNT, 1.45) * maxUseful);
     const hi = Math.max(lo + 1, Math.ceil(Math.pow((i + 1) / BIN_COUNT, 1.45) * maxUseful));
     let sum = 0;
-    for (let j = lo; j < hi && j < freqBins.length; j += 1) sum += freqBins[j];
+    for (let j = lo; j < hi && j < activeBins.length; j += 1) sum += activeBins[j];
     const avg = (sum / Math.max(1, hi - lo) / 255) * (0.45 + level * 0.85);
     smoothBins[i] += (Math.min(1, avg) - smoothBins[i]) * lerp;
   }
 }
 
-function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
-  updateSmoothedSpectrum(level, dtFactor);
+function drawSpectrumVariant(variant, rgb, level, spread, dtFactor, sharedFreqBins = null) {
+  updateSmoothedSpectrum(level, dtFactor, sharedFreqBins);
   const wantStage = variant === "spec_stage" || variant === "spec_both";
   const wantDrawers = variant === "spec_drawers" || variant === "spec_both";
 
@@ -387,8 +441,6 @@ function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
         grad.addColorStop(0, `rgba(${rgb}, ${(0.18 + level * 0.56).toFixed(2)})`);
         grad.addColorStop(0.55, `rgba(${rgb}, ${(0.1 + level * 0.32).toFixed(2)})`);
         grad.addColorStop(1, `rgba(${rgb}, 0)`);
-        ctx.save();
-        ctx.filter = "blur(2.8px)";
         ctx.fillStyle = grad;
         ctx.beginPath();
         for (let i = 0; i < BIN_COUNT; i += 1) {
@@ -397,7 +449,6 @@ function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
           ctx.rect(i * step + (step - barW) * 0.5, h - bh, barW, bh + 6);
         }
         ctx.fill();
-        ctx.restore();
       }
     }
   } else {
@@ -423,8 +474,6 @@ function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
       grad.addColorStop(0.6, `rgba(${rgb}, ${(0.06 + level * 0.22).toFixed(2)})`);
       grad.addColorStop(1, `rgba(${rgb}, 0)`);
 
-      ctx.save();
-      ctx.filter = "blur(3.6px)";
       ctx.fillStyle = grad;
       ctx.beginPath();
       for (let i = 0; i < BIN_COUNT; i += 1) {
@@ -434,7 +483,6 @@ function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
         ctx.rect(fromRight ? w - bw : -6, y, bw + 6, barH);
       }
       ctx.fill();
-      ctx.restore();
     }
   } else {
     clearZone("sidebar");
@@ -442,7 +490,7 @@ function drawSpectrumVariant(variant, rgb, level, spread, dtFactor) {
   }
 }
 
-export function stepBackdropCanvasFrame({ variant, level, spread, kickTriggered, nowTs, dtFactor, accentRgb }) {
+export function stepBackdropCanvasFrame({ variant, level, spread, kickTriggered, nowTs, dtFactor, accentRgb, freqBins: sharedFreqBins = null }) {
   canvasesDirty = true;
   aspectCheckFrame += 1;
   const rgb = accentRgb || readAccentRgb();
@@ -473,7 +521,7 @@ export function stepBackdropCanvasFrame({ variant, level, spread, kickTriggered,
   }
 
   if (variant.startsWith("spec_")) {
-    drawSpectrumVariant(variant, rgb, level, spread, dtFactor);
+    drawSpectrumVariant(variant, rgb, level, spread, dtFactor, sharedFreqBins);
     return;
   }
 

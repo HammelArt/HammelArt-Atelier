@@ -38,10 +38,11 @@ import {
   Sparkles,
   ArrowLeft,
   Tag,
+  Gamepad2,
 } from "lucide-react";
 import { HAMMELART_CREST_PATH, ACCENT_SLOTS, applyThemeToDOM } from "./theme";
 import { FavMark, useCuration } from "./utils/curation";
-import { audioController, getAudioCoverUrl, useAudioPlayer } from "./utils/audioPlayer";
+import { audioController, getAudioCoverUrl, useAudioPlaybackStatus } from "./utils/audioPlayer";
 import { rhythmBrain } from "./utils/rhythmBrain";
 import { playlistStore, useAudioPlaylists } from "./utils/audioPlaylists";
 import { getMediaUrl, getThumbnailUrl, itemKey } from "./utils/lightboxFlight";
@@ -106,6 +107,11 @@ import FilterOverlayModal from "./components/FilterOverlayModal";
 import ThemedSelect from "./components/ThemedSelect";
 import SpotlightTour from "./components/SpotlightTour";
 import { VfxFpsPill } from "./components/VfxFpsPill";
+import {
+  RAMBUSH_UNLOCK_KEY,
+  RambushTeaserModal,
+  RambushView,
+} from "./components/RambushView";
 import {
   AddRootModal,
   RemoveRootConfirmModal,
@@ -477,12 +483,6 @@ export default function App() {
   const [wmBatchConfirm, setWmBatchConfirm] = useState(null);
   const [wmBatchStatus, setWmBatchStatus] = useState(null);
   const [bigPlayerOpen, setBigPlayerOpen] = useState(false);
-
-  useEffect(() => {
-    rhythmBrain.setGallerySuspended(
-      Boolean(bigPlayerOpen || watermarkTarget || trackStudioState || inspectPayload)
-    );
-  }, [bigPlayerOpen, watermarkTarget, trackStudioState, inspectPayload]);
   const [playerDockMode, setPlayerDockMode] = useState(() => {
     try {
       const v = window.localStorage.getItem("hm_audio_dock_v1");
@@ -1025,7 +1025,10 @@ export default function App() {
     const activeCfg = overrideCfg || comfyCfgRef.current;
     const res = await fetchComfyStatus(activeCfg);
     if (!res || typeof res !== "object") return res;
-    setComfyStatus(res);
+    setComfyStatus((prev) => {
+      if (prev && JSON.stringify(prev) === JSON.stringify(res)) return prev;
+      return res;
+    });
 
     let nextCfg = activeCfg;
     if (res.online && (res.rootPath || res.customNodesPath || res.workflowsPath)) {
@@ -1189,6 +1192,23 @@ export default function App() {
     }
   });
   const [screensaverActive, setScreensaverActive] = useState(false);
+  const [rambushUnlocked, setRambushUnlocked] = useState(() => {
+    try {
+      return localStorage.getItem(RAMBUSH_UNLOCK_KEY) === "1";
+    } catch {
+      return false;
+    }
+  });
+  const [rambushTeaserOpen, setRambushTeaserOpen] = useState(false);
+  const [rambushOpen, setRambushOpen] = useState(false);
+  const handleOpenGameCorner = useCallback(() => {
+    if (rambushUnlocked) {
+      setDrawerOpen(false);
+      setRambushOpen(true);
+    } else {
+      setRambushTeaserOpen(true);
+    }
+  }, [rambushUnlocked]);
   const effectiveVfxMode = screensaverActive ? "slideshow" : appMode;
   const activeVfxStageMode =
     effectiveVfxMode === "slideshow" && singleCfgs?.slideshow?.styleId === "table_pile"
@@ -1198,6 +1218,30 @@ export default function App() {
   useEffect(() => {
     rhythmBrain.setActiveStageMode(activeVfxStageMode);
   }, [activeVfxStageMode]);
+
+  useEffect(() => {
+    rhythmBrain.setGallerySuspended(
+      Boolean(
+        bigPlayerOpen ||
+          watermarkTarget ||
+          trackStudioState ||
+          inspectPayload ||
+          rambushOpen ||
+          filterModalOpen ||
+          treeModalTarget ||
+          welcomeOpen
+      )
+    );
+  }, [
+    bigPlayerOpen,
+    watermarkTarget,
+    trackStudioState,
+    inspectPayload,
+    rambushOpen,
+    filterModalOpen,
+    treeModalTarget,
+    welcomeOpen,
+  ]);
   const lastTabInputAtRef = useRef(Date.now());
   const [folderCombos, setFolderCombos] = useState(() => {
     try {
@@ -1514,6 +1558,10 @@ export default function App() {
       pendingDiscardIntent ||
       screensaverActive ||
       watermarkTarget ||
+      rambushOpen ||
+      rambushTeaserOpen ||
+      wmBatchConfirm ||
+      newPlaylistDraft ||
       (trackStudioState && !coverPicker) ||
       (bigPlayerOpen && !trackStudioState && !coverPicker)
   );
@@ -1654,7 +1702,7 @@ export default function App() {
       let cancelled = false;
       let activeIdleCtrl = null;
       const timer = setInterval(async () => {
-        if (drawerOpen || document.fullscreenElement || desktopFsActive) {
+        if (drawerOpen || rambushOpen || anyModalOpen || document.fullscreenElement || desktopFsActive) {
           lastTabInputAtRef.current = Date.now();
           return;
         }
@@ -1761,14 +1809,14 @@ export default function App() {
       window.removeEventListener("mousemove", onMove, true);
       document.removeEventListener("visibilitychange", onVisHide);
     };
-  }, [screensaverMin, screensaverActive, drawerOpen, desktopFsActive]);
+  }, [screensaverMin, screensaverActive, drawerOpen, desktopFsActive, rambushOpen, anyModalOpen]);
 
   // Fetch gallery metadata (reusable for manual refresh + throttled focus sync)
   const showToastRef = useRef(curation?.showToast);
   showToastRef.current = curation?.showToast;
 
   // Unified Music Library state (mounted via roots_config.json with kind="music"|"hybrid")
-  const audioPlayer = useAudioPlayer();
+  const audioPlayer = useAudioPlaybackStatus();
   const [audioTracks, setAudioTracks] = useState([]);
   const [audioFolders, setAudioFolders] = useState([]);
   const [audioFoldersByRoot, setAudioFoldersByRoot] = useState({});
@@ -1780,6 +1828,8 @@ export default function App() {
   const lastVisualModeRef = useRef("classic");
   const audioLoadedOnceRef = useRef(false);
   const audioRefreshInFlightRef = useRef(false);
+  const pendingAudioRefreshRef = useRef(false);
+  const wmPollTimerRef = useRef(null);
   const [musicFolderFilter, setMusicFolderFilter] = useState(() => {
     try {
       return localStorage.getItem("argon_cb_music_folder_v1") || "ALL";
@@ -1801,7 +1851,10 @@ export default function App() {
   }, [musicFolderFilter]);
 
   const refreshAudioLibrary = useCallback(async ({ silent = false } = {}) => {
-    if (audioRefreshInFlightRef.current) return;
+    if (audioRefreshInFlightRef.current) {
+      pendingAudioRefreshRef.current = true;
+      return;
+    }
     audioRefreshInFlightRef.current = true;
     setAudioLoading(true);
     let done = false;
@@ -1812,7 +1865,7 @@ export default function App() {
       const poll = async () => {
         if (done) return;
         try {
-          const sr = await fetch("/api/scan-status", { cache: "no-store", signal: pollCtrl.signal });
+          const sr = await fetch("/api/roots/scan-status", { cache: "no-store", signal: pollCtrl.signal });
           const sd = sr.ok ? await sr.json() : null;
           if (!done && sd?.active) {
             setScanOverlayStatus(sd);
@@ -1857,6 +1910,12 @@ export default function App() {
       setScanOverlayStatus(null);
       setAudioLoading(false);
       audioRefreshInFlightRef.current = false;
+      if (pendingAudioRefreshRef.current) {
+        pendingAudioRefreshRef.current = false;
+        setTimeout(() => {
+          refreshAudioLibrary({ silent: true });
+        }, 40);
+      }
     }
   }, []);
 
@@ -2269,7 +2328,10 @@ export default function App() {
   }, []);
 
   const refreshLibrary = useCallback(async ({ silent = false } = {}) => {
-    if (refreshInFlightRef.current) return;
+    if (refreshInFlightRef.current) {
+      pendingSseRefreshRef.current = true;
+      return;
+    }
     refreshInFlightRef.current = true;
     if (!silent) setLibraryRefreshing(true);
 
@@ -2421,14 +2483,22 @@ export default function App() {
           current: "",
           target_label: data.target_label || req.name || "Images",
         });
+        if (wmPollTimerRef.current) {
+          clearTimeout(wmPollTimerRef.current);
+          wmPollTimerRef.current = null;
+        }
+        let wmPollAlive = true;
         const poll = async () => {
+          if (!wmPollAlive) return;
           try {
             const sr = await fetch("/api/watermarks/batch/status", { cache: "no-store" });
             const st = await sr.json().catch(() => ({}));
             if (st.active) {
               setWmBatchStatus(st);
-              setTimeout(poll, 240);
+              wmPollTimerRef.current = setTimeout(poll, 240);
             } else {
+              wmPollAlive = false;
+              wmPollTimerRef.current = null;
               setWmBatchStatus(null);
               refreshLibrary({ silent: true });
               const saved = Number(st.saved) || 0;
@@ -2440,16 +2510,27 @@ export default function App() {
               );
             }
           } catch {
+            wmPollAlive = false;
+            wmPollTimerRef.current = null;
             setWmBatchStatus(null);
           }
         };
-        setTimeout(poll, 240);
+        wmPollTimerRef.current = setTimeout(poll, 240);
       } catch (err) {
         curation?.showToast?.(err?.message || "Watermark batch failed");
       }
     },
     [wmBatchConfirm, curation, refreshLibrary]
   );
+
+  useEffect(() => {
+    return () => {
+      if (wmPollTimerRef.current) {
+        clearTimeout(wmPollTimerRef.current);
+        wmPollTimerRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     refreshLibrary({ silent: true });
@@ -3198,12 +3279,14 @@ export default function App() {
     const onKeyDown = (e) => {
       const tag = e.target?.tagName;
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
       const k = e.key.toLowerCase();
       const H = kbHandlersRef.current;
 
       if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && k === "a") {
         if (
           !H.drawerOpen &&
+          !coverPicker &&
           !H.modalBlocked &&
           (H.purgatoryOpen ||
             H.appMode === "classic" ||
@@ -3288,6 +3371,8 @@ export default function App() {
         H.exitBurstStack?.();
         return;
       }
+
+      if (H.drawerOpen || coverPicker) return;
 
       const resolveHoveredItem = () => {
         const hoveredTileFx =
@@ -3374,19 +3459,7 @@ export default function App() {
       window.removeEventListener("keyup", onKeyUp);
     };
   }, [
-    inspectPayload,
-    treeModalTarget,
-    filterModalOpen,
-    welcomeOpen,
-    addRootOpen,
-    pendingRemoveRoot,
-    noteTarget,
-    tourOpen,
-    pendingDropChoice,
-    pendingDiscardIntent,
-    screensaverActive,
-    trackStudioState,
-    bigPlayerOpen,
+    anyModalOpen,
     coverPicker,
     handleCancelCoverPicker,
     curation,
@@ -3458,7 +3531,11 @@ export default function App() {
       addRootOpen ||
       welcomeOpen ||
       pendingRemoveRoot ||
-      pendingDiscardIntent
+      pendingDiscardIntent ||
+      tourOpen ||
+      rambushTeaserOpen ||
+      wmBatchConfirm ||
+      newPlaylistDraft
     ) {
       return;
     }
@@ -3479,6 +3556,10 @@ export default function App() {
     welcomeOpen,
     pendingRemoveRoot,
     pendingDiscardIntent,
+    tourOpen,
+    rambushTeaserOpen,
+    wmBatchConfirm,
+    newPlaylistDraft,
   ]);
 
   // Helpers routing edits either to active Single Mode OR active Wall Zone!
@@ -3783,6 +3864,8 @@ export default function App() {
           ? { ...DEFAULT_CLASSIC, ...p.cfg }
           : m === "slideshow"
           ? normalizeSlideshowCfg(p.cfg)
+          : m === "music"
+          ? normalizeMusicCfg(p.cfg)
           : { ...DEFAULT_CONVEYOR, ...p.cfg };
       setSingleCfgs((prev) => ({
         ...prev,
@@ -3855,7 +3938,7 @@ export default function App() {
     setSingleCfgs((prev) => {
       const nextP = { ...prev.presetIds };
       const nextL = { ...prev.lastUserPresetIds };
-      ["classic", "conveyor", "slideshow"].forEach((k) => {
+      ["classic", "conveyor", "slideshow", "music"].forEach((k) => {
         if (nextP[k] === id) nextP[k] = null;
         if (nextL[k] === id) nextL[k] = null;
       });
@@ -3871,7 +3954,8 @@ export default function App() {
         drawerEngineMode,
         drawerConveyorCfg,
         drawerClassicCfg,
-        drawerSlideshowCfg
+        drawerSlideshowCfg,
+        drawerMusicCfg
       )
   );
 
@@ -4300,7 +4384,8 @@ export default function App() {
       if (audioPlayer.isPlaying) {
         return `Pause Music · ${label}${cur.artist ? ` (${cur.artist})` : ""}`;
       }
-      return `Resume Music · ${label} (${fmtQuickTime(audioPlayer.currentTime)})`;
+      const liveTime = Number(audioController.getState()?.currentTime) || 0;
+      return `Resume Music · ${label} (${fmtQuickTime(liveTime)})`;
     }
     const snap = audioController.getResumeSnapshot?.();
     if (snap?.trackId) {
@@ -4310,7 +4395,7 @@ export default function App() {
       return `Quick Resume · ${label}${atStr}`;
     }
     return "Quick Play · Start Music Vault";
-  }, [audioPlayer.currentTrack, audioPlayer.isPlaying, audioPlayer.currentTime, audioTracks]);
+  }, [audioPlayer.currentTrack, audioPlayer.isPlaying, audioTracks]);
 
   const handleQuickMusicToggle = useCallback(async () => {
     if (audioPlayer.currentTrack) {
@@ -4473,20 +4558,22 @@ export default function App() {
 
   const removeFolderFromLocalState = (targetRid, cleanSub) => {
     const fallbackRid = roots[0]?.id || "root_1";
-    const removedKeys = new Set();
-    const matchFilter = (it) => {
+    const isRemovedItem = (it) => {
       const itemRid = it.root_id || fallbackRid;
-      if (itemRid !== targetRid) return true;
+      if (itemRid !== targetRid) return false;
       const curSub = normalizeSubfolder(it.subfolder);
-      if (curSub === cleanSub || curSub.startsWith(`${cleanSub}/`)) {
-        removedKeys.add(itemKey(it));
-        return false;
-      }
-      return true;
+      return curSub === cleanSub || curSub.startsWith(`${cleanSub}/`);
     };
+    const removedKeys = new Set();
+    for (const it of rawItems) {
+      if (isRemovedItem(it)) removedKeys.add(itemKey(it));
+    }
+    for (const it of audioTracks) {
+      if (isRemovedItem(it)) removedKeys.add(itemKey(it));
+    }
 
-    setRawItems((prev) => prev.filter(matchFilter));
-    setAudioTracks((prev) => prev.filter(matchFilter));
+    setRawItems((prev) => prev.filter((it) => !isRemovedItem(it)));
+    setAudioTracks((prev) => prev.filter((it) => !isRemovedItem(it)));
 
     if (removedKeys.size > 0) {
       setSelectedKeys((prev) => {
@@ -4607,6 +4694,32 @@ export default function App() {
     lastMutationAtRef.current = Date.now();
     if (oldSub !== newSub) {
       const moves = [];
+      const audioIdPairs = [];
+      const collectMoves = (list, isAudio = false) => {
+        for (const it of list) {
+          const itemRid = it.root_id || fallbackRid;
+          if (itemRid !== targetRid) continue;
+          const curSub = normalizeSubfolder(it.subfolder);
+          if (curSub !== oldSub && !curSub.startsWith(`${oldSub}/`)) continue;
+          const nextSub = remapSubfolderPrefix(curSub, oldSub, newSub);
+          const oldKey = itemKey(it);
+          const nextItem = { ...it, subfolder: nextSub };
+          const newKey = itemKey(nextItem);
+          moves.push({
+            oldKey,
+            newKey,
+            filename: it.filename,
+            subfolder: nextSub,
+            root_id: itemRid,
+          });
+          if (isAudio && oldKey && newKey && oldKey !== newKey) {
+            audioIdPairs.push([oldKey, newKey]);
+          }
+        }
+      };
+      collectMoves(rawItems, false);
+      collectMoves(audioTracks, true);
+
       const remapList = (prev) =>
         prev.map((it) => {
           const itemRid = it.root_id || fallbackRid;
@@ -4614,10 +4727,8 @@ export default function App() {
           const curSub = normalizeSubfolder(it.subfolder);
           if (curSub !== oldSub && !curSub.startsWith(`${oldSub}/`)) return it;
           const nextSub = remapSubfolderPrefix(curSub, oldSub, newSub);
-          const oldKey = itemKey(it);
           const nextItem = { ...it, subfolder: nextSub };
           const newKey = itemKey(nextItem);
-          moves.push({ oldKey, newKey });
           return {
             ...nextItem,
             file_key: newKey,
@@ -4636,6 +4747,9 @@ export default function App() {
           prev.forEach((k) => next.add(moveSet.get(k) || k));
           return next;
         });
+      }
+      if (audioIdPairs.length > 0) {
+        playlistStore.migrateTrackIds(audioIdPairs);
       }
       applyTreeFolderStateChange(targetRid, oldSub, newSub);
       void refreshLibrary({ silent: true });
@@ -6570,6 +6684,15 @@ export default function App() {
                   <Play size={12} fill="currentColor" style={{ marginLeft: 1 }} />
                 )}
               </button>
+              <span className="hm-mode-nav-sep" aria-hidden="true" />
+              <button
+                type="button"
+                className={`hm-mode-pill ${rambushOpen ? "active" : ""}`}
+                onClick={handleOpenGameCorner}
+                title="Rambush: The Siege of Hammelot"
+              >
+                <Gamepad2 size={13} /> Game
+              </button>
             </nav>
 
             {!purgatoryOpen && !duplicatesOpen && (
@@ -7748,7 +7871,7 @@ export default function App() {
         <FolderSidebar
           mode={folderSidebarMode}
           side={dockSide === "left" ? "right" : "left"}
-          hidden={screensaverActive || isNativeFs || desktopFsActive}
+          hidden={screensaverActive || rambushOpen}
           appMode={coverPicker ? "classic" : appMode}
           purgatoryOpen={coverPicker ? false : purgatoryOpen}
           purgatoryTab={purgatoryTab}
@@ -7839,8 +7962,7 @@ export default function App() {
         hidden={Boolean(
           inspectPayload ||
             screensaverActive ||
-            isNativeFs ||
-            desktopFsActive ||
+            rambushOpen ||
             Boolean(watermarkTarget) ||
             (trackStudioState && !coverPicker) ||
             (bigPlayerOpen && !trackStudioState && !coverPicker)
@@ -7848,54 +7970,56 @@ export default function App() {
         onOpenMusicMode={() => handleSwitchAppMode("music")}
       />
 
-      <FolderTreeModal
-        isOpen={Boolean(treeModalTarget)}
-        onClose={() => setTreeModalTarget(null)}
-        isWallMode={Boolean(treeModalTarget?.isWall)}
-        zones={zones}
-        initialZoneId={treeModalTarget?.zoneId}
-        onSelectWallZone={setActiveZoneId}
-        targetTitle={
-          treeModalTarget?.isWall
-            ? `Zone ${Math.max(
-                1,
-                zones.findIndex((z) => z.id === treeModalTarget.zoneId) + 1
-              )}`
-            : appMode === "music"
-            ? "Music Vault"
-            : appMode === "conveyor"
-            ? "Conveyor Mode"
-            : appMode === "slideshow"
-            ? "Slideshow"
-            : "Classic Mode"
-        }
-        rawItems={appMode === "music" ? audioTracks : rawItems}
-        audioTracks={audioTracks}
-        roots={
-          treeModalTarget?.isWall
-            ? roots
-            : roots.filter((r) =>
-                rootSupportsWorld(r, appMode === "music" ? "music" : "visual")
-              )
-        }
-        extraFoldersByRoot={appMode === "music" ? audioFoldersByRoot : extraFoldersByRoot}
-        audioFoldersByRoot={audioFoldersByRoot}
-        initialSpec={
-          treeModalTarget?.isWall
-            ? zones.find((z) => z.id === treeModalTarget.zoneId)?.folderFilter || "ALL"
-            : appMode === "music"
-            ? musicFolderFilter
-            : folderFilter
-        }
-        folderCombos={folderCombos}
-        onApplySpec={(nextSpec) => {
-          handleSelectFolderFilter(nextSpec);
-        }}
-        onApplyWallZoneSpecs={handleApplyWallZoneSpecs}
-        onSaveNewCombo={handleSaveNewFolderCombo}
-        onUpdateCombo={handleUpdateFolderCombo}
-        onDeleteCombo={handleDeleteFolderCombo}
-      />
+      {Boolean(treeModalTarget) && (
+        <FolderTreeModal
+          isOpen={true}
+          onClose={() => setTreeModalTarget(null)}
+          isWallMode={Boolean(treeModalTarget?.isWall)}
+          zones={zones}
+          initialZoneId={treeModalTarget?.zoneId}
+          onSelectWallZone={setActiveZoneId}
+          targetTitle={
+            treeModalTarget?.isWall
+              ? `Zone ${Math.max(
+                  1,
+                  zones.findIndex((z) => z.id === treeModalTarget.zoneId) + 1
+                )}`
+              : appMode === "music"
+              ? "Music Vault"
+              : appMode === "conveyor"
+              ? "Conveyor Mode"
+              : appMode === "slideshow"
+              ? "Slideshow"
+              : "Classic Mode"
+          }
+          rawItems={appMode === "music" ? audioTracks : rawItems}
+          audioTracks={audioTracks}
+          roots={
+            treeModalTarget?.isWall
+              ? roots
+              : roots.filter((r) =>
+                  rootSupportsWorld(r, appMode === "music" ? "music" : "visual")
+                )
+          }
+          extraFoldersByRoot={appMode === "music" ? audioFoldersByRoot : extraFoldersByRoot}
+          audioFoldersByRoot={audioFoldersByRoot}
+          initialSpec={
+            treeModalTarget?.isWall
+              ? zones.find((z) => z.id === treeModalTarget.zoneId)?.folderFilter || "ALL"
+              : appMode === "music"
+              ? musicFolderFilter
+              : folderFilter
+          }
+          folderCombos={folderCombos}
+          onApplySpec={(nextSpec) => {
+            handleSelectFolderFilter(nextSpec);
+          }}
+          onApplyWallZoneSpecs={handleApplyWallZoneSpecs}
+          onSaveNewCombo={handleSaveNewFolderCombo}
+          onUpdateCombo={handleUpdateFolderCombo}
+          onDeleteCombo={handleDeleteFolderCombo}
+        />
+      )}
 
       <InspectModal
         payload={inspectPayload}
@@ -7936,6 +8060,32 @@ export default function App() {
         }}
       />
       <NotePopover target={noteTarget} onClose={() => setNoteTarget(null)} />
+
+      {rambushTeaserOpen && (
+        <RambushTeaserModal
+          onClose={() => setRambushTeaserOpen(false)}
+          onUnlock={() => {
+            setRambushUnlocked(true);
+            setRambushTeaserOpen(false);
+            setDrawerOpen(false);
+            setRambushOpen(true);
+          }}
+        />
+      )}
+
+      {rambushOpen && (
+        <RambushView
+          onExit={() => setRambushOpen(false)}
+          onLockPreview={() => {
+            try {
+              localStorage.removeItem(RAMBUSH_UNLOCK_KEY);
+            } catch {}
+            setRambushUnlocked(false);
+            setRambushOpen(false);
+            setRambushTeaserOpen(true);
+          }}
+        />
+      )}
 
       {screensaverActive && (
         <div className="cb-screensaver-overlay" aria-label="Idle Gallery Screensaver">
@@ -8122,32 +8272,34 @@ export default function App() {
         }
       />
 
-      <WelcomeModal
-        isOpen={welcomeOpen}
-        initialTab={welcomeInitialTab}
-        activeRootPath={activeRootPath}
-        roots={roots}
-        totalItems={rawItems.length}
-        totalFolders={folders.length}
-        welcomeDismissed={welcomeDismissed}
-        onToggleDismissed={setWelcomeDismissed}
-        updateInfo={updateInfo}
-        checkingUpdates={checkingUpdates}
-        applyingUpdate={applyingUpdate}
-        updateActionResult={updateActionResult}
-        onCheckUpdates={() => checkForUpdates(true)}
-        onApplyUpdate={handleRunUpdate}
-        onRestartApp={handleRestartApp}
-        onRootApplied={async () => {
-          setFolderFilter("ALL");
-          await refreshLibrary({ silent: true });
-        }}
-        onClose={() => setWelcomeOpen(false)}
-        onStartTour={() => {
-          setWelcomeOpen(false);
-          setTourOpen(true);
-        }}
-      />
+      {welcomeOpen && (
+        <WelcomeModal
+          isOpen={true}
+          initialTab={welcomeInitialTab}
+          activeRootPath={activeRootPath}
+          roots={roots}
+          totalItems={rawItems.length}
+          totalFolders={folders.length}
+          welcomeDismissed={welcomeDismissed}
+          onToggleDismissed={setWelcomeDismissed}
+          updateInfo={updateInfo}
+          checkingUpdates={checkingUpdates}
+          applyingUpdate={applyingUpdate}
+          updateActionResult={updateActionResult}
+          onCheckUpdates={() => checkForUpdates(true)}
+          onApplyUpdate={handleRunUpdate}
+          onRestartApp={handleRestartApp}
+          onRootApplied={async () => {
+            setFolderFilter("ALL");
+            await refreshLibrary({ silent: true });
+          }}
+          onClose={() => setWelcomeOpen(false)}
+          onStartTour={() => {
+            setWelcomeOpen(false);
+            setTourOpen(true);
+          }}
+        />
+      )}
 
       <SpotlightTour
         isOpen={tourOpen}
@@ -8202,54 +8354,62 @@ export default function App() {
 
       <ScanProgressOverlay scanStatus={addRootOpen ? null : scanOverlayStatus} />
 
-      <TrackStudioModal
-        isOpen={Boolean(trackStudioState)}
-        hidden={Boolean(coverPicker)}
-        track={trackStudioState?.trackId ? audioTrackMap.get(trackStudioState.trackId) || null : null}
-        tracksList={(trackStudioState?.listIds || [])
-          .map((id) => audioTrackMap.get(id))
-          .filter(Boolean)}
-        onSelectTrack={(nextTr) => {
-          if (!nextTr) return;
-          handleClearStagedCover();
-          setTrackStudioState((prev) => (prev ? { ...prev, trackId: nextTr.id } : null));
-        }}
-        onClose={() => {
-          handleClearStagedCover();
-          setCoverPicker(null);
-          setTrackStudioState(null);
-        }}
-        onTrackUpdated={handleTrackStudioUpdated}
-        stagedCover={stagedStudioCover}
-        onStageLocalCover={handleStageLocalCover}
-        onClearStagedCover={handleClearStagedCover}
-        onRequestGalleryCoverPicker={handleStartCoverPicker}
-        curation={curation}
-        onSendToPurgatory={handleSendToPurgatory}
-        onRescueFromPurgatory={handleRescueFromPurgatory}
-        onRevealTrack={handleRevealAudioTrack}
-        onPrioritizeTrack={handlePrioritizeWaveform}
-        onOpenSunoGuide={() => {
-          setWelcomeInitialTab("suno");
-          setWelcomeOpen(true);
-        }}
-        onOpenMonitorLyrics={(tr, explicitList) => {
-          if (!tr) return;
-          const queueList =
-            Array.isArray(explicitList) && explicitList.length > 0 ? explicitList : audioTracks;
-          const st = audioController.getState();
-          if (st.currentTrack?.id !== tr.id) {
-            audioController.playTrack(tr, queueList);
-          } else if (!st.isPlaying) {
-            audioController.toggleTrack(tr, queueList);
-          }
-          handleClearStagedCover();
-          setCoverPicker(null);
-          setTrackStudioState(null);
-          setRequestedMonitorTab({ mode: "lyrics", nonce: Date.now() });
-          setBigPlayerOpen(true);
-        }}
-      />
+      {Boolean(trackStudioState) && (
+        <TrackStudioModal
+          isOpen={true}
+          hidden={Boolean(coverPicker)}
+          track={trackStudioState?.trackId ? audioTrackMap.get(trackStudioState.trackId) || null : null}
+          tracksList={(trackStudioState?.listIds || [])
+            .map((id) => audioTrackMap.get(id))
+            .filter(Boolean)}
+          onSelectTrack={(nextTr) => {
+            if (!nextTr) return;
+            handleClearStagedCover();
+            setTrackStudioState((prev) => (prev ? { ...prev, trackId: nextTr.id } : null));
+          }}
+          onClose={() => {
+            handleClearStagedCover();
+            setCoverPicker(null);
+            setTrackStudioState(null);
+          }}
+          onTrackUpdated={handleTrackStudioUpdated}
+          stagedCover={stagedStudioCover}
+          onStageLocalCover={handleStageLocalCover}
+          onClearStagedCover={handleClearStagedCover}
+          onRequestGalleryCoverPicker={handleStartCoverPicker}
+          curation={curation}
+          onSendToPurgatory={handleSendToPurgatory}
+          onRescueFromPurgatory={handleRescueFromPurgatory}
+          onRevealTrack={handleRevealAudioTrack}
+          onPrioritizeTrack={handlePrioritizeWaveform}
+          onOpenSunoGuide={() => {
+            setWelcomeInitialTab("suno");
+            setWelcomeOpen(true);
+          }}
+          onOpenMonitorLyrics={(tr, explicitList) => {
+            if (!tr) return;
+            const queueList =
+              Array.isArray(explicitList) && explicitList.length > 0 ? explicitList : audioTracks;
+            const st = audioController.getState();
+            if (st.currentTrack?.id !== tr.id) {
+              audioController.playTrack(tr, queueList);
+            } else if (!st.isPlaying) {
+              audioController.toggleTrack(tr, queueList);
+            }
+            handleClearStagedCover();
+            setCoverPicker(null);
+            setTrackStudioState(null);
+            setRequestedMonitorTab({ mode: "lyrics", nonce: Date.now() });
+            setBigPlayerOpen(true);
+          }}
+          onOpenBigPlayer={() => {
+            handleClearStagedCover();
+            setCoverPicker(null);
+            setTrackStudioState(null);
+            setBigPlayerOpen(true);
+          }}
+        />
+      )}
 
       <WatermarkStudioModal
         isOpen={Boolean(watermarkTarget)}
@@ -8267,22 +8427,24 @@ export default function App() {
 
       <WatermarkBatchProgressOverlay status={wmBatchStatus} />
 
-      <BigAudioPlayerModal
-        isOpen={Boolean(bigPlayerOpen && !trackStudioState && !coverPicker && !newPlaylistDraft)}
-        onClose={() => setBigPlayerOpen(false)}
-        onOpenTrackStudio={(tr) => {
-          setBigPlayerOpen(false);
-          handleOpenTrackStudio(tr);
-        }}
-        onTrackUpdated={handleTrackStudioUpdated}
-        onPrioritizeTrack={handlePrioritizeWaveform}
-        curation={curation}
-        allTracks={audioTracks}
-        playlists={audioPlaylists}
-        requestedQueueTab={requestedQueueTab}
-        requestedMonitorTab={requestedMonitorTab}
-        trackRevision={bigPlayerTrackRevision}
-      />
+      {bigPlayerOpen && (
+        <BigAudioPlayerModal
+          isOpen={Boolean(bigPlayerOpen && !trackStudioState && !coverPicker && !newPlaylistDraft)}
+          onClose={() => setBigPlayerOpen(false)}
+          onOpenTrackStudio={(tr) => {
+            setBigPlayerOpen(false);
+            handleOpenTrackStudio(tr);
+          }}
+          onTrackUpdated={handleTrackStudioUpdated}
+          onPrioritizeTrack={handlePrioritizeWaveform}
+          curation={curation}
+          allTracks={audioTracks}
+          playlists={audioPlaylists}
+          requestedQueueTab={requestedQueueTab}
+          requestedMonitorTab={requestedMonitorTab}
+          trackRevision={bigPlayerTrackRevision}
+        />
+      )}
 
       {newPlaylistDraft && (
         <div

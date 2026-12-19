@@ -10,12 +10,14 @@ All index JSONs and extracted album covers live strictly inside
 
 from __future__ import annotations
 
+import array
 import asyncio
 import base64
 import hashlib
 import html as html_lib
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -198,30 +200,113 @@ def _wav_peaks_sync(file_path: str, num_bars: int = 72) -> Optional[List[float]]
         return None
 
 
-def compute_waveform_peaks(file_path: str, num_bars: int = 72, size_bytes: int = 0) -> List[float]:
+def compute_waveform_peaks_checked(
+    file_path: str, num_bars: int = 72, size_bytes: int = 0
+) -> Tuple[List[float], bool]:
     ext = os.path.splitext(file_path)[1].lower()
     if ext == ".wav":
         wav_peaks = _wav_peaks_sync(file_path, num_bars=num_bars)
         if wav_peaks:
-            return wav_peaks
+            return wav_peaks, True
 
     ffmpeg_exe = shutil.which("ffmpeg")
     if ffmpeg_exe:
+        proc = None
+        kill_timer = None
+        timed_out = False
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 [ffmpeg_exe, "-v", "error", "-i", file_path, "-ac", "1", "-ar", "4000", "-f", "s16le", "-"],
-                capture_output=True,
-                timeout=8,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
                 creationflags=_SUBPROCESS_FLAGS,
             )
-            if proc.returncode == 0 and proc.stdout:
-                pcm_peaks = _peaks_from_pcm_s16le(proc.stdout, num_bars=num_bars)
-                if pcm_peaks:
-                    return pcm_peaks
+
+            def _kill_on_timeout() -> None:
+                nonlocal timed_out
+                timed_out = True
+                try:
+                    if proc and proc.poll() is None:
+                        proc.kill()
+                except Exception:
+                    pass
+
+            kill_timer = threading.Timer(8.0, _kill_on_timeout)
+            kill_timer.daemon = True
+            kill_timer.start()
+
+            block_energies: List[float] = []
+            block_samples = 256
+            rem_bytes = b""
+            assert proc.stdout is not None
+            while True:
+                chunk = proc.stdout.read(65536)
+                if not chunk:
+                    break
+                buf = rem_bytes + chunk
+                even_len = (len(buf) // 2) * 2
+                rem_bytes = buf[even_len:]
+                if even_len <= 0:
+                    continue
+                samples = array.array("h")
+                samples.frombytes(buf[:even_len])
+                if sys.byteorder != "little":
+                    samples.byteswap()
+                n_samp = len(samples)
+                for off in range(0, n_samp, block_samples):
+                    sl = samples[off : off + block_samples]
+                    if not sl:
+                        continue
+                    pk = 0
+                    sq_sum = 0.0
+                    for v in sl:
+                        av = -v if v < 0 else v
+                        if av > pk:
+                            pk = av
+                        sq_sum += v * v
+                    rms = (sq_sum / len(sl)) ** 0.5
+                    block_energies.append((0.55 * rms + 0.45 * pk) / 32768.0)
+
+            rc = proc.wait(timeout=2.0)
+            if rc == 0 and not timed_out and block_energies:
+                total_b = len(block_energies)
+                bucket = max(1, total_b // num_bars)
+                raw_bars: List[float] = []
+                for i in range(num_bars):
+                    s0 = min(total_b - 1, (i * total_b) // num_bars)
+                    e0 = min(total_b, ((i + 1) * total_b) // num_bars)
+                    if e0 <= s0:
+                        e0 = min(total_b, s0 + bucket)
+                    slice_e = block_energies[s0:e0]
+                    raw_bars.append(sum(slice_e) / max(1, len(slice_e)))
+                max_e = max(raw_bars) if raw_bars else 0.0
+                if max_e <= 1e-6:
+                    return [0.12] * num_bars, True
+                return [round(max(0.08, min(1.0, val / max_e)), 3) for val in raw_bars], True
         except Exception:
             pass
+        finally:
+            if kill_timer is not None:
+                kill_timer.cancel()
+            if proc is not None and proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+        return _fallback_peaks(os.path.basename(file_path), size_bytes, num_bars=num_bars), False
 
-    return _fallback_peaks(os.path.basename(file_path), size_bytes, num_bars=num_bars)
+    return _fallback_peaks(os.path.basename(file_path), size_bytes, num_bars=num_bars), True
+
+
+def compute_waveform_peaks(file_path: str, num_bars: int = 72, size_bytes: int = 0) -> List[float]:
+    peaks, _ = compute_waveform_peaks_checked(file_path, num_bars=num_bars, size_bytes=size_bytes)
+    return peaks
 
 
 def _save_cover_jpeg(raw_bytes: bytes, cover_out_path: str) -> bool:
@@ -249,8 +334,12 @@ def _save_cover_jpeg(raw_bytes: bytes, cover_out_path: str) -> bool:
 
 def _save_cover_from_sidecar(audio_file_path: str, cover_out_path: str) -> bool:
     parent = os.path.dirname(audio_file_path)
+    entries: Dict[str, str] = {}
     try:
-        entries = {e.name.lower(): e.path for e in os.scandir(parent) if e.is_file() and not os.path.islink(e.path)}
+        with os.scandir(parent) as it:
+            for e in it:
+                if e.is_file(follow_symlinks=False) and not e.is_symlink():
+                    entries[e.name.lower()] = e.path
     except Exception:
         return False
     for name in _COVER_SIDECARS:
@@ -267,6 +356,12 @@ def _save_cover_from_sidecar(audio_file_path: str, cover_out_path: str) -> bool:
 def _first_tag_str(tags: Any, keys: Tuple[str, ...]) -> str:
     if not tags:
         return ""
+
+    def _to_text(raw_val: Any) -> str:
+        if isinstance(raw_val, (bytes, bytearray)):
+            return raw_val.decode("utf-8", errors="replace").strip()
+        return str(raw_val).strip()
+
     for k in keys:
         try:
             val = tags.get(k)
@@ -276,15 +371,16 @@ def _first_tag_str(tags: Any, keys: Tuple[str, ...]) -> str:
             continue
         if isinstance(val, list):
             for item in val:
-                txt = str(getattr(item, "text", item) if not isinstance(item, str) else item).strip()
+                inner = getattr(item, "text", item) if not isinstance(item, (str, bytes, bytearray)) else item
+                txt = _to_text(inner)
                 if txt:
                     return txt
         else:
             if hasattr(val, "text") and isinstance(val.text, list) and val.text:
-                txt = str(val.text[0]).strip()
+                txt = _to_text(val.text[0])
                 if txt:
                     return txt
-            txt = str(val).strip()
+            txt = _to_text(val)
             if txt:
                 return txt
     return ""
@@ -455,7 +551,7 @@ def _parse_audio_comfy_recipe(prompt_graph: Optional[dict], workflow_graph: Opti
 
         # Negative prompt
         for nk in ("negative_prompt", "negative"):
-            if nk in inputs and nk != "negative":
+            if nk in inputs and (nk != "negative" or isinstance(inputs[nk], str)):
                 resolved = _trace_audio_text_input(inputs[nk], prompt_graph)
                 if resolved and not resolved.lstrip().startswith("{"):
                     _add_unique(neg_parts, resolved)
@@ -565,12 +661,15 @@ def _find_sidecar_lrc_path(audio_file_path: str) -> str:
     direct = f"{stem_path}.lrc"
     if os.path.isfile(direct) and not os.path.islink(direct):
         return direct
+    if sys.platform == "win32":
+        return ""
     parent = os.path.dirname(audio_file_path)
     target_name = (os.path.basename(stem_path) + ".lrc").lower()
     try:
-        for e in os.scandir(parent):
-            if e.is_file() and not e.is_link(e.path) and e.name.lower() == target_name:
-                return e.path
+        with os.scandir(parent) as it:
+            for e in it:
+                if e.is_file(follow_symlinks=False) and not e.is_symlink() and e.name.lower() == target_name:
+                    return e.path
     except Exception:
         pass
     return ""
@@ -850,11 +949,13 @@ def _read_audio_container_fields(file_path: str, include_raw: bool = False) -> D
                         if isinstance(trkn, list) and trkn and isinstance(trkn[0], tuple):
                             fields["track_number"] = str(trkn[0][0])
                         fields["bpm"] = _first_tag_str(tags, ("tmpo", "bpm"))
+                        fields["musical_key"] = _first_tag_str(tags, ("----:com.apple.iTunes:initialkey", "----:com.apple.iTunes:INITIALKEY"))
                         fields["lyrics"] = _first_tag_str(tags, ("\xa9lyr", "lyrics"))
                         fields["comment"] = _first_tag_str(tags, ("\xa9cmt", "comment", "desc"))
                         fields["style_prompt"] = _first_tag_str(tags, ("----:com.apple.iTunes:style_prompt",))
                         fields["negative_style"] = _first_tag_str(tags, ("----:com.apple.iTunes:negative_style",))
                         fields["ai_model"] = _first_tag_str(tags, ("----:com.apple.iTunes:ai_model",))
+                        fields["source_url"] = _first_tag_str(tags, ("----:com.apple.iTunes:source_url", "----:com.apple.iTunes:URL", "----:com.apple.iTunes:url"))
                         ov = _first_tag_str(tags, ("----:com.apple.iTunes:audio_origin",)).lower()
                         fields["audio_origin_override"] = ov
                         covr = tags.get("covr")
@@ -879,7 +980,7 @@ def _read_audio_container_fields(file_path: str, include_raw: bool = False) -> D
                         fields["musical_key"] = _first_tag_str(tags, ("initialkey", "INITIALKEY", "key"))
                         fields["lyrics"] = _first_tag_str(tags, ("lyrics", "LYRICS", "unsyncedlyrics"))
                         fields["comment"] = _first_tag_str(tags, ("comment", "COMMENT", "description"))
-                        fields["source_url"] = _first_tag_str(tags, ("url", "URL", "source_url", "woas"))
+                        fields["source_url"] = _first_tag_str(tags, ("source_url", "SOURCE_URL", "url", "URL", "woas"))
                         fields["negative_style"] = _first_tag_str(tags, ("negative_style", "NEGATIVE_STYLE", "negative_tags", "NEGATIVE_TAGS"))
                         fields["ai_model"] = _first_tag_str(tags, ("ai_model", "AI_MODEL"))
                         fields["audio_origin_override"] = _first_tag_str(tags, ("audio_origin", "AUDIO_ORIGIN")).lower()
@@ -1055,8 +1156,12 @@ def extract_audio_metadata(
 
 def _find_sidecar_cover_path(audio_file_path: str) -> Optional[str]:
     parent = os.path.dirname(audio_file_path)
+    entries: Dict[str, str] = {}
     try:
-        entries = {e.name.lower(): e.path for e in os.scandir(parent) if e.is_file() and not os.path.islink(e.path)}
+        with os.scandir(parent) as it:
+            for e in it:
+                if e.is_file(follow_symlinks=False) and not e.is_symlink():
+                    entries[e.name.lower()] = e.path
     except Exception:
         return None
     for name in _COVER_SIDECARS:
@@ -1201,16 +1306,60 @@ def extract_audio_workflow(file_path: str) -> Dict[str, Any]:
     }
 
 
+def _is_permission_err(exc: BaseException, _depth: int = 0) -> bool:
+    if _depth > 4 or exc is None:
+        return False
+    if isinstance(exc, PermissionError):
+        return True
+    if getattr(exc, "winerror", None) in (5, 32, 33):
+        return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    if cause is not None and _is_permission_err(cause, _depth + 1):
+        return True
+    # mutagen wraps OS lock errors inside MutagenError(str) sometimes
+    if mutagen is not None and isinstance(exc, getattr(mutagen, "MutagenError", ())):
+        msg = str(exc).lower()
+        if "permission denied" in msg or "winerror 32" in msg or "being used by another process" in msg:
+            return True
+    return False
+
+
 def _retry_io(fn: Any) -> Any:
     last_err: Optional[Exception] = None
-    for attempt in range(3):
+    for attempt in range(4):
         try:
             return fn()
-        except PermissionError as exc:
+        except Exception as exc:
+            if not _is_permission_err(exc):
+                raise
             last_err = exc
-            time.sleep(0.12 * (attempt + 1))
+            time.sleep(0.10 * (attempt + 1))
     if last_err is not None:
         raise last_err
+
+
+def _staged_audio_edit(file_path: str, edit_fn: Any) -> None:
+    """Copy audio file to a sibling temp copy (same ext), mutate, fsync, and atomically replace."""
+    parent = os.path.dirname(os.path.abspath(file_path))
+    base = os.path.basename(file_path)
+    stem, ext = os.path.splitext(base)
+    tmp_path = os.path.join(parent, f".{stem[:40]}.atelier_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp{ext}")
+    try:
+        shutil.copy2(file_path, tmp_path)
+        edit_fn(tmp_path)
+        try:
+            with open(tmp_path, "rb+") as fh:
+                fh.flush()
+                os.fsync(fh.fileno())
+        except OSError:
+            pass
+        _retry_io(lambda: os.replace(tmp_path, file_path))
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
 @contextmanager
@@ -1258,7 +1407,7 @@ def write_audio_track_tags(file_path: str, updates: Dict[str, Any], preserve_mti
 
     with _get_audio_file_lock(file_path):
         with _maybe_preserve_mtime(file_path, preserve_mtime):
-            _write_audio_track_tags_inner(file_path, ext, updates)
+            _staged_audio_edit(file_path, lambda target: _write_audio_track_tags_inner(target, ext, updates))
 
 
 def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, Any]) -> None:
@@ -1320,6 +1469,10 @@ def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, A
         if "source_url" in updates:
             val = _norm("source_url")
             tags.delall("WOAS")
+            tags.delall("WOAR")
+            for k in list(tags.keys()):
+                if k.startswith("WXXX:") and str(getattr(tags[k], "desc", "") or "").lower() in ("", "url", "source_url"):
+                    del tags[k]
             if val:
                 tags.add(WOAS(url=val))
 
@@ -1334,7 +1487,7 @@ def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, A
         if "negative_style" in updates:
             val = str(updates.get("negative_style") or "").strip()
             for k in list(tags.keys()):
-                if k.startswith("TXXX:") and str(getattr(tags[k], "desc", "") or "").lower() in ("negative_style", "negative_tags"):
+                if k.startswith("TXXX:") and str(getattr(tags[k], "desc", "") or "").lower() in ("negative_style", "negative_tags", "negative_prompt"):
                     del tags[k]
             if val:
                 tags.add(TXXX(encoding=3, desc="negative_style", text=val))
@@ -1420,6 +1573,20 @@ def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, A
                 t[k] = [val.encode("utf-8")]
             else:
                 t.pop(k, None)
+        if "musical_key" in updates:
+            val = _norm("musical_key")
+            k = "----:com.apple.iTunes:initialkey"
+            if val:
+                t[k] = [val.encode("utf-8")]
+            else:
+                t.pop(k, None)
+        if "source_url" in updates:
+            val = str(updates.get("source_url") or "").strip()
+            k = "----:com.apple.iTunes:source_url"
+            if val:
+                t[k] = [val.encode("utf-8")]
+            else:
+                t.pop(k, None)
         if "audio_origin_override" in updates:
             val = _norm("audio_origin_override").lower()
             k = "----:com.apple.iTunes:audio_origin"
@@ -1430,8 +1597,18 @@ def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, A
         _retry_io(lambda: mp4.save())
         return
 
-    # FLAC / OGG Vorbis comments
-    audio = FLAC(file_path) if ext == ".flac" else OggVorbis(file_path)
+    # FLAC / OGG (Vorbis & Opus) comments
+    if ext == ".flac":
+        audio = FLAC(file_path)
+    else:
+        audio = mutagen.File(file_path, easy=False) if mutagen is not None else None
+        if audio is None:
+            audio = OggVorbis(file_path)
+        elif audio.tags is None and hasattr(audio, "add_tags"):
+            try:
+                audio.add_tags()
+            except Exception:
+                pass
     vorbis_map = {
         "title": "title",
         "artist": "artist",
@@ -1452,6 +1629,9 @@ def _write_audio_track_tags_inner(file_path: str, ext: str, updates: Dict[str, A
     for key, vkey in vorbis_map.items():
         if key in updates:
             val = str(updates.get(key) or "").strip()
+            if key == "source_url":
+                for alias in ("url", "URL"):
+                    audio.pop(alias, None)
             if val:
                 audio[vkey] = [val]
             else:
@@ -1491,64 +1671,87 @@ def write_audio_track_cover(
     if ext not in {".mp3", ".flac", ".ogg", ".m4a"}:
         raise ValueError(f"Unsupported format for cover art: {ext}")
 
+    clean_jpeg_out: Optional[bytes] = None
     with _get_audio_file_lock(file_path):
         with _maybe_preserve_mtime(file_path, preserve_mtime):
-            _write_audio_track_cover_inner(file_path, ext, raw_image_bytes, cover_out_path)
+            if raw_image_bytes:
+                clean_jpeg, cw, ch = _encode_cover_jpeg(raw_image_bytes, max_dim=1024)
+                clean_jpeg_out = clean_jpeg
+                _staged_audio_edit(
+                    file_path,
+                    lambda target: _write_audio_track_cover_stage(target, ext, clean_jpeg, cw, ch),
+                )
+            else:
+                _staged_audio_edit(
+                    file_path,
+                    lambda target: _remove_audio_track_cover_stage(target, ext),
+                )
+
+    if clean_jpeg_out is not None:
+        _save_cover_jpeg(clean_jpeg_out, cover_out_path)
+        return
+    if os.path.isfile(cover_out_path):
+        try:
+            os.remove(cover_out_path)
+        except OSError:
+            pass
+    _save_cover_from_sidecar(file_path, cover_out_path)
 
 
-def _write_audio_track_cover_inner(
+def _write_audio_track_cover_stage(
     file_path: str,
     ext: str,
-    raw_image_bytes: Optional[bytes],
-    cover_out_path: str,
+    clean_jpeg: bytes,
+    cw: int,
+    ch: int,
 ) -> None:
-
-    if raw_image_bytes:
-        clean_jpeg, cw, ch = _encode_cover_jpeg(raw_image_bytes, max_dim=1024)
-        if ext == ".mp3":
+    if ext == ".mp3":
+        try:
+            tags = ID3(file_path)
+        except ID3NoHeaderError:
+            tags = ID3()
+        tags.delall("APIC")
+        tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=clean_jpeg))
+        _retry_io(lambda: tags.save(file_path, v2_version=3))
+    elif ext == ".m4a":
+        mp4 = MP4(file_path)
+        if mp4.tags is None:
+            mp4.add_tags()
+        mp4.tags["covr"] = [MP4Cover(clean_jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
+        _retry_io(lambda: mp4.save())
+    elif ext == ".flac":
+        fl = FLAC(file_path)
+        fl.clear_pictures()
+        pic = FlacPicture()
+        pic.type = 3
+        pic.mime = "image/jpeg"
+        pic.desc = "Cover"
+        pic.width = cw
+        pic.height = ch
+        pic.depth = 24
+        pic.data = clean_jpeg
+        fl.add_picture(pic)
+        _retry_io(lambda: fl.save())
+    elif ext == ".ogg":
+        ogg = (mutagen.File(file_path, easy=False) if mutagen is not None else None) or OggVorbis(file_path)
+        if getattr(ogg, "tags", None) is None and hasattr(ogg, "add_tags"):
             try:
-                tags = ID3(file_path)
-            except ID3NoHeaderError:
-                tags = ID3()
-            tags.delall("APIC")
-            tags.add(APIC(encoding=3, mime="image/jpeg", type=3, desc="Cover", data=clean_jpeg))
-            _retry_io(lambda: tags.save(file_path, v2_version=3))
-        elif ext == ".m4a":
-            mp4 = MP4(file_path)
-            if mp4.tags is None:
-                mp4.add_tags()
-            mp4.tags["covr"] = [MP4Cover(clean_jpeg, imageformat=MP4Cover.FORMAT_JPEG)]
-            _retry_io(lambda: mp4.save())
-        elif ext == ".flac":
-            fl = FLAC(file_path)
-            fl.clear_pictures()
-            pic = FlacPicture()
-            pic.type = 3
-            pic.mime = "image/jpeg"
-            pic.desc = "Cover"
-            pic.width = cw
-            pic.height = ch
-            pic.depth = 24
-            pic.data = clean_jpeg
-            fl.add_picture(pic)
-            _retry_io(lambda: fl.save())
-        elif ext == ".ogg":
-            ogg = OggVorbis(file_path)
-            pic = FlacPicture()
-            pic.type = 3
-            pic.mime = "image/jpeg"
-            pic.desc = "Cover"
-            pic.width = cw
-            pic.height = ch
-            pic.depth = 24
-            pic.data = clean_jpeg
-            ogg["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
-            _retry_io(lambda: ogg.save())
+                ogg.add_tags()
+            except Exception:
+                pass
+        pic = FlacPicture()
+        pic.type = 3
+        pic.mime = "image/jpeg"
+        pic.desc = "Cover"
+        pic.width = cw
+        pic.height = ch
+        pic.depth = 24
+        pic.data = clean_jpeg
+        ogg["metadata_block_picture"] = [base64.b64encode(pic.write()).decode("ascii")]
+        _retry_io(lambda: ogg.save())
 
-        _save_cover_jpeg(clean_jpeg, cover_out_path)
-        return
 
-    # Remove embedded cover art
+def _remove_audio_track_cover_stage(file_path: str, ext: str) -> None:
     if ext == ".mp3":
         try:
             tags = ID3(file_path)
@@ -1566,16 +1769,9 @@ def _write_audio_track_cover_inner(
         fl.clear_pictures()
         _retry_io(lambda: fl.save())
     elif ext == ".ogg":
-        ogg = OggVorbis(file_path)
+        ogg = (mutagen.File(file_path, easy=False) if mutagen is not None else None) or OggVorbis(file_path)
         ogg.pop("metadata_block_picture", None)
         _retry_io(lambda: ogg.save())
-
-    if os.path.isfile(cover_out_path):
-        try:
-            os.remove(cover_out_path)
-        except OSError:
-            pass
-    _save_cover_from_sidecar(file_path, cover_out_path)
 
 
 _SUNO_UUID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
@@ -1915,6 +2111,7 @@ class AudioIndexer:
         self.output_dir = os.path.abspath(output_dir)
         self.executor = ThreadPoolExecutor(max_workers=8, thread_name_prefix="hm_audio_worker")
         self._state_lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._dirty = False
 
         dir_hash = hashlib.md5(os.path.normcase(self.output_dir).encode("utf-8")).hexdigest()[:12]
@@ -1941,6 +2138,8 @@ class AudioIndexer:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, path)
         except Exception:
             try:
@@ -1979,9 +2178,7 @@ class AudioIndexer:
         if any(p in (".", "..") or ":" in p or "\x00" in p for p in parts):
             return None
 
-        cur = os.path.abspath(self.output_dir)
-        if os.path.islink(cur):
-            return None
+        cur = os.path.realpath(self.output_dir)
         for p in parts:
             cur = os.path.join(cur, p)
             if os.path.islink(cur):
@@ -1997,7 +2194,7 @@ class AudioIndexer:
                 return None
         except ValueError:
             return None
-        return os.path.realpath(candidate)
+        return os.path.join(os.path.realpath(cur), filename)
 
     def _scan_directory_fast(self) -> Tuple[List[Tuple[str, str, str, float, int]], List[str]]:
         results: List[Tuple[str, str, str, float, int]] = []
@@ -2090,47 +2287,53 @@ class AudioIndexer:
             except Exception:
                 pass
 
-        def _extract_one(item_tuple: Tuple[str, str, str, float, int, str, Optional[List[float]]]) -> Tuple[str, Dict[str, Any]]:
+        def _extract_one(item_tuple: Tuple[str, str, str, float, int, str, Optional[List[float]]]) -> Tuple[str, Optional[Dict[str, Any]]]:
             rel_key, subfolder, filename, mtime, size_bytes, cover_path, prev_peaks = item_tuple
-            full_path = os.path.join(self.output_dir, subfolder.replace("/", os.sep), filename)
-            meta = extract_audio_metadata(
-                full_path,
-                cover_path,
-                compute_waveform=(not defer_waveforms),
-                cached_waveform=prev_peaks,
-            )
-            search_blob = " ".join(
-                [
-                    filename.lower(),
-                    subfolder.lower(),
-                    (meta.get("title") or "").lower(),
-                    (meta.get("artist") or "").lower(),
-                    (meta.get("album") or "").lower(),
-                    (meta.get("genre") or "").lower(),
-                    (meta.get("year") or "").lower(),
-                    (meta.get("audio_origin") or "").lower(),
-                    (meta.get("ai_model") or "").lower(),
-                    (meta.get("style_prompt") or "").lower(),
-                    (meta.get("lyrics_preview") or "").lower(),
-                    (meta.get("format_label") or "").lower(),
-                ]
-            )
-            record = {
-                "id": rel_key,
-                "file_key": rel_key,
-                "filename": filename,
-                "subfolder": subfolder,
-                "mtime": mtime,
-                **meta,
-                "search_blob": search_blob,
-            }
-            return rel_key, record
+            try:
+                full_path = os.path.join(self.output_dir, subfolder.replace("/", os.sep), filename)
+                meta = extract_audio_metadata(
+                    full_path,
+                    cover_path,
+                    compute_waveform=(not defer_waveforms),
+                    cached_waveform=prev_peaks,
+                )
+                search_blob = " ".join(
+                    [
+                        filename.lower(),
+                        subfolder.lower(),
+                        (meta.get("title") or "").lower(),
+                        (meta.get("artist") or "").lower(),
+                        (meta.get("album") or "").lower(),
+                        (meta.get("genre") or "").lower(),
+                        (meta.get("year") or "").lower(),
+                        (meta.get("audio_origin") or "").lower(),
+                        (meta.get("ai_model") or "").lower(),
+                        (meta.get("style_prompt") or "").lower(),
+                        (meta.get("lyrics_preview") or "").lower(),
+                        (meta.get("format_label") or "").lower(),
+                    ]
+                )
+                record = {
+                    "id": rel_key,
+                    "file_key": rel_key,
+                    "filename": filename,
+                    "subfolder": subfolder,
+                    "mtime": mtime,
+                    **meta,
+                    "search_blob": search_blob,
+                }
+                return rel_key, record
+            except Exception as exc:
+                print(f"[HammelArt Atelier] Audio extract warning on {filename}: {exc}")
+                return rel_key, None
 
+        extracted_new: Dict[str, Dict[str, Any]] = {}
         if to_extract:
             dirty = True
             for rel_key, record in self.executor.map(_extract_one, to_extract):
-                records_by_key[rel_key] = record
-                current_index[rel_key] = record
+                if record is not None:
+                    records_by_key[rel_key] = record
+                    extracted_new[rel_key] = record
                 done_count += 1
                 if progress_cb and (done_count % 8 == 0 or done_count == total):
                     try:
@@ -2138,17 +2341,35 @@ class AudioIndexer:
                     except Exception:
                         pass
 
-        stale = [k for k in list(current_index.keys()) if k not in seen_keys]
-        if stale:
-            for k in stale:
-                current_index.pop(k, None)
-            dirty = True
-
+        save_snap: Optional[Dict[str, Any]] = None
         with self._state_lock:
-            self._index = current_index
+            for k, rec in extracted_new.items():
+                live = self._index.get(k)
+                if (
+                    live
+                    and live.get("mtime") == rec.get("mtime")
+                    and live.get("file_size_bytes") == rec.get("file_size_bytes")
+                ):
+                    if live.get("waveform_ready") and not rec.get("waveform_ready"):
+                        rec["waveform_peaks"] = live.get("waveform_peaks")
+                        rec["waveform_ready"] = True
+                self._index[k] = rec
+            stale = [k for k in list(self._index.keys()) if k not in seen_keys]
+            if stale:
+                for k in stale:
+                    self._index.pop(k, None)
+                dirty = True
+            for k in seen_keys:
+                live = self._index.get(k)
+                if live:
+                    records_by_key[k] = dict(live)
             if dirty:
-                self._atomic_write_json(self.index_path, self._index)
+                save_snap = {k: dict(v) for k, v in self._index.items()}
                 self._dirty = False
+
+        if save_snap is not None:
+            with self._io_lock:
+                self._atomic_write_json(self.index_path, save_snap)
 
         tracks = list(records_by_key.values())
         tracks.sort(key=lambda x: x.get("mtime", 0), reverse=True)
@@ -2193,24 +2414,34 @@ class AudioIndexer:
         full_path = self.resolve_safe_path(sub, fn, require_supported_ext=True)
         if not full_path or not os.path.isfile(full_path):
             return None
-        peaks = compute_waveform_peaks(full_path, num_bars=72, size_bytes=sz)
+        peaks, is_real = compute_waveform_peaks_checked(full_path, num_bars=72, size_bytes=sz)
+        save_snap = None
+        result_rec = None
         with self._state_lock:
             cur = self._index.get(rel_key)
             if not cur:
                 return None
             cur["waveform_peaks"] = peaks
-            cur["waveform_ready"] = True
+            cur["waveform_ready"] = bool(is_real)
             self._dirty = True
             if persist:
-                self._atomic_write_json(self.index_path, self._index)
+                save_snap = {k: dict(v) for k, v in self._index.items()}
                 self._dirty = False
-            return dict(cur)
+            result_rec = dict(cur)
+        if save_snap is not None:
+            with self._io_lock:
+                self._atomic_write_json(self.index_path, save_snap)
+        return result_rec
 
     def persist_index_sync(self) -> None:
+        save_snap = None
         with self._state_lock:
             if self._dirty:
-                self._atomic_write_json(self.index_path, self._index)
+                save_snap = {k: dict(v) for k, v in self._index.items()}
                 self._dirty = False
+        if save_snap is not None:
+            with self._io_lock:
+                self._atomic_write_json(self.index_path, save_snap)
 
     def get_cover_path_sync(self, subfolder: str, filename: str) -> Optional[str]:
         full_path = self.resolve_safe_path(subfolder, filename, require_supported_ext=True)
@@ -2289,12 +2520,15 @@ class AudioIndexer:
             **meta,
             "search_blob": search_blob,
         }
+        save_snap = None
         with self._state_lock:
             if old_rel_key and old_rel_key != rel_key:
                 self._index.pop(old_rel_key, None)
             self._index[rel_key] = record
-            self._atomic_write_json(self.index_path, self._index)
+            save_snap = {k: dict(v) for k, v in self._index.items()}
             self._dirty = False
+        with self._io_lock:
+            self._atomic_write_json(self.index_path, save_snap)
         return dict(record)
 
     def get_raw_cover_sync(self, subfolder: str, filename: str) -> Tuple[Optional[bytes], str]:
@@ -2328,11 +2562,14 @@ class AudioIndexer:
             self.persist_index_sync()
         except Exception:
             pass
-        self.executor.shutdown(wait=False)
+        self.executor.shutdown(wait=False, cancel_futures=True)
 
 
 def _fmt_enhanced_lrc_ts(sec: float) -> str:
-    ms_total = max(0, int(round(float(sec) * 1000)))
+    fsec = float(sec)
+    if not math.isfinite(fsec):
+        fsec = 0.0
+    ms_total = max(0, int(round(fsec * 1000)))
     m, rem = divmod(ms_total, 60000)
     s, ms = divmod(rem, 1000)
     cs = ms // 10
@@ -2377,6 +2614,8 @@ def convert_suno_alignment_to_lrc(words_list: List[Dict[str, Any]], title: str =
             s_ts = float(w.get("start_s", 0.0))
             e_ts = float(w.get("end_s", s_ts))
         except (TypeError, ValueError):
+            continue
+        if not math.isfinite(s_ts) or not math.isfinite(e_ts):
             continue
         if e_ts < s_ts:
             e_ts = s_ts
@@ -2439,10 +2678,9 @@ def convert_suno_alignment_to_lrc(words_list: List[Dict[str, Any]], title: str =
                     step = dur / len(sub_parts)
                     for si, sp in enumerate(sub_parts):
                         if sp:
-                            clean_sp = sp.replace("-en", "en") if "-en" in sp and sp != "-en" else sp
                             lines[-1].append(
                                 {
-                                    "text": clean_sp,
+                                    "text": sp,
                                     "start": s_ts + si * step,
                                     "end": s_ts + (si + 1) * step,
                                 }
@@ -2503,6 +2741,8 @@ def normalize_lrc_or_suno_json(raw_text: str, title: str = "", artist: str = "")
                     words = None
                 if isinstance(words, list) and words:
                     return convert_suno_alignment_to_lrc(words, title=title, artist=artist)
+            except json.JSONDecodeError:
+                pass
             except ValueError as exc:
                 raise exc
             except Exception:

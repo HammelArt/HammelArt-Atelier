@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import {
   X,
   Copy,
@@ -26,6 +26,7 @@ import {
   DEFAULT_LIGHTBOX_CFG,
   getStyleParams,
   getExitStyleParams,
+  itemKey,
 } from "../utils/lightboxFlight";
 
 const INSPECTOR_FIELD_DEFS = [
@@ -53,21 +54,31 @@ function assetFilename(raw) {
   return s.replace(/\\/g, "/").split("/").pop() || s;
 }
 
-function copyTextWithFlash(text, setCopied) {
+function copyTextWithFlash(text, setCopied, timerRef) {
   if (text == null || text === "" || text === "Unknown" || text === "—") return;
-  navigator.clipboard?.writeText(String(text)).then(() => {
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1200);
-  });
+  navigator.clipboard
+    ?.writeText(String(text))
+    .then(() => {
+      setCopied(true);
+      if (timerRef) {
+        clearTimeout(timerRef.current);
+        timerRef.current = setTimeout(() => setCopied(false), 1200);
+      } else {
+        setTimeout(() => setCopied(false), 1200);
+      }
+    })
+    .catch(() => {});
 }
 
 function CopyChip({ text, label = "Copy", compact = false }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   if (!text || text === "Unknown" || text === "—") return null;
 
   const handleCopy = (e) => {
     e.stopPropagation();
-    copyTextWithFlash(text, setCopied);
+    copyTextWithFlash(text, setCopied, timerRef);
   };
 
   return (
@@ -85,6 +96,8 @@ function CopyChip({ text, label = "Copy", compact = false }) {
 
 function SpecCard({ label, display, copyValue, title, wide = false }) {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef(null);
+  useEffect(() => () => clearTimeout(timerRef.current), []);
   const canCopy =
     copyValue != null &&
     copyValue !== "" &&
@@ -106,7 +119,7 @@ function SpecCard({ label, display, copyValue, title, wide = false }) {
       className={`lb-spec-card is-clickable ${wide ? "wide" : ""} ${copied ? "is-copied" : ""}`}
       onClick={(e) => {
         e.stopPropagation();
-        copyTextWithFlash(copyValue, setCopied);
+        copyTextWithFlash(copyValue, setCopied, timerRef);
       }}
       title={title || `Click to copy: ${copyValue}`}
     >
@@ -180,6 +193,13 @@ export default function LightboxInspector({
   const [wfNotice, setWfNotice] = useState(null); // { ok: boolean, text: string }
   const curation = useCuration();
   const comfySnap = useComfyBridgeState();
+  const curKey = item ? itemKey(item) : "";
+  const activeKeyRef = useRef(curKey);
+  activeKeyRef.current = curKey;
+
+  useEffect(() => {
+    setWfNotice(null);
+  }, [curKey]);
 
   if (!item) return null;
 
@@ -211,11 +231,13 @@ export default function LightboxInspector({
     showField("loras");
 
   const handleSaveWorkflow = async () => {
+    const reqKey = curKey;
     setWfBusy(true);
     setWfNotice(null);
     try {
       // On Windows, open native Save As dialog pre-pointed at ComfyUI's workflows folder (if known)
       const dlgRes = await saveWorkflowToComfyDialogRequest(item, comfySnap.cfg);
+      if (activeKeyRef.current !== reqKey) return;
       if (dlgRes?.ok) {
         if (!dlgRes.cancelled && dlgRes.path) {
           setWfNotice({ ok: true, text: "Saved workflow JSON cleanly." });
@@ -227,6 +249,7 @@ export default function LightboxInspector({
       let wfObj = item.workflow;
       if (!wfObj || (typeof wfObj === "object" && Object.keys(wfObj).length === 0)) {
         const res = await fetchWorkflowJsonRequest(item);
+        if (activeKeyRef.current !== reqKey) return;
         if (res?.ok) wfObj = res.workflow || res.prompt_graph;
       }
       if (!wfObj) {
@@ -246,17 +269,21 @@ export default function LightboxInspector({
       a.remove();
       URL.revokeObjectURL(url);
     } catch {
-      setWfNotice({ ok: false, text: "Could not save workflow JSON." });
+      if (activeKeyRef.current === reqKey) {
+        setWfNotice({ ok: false, text: "Could not save workflow JSON." });
+      }
     } finally {
       setWfBusy(false);
     }
   };
 
   const handleOpenInComfy = async () => {
+    const reqKey = curKey;
     setWfBusy(true);
     setWfNotice(null);
     try {
       const res = await openWorkflowInComfyRequest(item, comfySnap.cfg);
+      if (activeKeyRef.current !== reqKey) return;
       if (res?.ok) {
         setWfNotice({
           ok: true,

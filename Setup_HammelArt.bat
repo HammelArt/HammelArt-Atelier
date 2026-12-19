@@ -3,6 +3,8 @@ setlocal
 cd /d "%~dp0"
 if /I "%~1"=="--check" (
   powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap_runtime.ps1" -CheckOnly
+  if %ERRORLEVEL% EQU 0 exit /b 0
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0scripts\bootstrap_runtime.ps1"
   if %ERRORLEVEL% NEQ 0 (
     echo.
     echo [ERROR] Setup could not finish. Please check your internet connection and retry.

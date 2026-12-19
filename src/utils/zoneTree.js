@@ -169,6 +169,7 @@ export function removeZone(root, targetId) {
 }
 
 export function updateSplitRatio(root, splitId, nextRatio) {
+  if (!Number.isFinite(nextRatio)) return root;
   const clamped = Math.max(MIN_SPLIT_RATIO, Math.min(MAX_SPLIT_RATIO, nextRatio));
   const recurse = (node) => {
     if (!node || node.type === "zone") return node;
@@ -234,6 +235,7 @@ export function cloneTreeWithFreshIds(node) {
       conveyorCfg: { ...DEFAULT_CONVEYOR, ...node.conveyorCfg },
       classicCfg: { ...DEFAULT_CLASSIC, ...node.classicCfg },
       slideshowCfg: normalizeSlideshowCfg(node.slideshowCfg),
+      musicCfg: normalizeMusicCfg(node.musicCfg),
     };
   }
   return {
@@ -319,13 +321,15 @@ export function canonicalTree(node) {
       conveyorCfg: node.conveyorCfg,
       classicCfg: node.classicCfg,
       slideshowCfg: node.slideshowCfg,
+      musicCfg: node.musicCfg,
       activePresetId: node.activePresetId || null,
     };
   }
+  const safeRatio = Number.isFinite(Number(node.ratio)) ? Number(node.ratio) : 0.5;
   return {
     type: "split",
     dir: node.dir,
-    ratio: Number(node.ratio.toFixed(3)),
+    ratio: Number(safeRatio.toFixed(3)),
     a: canonicalTree(node.a),
     b: canonicalTree(node.b),
   };

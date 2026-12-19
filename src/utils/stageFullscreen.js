@@ -132,7 +132,7 @@ export function useStageFullscreen(stageRef, { escapeDisabled = false } = {}) {
     if (!desktopFs || escapeDisabled) return undefined;
     const onKeyDown = (e) => {
       if (e.key !== "Escape") return;
-      if (document.querySelector('[data-radial-root="true"], .lb-root')) return;
+      if (document.querySelector('[data-radial-root="true"], .lb-root, [role="dialog"], .hm-note-popover, .hm-note-backdrop, .hm-wm-backdrop, .hm-rb-root, .hm-purg-confirm-backdrop, .hm-unsaved-backdrop, .hm-themed-menu')) return;
       e.preventDefault();
       e.stopPropagation();
       exitFullscreen();

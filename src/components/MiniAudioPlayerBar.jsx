@@ -91,6 +91,7 @@ export function MiniAudioPlayerBar({
   const floatDragMovedRef = useRef(false);
   const floatPosRef = useRef(floatPos);
   floatPosRef.current = floatPos;
+  const scrubDraggingRef = useRef(false);
 
   useEffect(() => {
     rhythmBrain.loadPresetsFromServer();
@@ -151,10 +152,34 @@ export function MiniAudioPlayerBar({
   const titleText = track.title || track.filename?.replace(/\.[^/.]+$/, "") || "Untitled";
   const artistText = track.artist || track.format_label || "Audio Track";
 
-  const handleScrub = (e) => {
-    const rect = e.currentTarget.getBoundingClientRect();
+  const scrubTrackAtClientX = (el, clientX) => {
+    const rect = el.getBoundingClientRect();
     if (!rect.width) return;
-    audioController.seekRatio((e.clientX - rect.left) / rect.width);
+    audioController.seekRatio((clientX - rect.left) / rect.width);
+  };
+
+  const handleScrubPointerDown = (e) => {
+    if (e.button !== 0) return;
+    e.stopPropagation();
+    e.preventDefault();
+    scrubDraggingRef.current = true;
+    e.currentTarget.setPointerCapture?.(e.pointerId);
+    scrubTrackAtClientX(e.currentTarget, e.clientX);
+  };
+
+  const handleScrubPointerMove = (e) => {
+    if (!scrubDraggingRef.current) return;
+    e.stopPropagation();
+    scrubTrackAtClientX(e.currentTarget, e.clientX);
+  };
+
+  const handleScrubPointerUp = (e) => {
+    if (!scrubDraggingRef.current) return;
+    e.stopPropagation();
+    scrubDraggingRef.current = false;
+    try {
+      e.currentTarget.releasePointerCapture?.(e.pointerId);
+    } catch {}
   };
 
   const loopTitle =
@@ -264,8 +289,12 @@ export function MiniAudioPlayerBar({
         <div className="hm-side-player-progress-wrap">
           <div
             className="hm-mini-audio-progress-track is-rounded"
-            onClick={handleScrub}
-            title="Click to seek"
+            onPointerDown={handleScrubPointerDown}
+            onPointerMove={handleScrubPointerMove}
+            onPointerUp={handleScrubPointerUp}
+            onPointerCancel={handleScrubPointerUp}
+            style={{ touchAction: "none" }}
+            title="Click or drag to scrub"
           >
             <div
               className="hm-mini-audio-progress-fill"
@@ -363,8 +392,12 @@ export function MiniAudioPlayerBar({
       {/* Top hairline clickable progress rail */}
       <div
         className="hm-mini-audio-progress-track"
-        onClick={handleScrub}
-        title="Click to seek"
+        onPointerDown={handleScrubPointerDown}
+        onPointerMove={handleScrubPointerMove}
+        onPointerUp={handleScrubPointerUp}
+        onPointerCancel={handleScrubPointerUp}
+        style={{ touchAction: "none" }}
+        title="Click or drag to scrub"
       >
         <div
           className="hm-mini-audio-progress-fill"
